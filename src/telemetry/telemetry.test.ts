@@ -1459,6 +1459,7 @@ describe('pipeline', () => {
     scope.connectStarted('ws://localhost:7880', 'no-token'); // the first server has no ingest
     expect(pipeline.stats().queued).toBe(0);
     expect(pipeline.stats()['policy.no_ingest']).toBe(policy + 3);
+    new TelemetryScope(pipeline).emitCustom('other.early'); // another Room's, still unassigned
     scope.connectEnded('ok');
     scope.connectStarted('wss://proj-b.livekit.cloud', granted()); // a Cloud project later gets nothing of them
     scope.connectEnded('ok');
@@ -1467,6 +1468,7 @@ describe('pipeline', () => {
     expect(names).not.toContain('custom.early');
     expect(names).not.toContain('early warning');
     expect(names).not.toContain('lk.publish');
+    expect(names).not.toContain('custom.other.early'); // never adopted by this Room's server
     expect(names).toContain('lk.connect'); // B's own connect
   });
 

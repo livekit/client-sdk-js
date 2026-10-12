@@ -104,7 +104,7 @@ export const reconnectReasonName = (reason = ReconnectReason.RR_UNKNOWN) =>
 export const disconnectReasonName = (reason = DisconnectReason.UNKNOWN_REASON) =>
   enumName(DisconnectReason, reason, /_REASON$/);
 
-/** Who a record belongs to, fixed when a span or window opens: the project and the Room's identity of that connection. */
+/** Who a record belongs to, fixed when a span opens: the project and the Room's identity of that connection. */
 export interface Owner {
   host?: string;
   /** The capture-time decision: `true` a Cloud project, `false` a self-hosted server (never sent), `undefined` no server yet. */
@@ -226,7 +226,7 @@ export class TelemetryScope {
     { span: TelemetrySpan; deadline: number; timer: ReturnType<typeof setTimeout> }
   >();
 
-  private windows = new Map<string, { ref: TrackRef; window: StatsWindow; owner: Owner }>();
+  private windows = new Map<string, { ref: TrackRef; window: StatsWindow }>();
 
   /** Closes windows at their 60 s boundary on the pipeline's clock, whether or not another reading comes. */
   private windowTimer?: ReturnType<typeof setTimeout>;
@@ -242,7 +242,7 @@ export class TelemetryScope {
   /** An encoder was CPU-limited within the last minute: the cadence stretches ×2 (SPEC). */
   cpuLimitedUntil = 0;
 
-  /** Bumped by every user connect: a span or window opened under an earlier connection keeps that owner. */
+  /** Bumped by every user connect: a span opened under an earlier connection keeps that owner. */
   connection = 0;
 
   private open = new Set<TelemetrySpan>();
@@ -289,7 +289,7 @@ export class TelemetryScope {
     this.collects = this.host !== undefined;
     this.inCall = true;
     this.pipeline.activate(this);
-    // A span or window opened before this Room had any server takes its first one (SPEC), however
+    // A span opened before this Room had any server takes its first one (SPEC), however
     // late it finishes — Cloud project or self-hosted alike; one opened under a server keeps that.
     const adopt = (owner: Owner) => {
       if (owner.collects !== undefined) return;
@@ -297,7 +297,6 @@ export class TelemetryScope {
       owner.collects = this.collects;
     };
     this.open.forEach((span) => adopt(span.owner));
-    this.windows.forEach(({ owner }) => adopt(owner));
   }
 
   refreshToken(token: string) {
@@ -378,13 +377,8 @@ export class TelemetryScope {
     this.pipeline.record(record, this, false, span.owner);
   }
 
-  /** `owner`: the connection a window was opened under; a record of the moment otherwise. */
-  emit(
-    eventName: string,
-    attributes: Attributes = {},
-    severity: SeverityName = 'info',
-    owner: Owner = this.owner(),
-  ) {
+  emit(eventName: string, attributes: Attributes = {}, severity: SeverityName = 'info') {
+    const owner = this.owner();
     const record: LogRecord = {
       kind: 'log',
       timeMs: Date.now(),
@@ -392,7 +386,7 @@ export class TelemetryScope {
       eventName,
       // Log viewers key their line on the body, and not every backend surfaces event_name yet.
       body: eventName,
-      attributes: { ...this.ownerAttributes(owner), 'otel.event.name': eventName, ...attributes },
+      attributes: { ...owner.attributes, 'otel.event.name': eventName, ...attributes },
       traceId: this.traceId,
       host: owner.host,
     };
@@ -577,7 +571,7 @@ export class TelemetryScope {
       const sample = foldLayers(totals, layers.keys());
       let entry = this.windows.get(key);
       if (!entry) {
-        entry = { ref, window: new StatsWindow(), owner: this.owner() };
+        entry = { ref, window: new StatsWindow() };
         this.windows.set(key, entry);
         this.armWindows();
       }
@@ -653,17 +647,12 @@ export class TelemetryScope {
     if (!entry) return;
     this.windows.delete(key);
     if (entry.window.samples === 0) return;
-    this.emit(
-      'lk.rtc.stats.sample',
-      {
-        'lk.track.sid': entry.ref.sid,
-        'lk.track.kind': entry.ref.kind,
-        'lk.track.direction': entry.ref.direction,
-        ...entry.window.attributes(),
-      },
-      'info',
-      entry.owner,
-    );
+    this.emit('lk.rtc.stats.sample', {
+      'lk.track.sid': entry.ref.sid,
+      'lk.track.kind': entry.ref.kind,
+      'lk.track.direction': entry.ref.direction,
+      ...entry.window.attributes(),
+    });
   }
 
   /** The Room left connected for good — never on a reconnect. */

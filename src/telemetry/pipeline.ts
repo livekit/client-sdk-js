@@ -109,7 +109,7 @@ export class Pipeline {
   /** Fails closed on a runtime without `WeakRef` (none of the supported browsers; Hermes has it): nothing is registered or captured. */
   disabled = typeof WeakRef === 'undefined';
 
-  private queue: Array<{ record: TelemetryRecord; scope?: TelemetryScope; owner?: Owner }> = [];
+  private queue: Array<{ record: TelemetryRecord; scope?: TelemetryScope }> = [];
 
   /** At this many markers nothing new is sent: an accepted batch is never forgotten to make room. */
   private markerCap = MAX_DELETING;
@@ -220,7 +220,7 @@ export class Pipeline {
     }
     if (!exempt && !this.floodOk()) return;
     record.host ??= owner ? owner.host : this.latestHost;
-    this.queue.push({ record, scope, owner });
+    this.queue.push({ record, scope });
     const overflow = this.queue.length - MAX_QUEUE;
     if (overflow > 0) {
       this.queue.splice(0, overflow);
@@ -318,7 +318,7 @@ export class Pipeline {
     if (host !== undefined) this.latestHost = host;
     this.queue = this.queue.filter((entry) => {
       if (entry.record.host !== undefined) return true;
-      if (scope !== undefined && entry.scope === scope && entry.owner?.collects === undefined) {
+      if (scope !== undefined && entry.scope === scope) {
         if (host === undefined) {
           this.count('policy.no_ingest');
           return false;
