@@ -668,7 +668,7 @@ describe('pipeline', () => {
     scope.emit('custom.after');
     pipeline.disable();
     await flushed(pipeline);
-    expect(pipeline.enabled).toBe(false);
+    expect(pipeline.disabled).toBe(true);
     expect(pipeline.stats()).toMatchObject({ cached: 0, queued: 0 });
     expect(calls).toHaveLength(4);
   });
@@ -1352,7 +1352,7 @@ describe('pipeline', () => {
   test('without WeakRef telemetry fails closed; without FinalizationRegistry the opt-out still reaches every live Room', () => {
     vi.stubGlobal('WeakRef', undefined);
     const plain = new Pipeline();
-    expect(plain.enabled).toBe(false);
+    expect(plain.disabled).toBe(true);
     expect(new TelemetryScope(plain).start('lk.publish').ended).toBe(true); // nothing registered, nothing captured
     vi.unstubAllGlobals();
     vi.stubGlobal('FinalizationRegistry', undefined);
@@ -1580,7 +1580,7 @@ describe('pipeline', () => {
     room.setServer(CLOUD, granted());
     room.emit('custom.after');
     await telemetry.pipeline.flush(true);
-    expect(telemetry.pipeline.enabled).toBe(false);
+    expect(telemetry.pipeline.disabled).toBe(true);
     expect(calls).toHaveLength(0);
   });
 

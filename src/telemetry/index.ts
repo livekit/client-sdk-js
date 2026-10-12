@@ -11,14 +11,14 @@ import { type DeviceState, captureFailureReason, observeBrowser } from './device
 import { mask } from './otlp';
 import { Pipeline } from './pipeline';
 import { type PeerStatsSource, StatsPoller } from './poller';
-import { TelemetryScope, diagnose, guarded } from './scope';
+import { TelemetryScope, guarded, safe } from './scope';
 import type { TelemetryStorage } from './storage';
 
 export type { DeviceState } from './device';
 export type { Attributes } from './otlp';
 export type { PeerStatsSource, StatsPoller } from './poller';
 export type { TelemetryScope, TelemetrySpan, SpanTrack } from './scope';
-export { disconnectReasonName } from './scope';
+export { disconnectReasonName, enumName } from './scope';
 export type { TelemetryStorage } from './storage';
 export type { TrackRef } from './webrtc';
 
@@ -81,21 +81,11 @@ function applyHost() {
   stopDevice = (host.observeDevice?.(report) ?? observeBrowser(report)) || undefined;
 }
 
-/** Nothing called from SDK code may throw into it: the pipeline fails open, never the Room. */
-function quiet<T>(run: () => T, fallback: T): T {
-  try {
-    return run();
-  } catch (error) {
-    diagnose({ error });
-    return fallback;
-  }
-}
-
 function install() {
   if (installed) return;
   installed = true;
   if (pipeline.disabled) return;
-  quiet(() => {
+  safe(() => {
     applyHost();
     setLogCapture(onLog);
     pipeline.start();
@@ -110,8 +100,8 @@ function install() {
 export function configureTelemetryHost(next: TelemetryHost) {
   host = next;
   if (pipeline.disabled)
-    quiet(() => next.storage?.clear(), undefined); // opted out: nothing cached survives
-  else if (installed) quiet(applyHost, undefined);
+    safe(() => next.storage?.clear(), undefined); // opted out: nothing cached survives
+  else if (installed) safe(applyHost, undefined);
 }
 
 /**
@@ -127,7 +117,7 @@ export function disableTelemetry(): void {
   if (host.storage) pipeline.storage = host.storage;
   pipeline.disable();
   installed = true;
-  quiet(() => {
+  safe(() => {
     stopDevice?.();
     stopDevice = undefined;
     setLogCapture(undefined);
@@ -162,7 +152,7 @@ export const telemetry = {
 
   /** A getUserMedia / getDisplayMedia failure (SPEC `lk.device.capture.failed`). */
   captureFailed(error: unknown, device: 'camera' | 'microphone' | 'screen_share') {
-    quiet(() => {
+    safe(() => {
       const reason = captureFailureReason(error);
       const attributes = { 'lk.device.capture.device': device, 'lk.device.capture.reason': reason };
       pipeline.emit('lk.device.capture.failed', attributes, 'warn');

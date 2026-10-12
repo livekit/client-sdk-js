@@ -151,10 +151,6 @@ export class Pipeline {
 
   private sequence = 0;
 
-  get enabled() {
-    return !this.disabled;
-  }
-
   /** SPEC's cadence factor right now: the device state × an encoder CPU-limited within the minute, capped at 4. */
   get factor(): number {
     const now = Date.now();

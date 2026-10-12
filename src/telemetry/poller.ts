@@ -63,7 +63,7 @@ export class StatsPoller {
   private async poll() {
     this.timer = undefined;
     this.deadline = Number.POSITIVE_INFINITY;
-    if (!this.running || !this.pipeline.enabled) return;
+    if (!this.running || this.pipeline.disabled) return;
     this.reading = true;
     // One poll belongs to one connection: its peers, its track map, its generation. The gate runs
     // before every read and after every answer, so neither an old answer nor an old peer's next
@@ -74,7 +74,7 @@ export class StatsPoller {
       generation === this.generation &&
       connection === this.scope.connection &&
       this.running &&
-      this.pipeline.enabled;
+      !this.pipeline.disabled;
     try {
       const tracks = this.source.tracks();
       for (const peer of this.source.peers()) {

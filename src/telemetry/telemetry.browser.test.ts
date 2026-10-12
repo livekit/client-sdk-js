@@ -263,7 +263,7 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     disableTelemetry();
     publisher.emitTelemetryEvent('after.opt.out');
     await telemetry.pipeline.flush(true);
-    expect(telemetry.pipeline.enabled).toBe(false);
+    expect(telemetry.pipeline.disabled).toBe(true);
     expect(telemetry.pipeline.stats()['uploads.sent']).toBe(stats['uploads.sent']);
     expect(records.some((r) => r.kind === 'log' && r.eventName === 'custom.after.opt.out')).toBe(
       false,

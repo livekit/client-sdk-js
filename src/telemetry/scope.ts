@@ -65,14 +65,18 @@ export function diagnose(context: object) {
   }
 }
 
-/** Scheduled work runs inside the guard too: a timer callback never throws into the host. */
-export const scheduled = (run: () => void) => () => {
+/** Nothing called from SDK code may throw into it: the pipeline fails open, never the Room. */
+export function safe<T>(run: () => T, fallback: T): T {
   try {
-    run();
+    return run();
   } catch (error) {
     diagnose({ error });
+    return fallback;
   }
-};
+}
+
+/** Scheduled work runs inside the guard too: a timer callback never throws into the host. */
+export const scheduled = (run: () => void) => () => safe(run, undefined);
 
 /** Every method of a guarded object swallows its own failure: telemetry never throws into SDK or app code. */
 export function guarded<T extends object>(target: T): T {
@@ -93,7 +97,7 @@ export function guarded<T extends object>(target: T): T {
 }
 
 /** A protocol enum value → SPEC's lowercase name (`RR_SIGNAL_DISCONNECTED` → `signal_disconnected`). */
-const enumName = (table: Record<number, string>, value: number, strip: RegExp) =>
+export const enumName = (table: Record<number, string>, value: number, strip: RegExp) =>
   (table[value] ?? table[0]).replace(strip, '').toLowerCase();
 export const reconnectReasonName = (reason = ReconnectReason.RR_UNKNOWN) =>
   enumName(ReconnectReason, reason, /^RR_/);
@@ -249,7 +253,7 @@ export class TelemetryScope {
 
   /** Nothing is captured after the opt-out. */
   admits(): boolean {
-    return this.pipeline.enabled;
+    return !this.pipeline.disabled;
   }
 
   private owner(): Owner {
@@ -562,7 +566,7 @@ export class TelemetryScope {
   }
 
   recordPeerStats(report: RTCStatsReport, tracks: Map<string, TrackRef>) {
-    if (!this.pipeline.enabled) return;
+    if (this.pipeline.disabled) return;
     const now = Date.now();
     for (const { ref, layers } of peerSamples(report, tracks).values()) {
       const key = `${ref.sid}:${ref.direction}`;

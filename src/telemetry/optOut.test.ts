@@ -24,7 +24,7 @@ test('an opt-out before anything installs the pipeline purges the host cache and
   room.setServer('wss://proj-abc.livekit.cloud', token);
   room.emit('custom.after');
   await telemetry.pipeline.flush(true);
-  expect(telemetry.pipeline.enabled).toBe(false);
+  expect(telemetry.pipeline.disabled).toBe(true);
   expect(telemetry.pipeline.stats()).toMatchObject({ cached: 0, queued: 0 });
   expect(fetchMock).not.toHaveBeenCalled();
   vi.unstubAllGlobals();

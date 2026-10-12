@@ -53,6 +53,7 @@ import {
   type TelemetryScope,
   type TrackRef,
   disconnectReasonName,
+  enumName,
   telemetry,
 } from '../telemetry';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
@@ -2637,12 +2638,7 @@ class Room extends (EventEmitter as new () => TypedEmitter<RoomEventCallbacks>) 
         this.emitWhenConnected(RoomEvent.TrackSubscriptionStatusChanged, pub, status, participant);
       })
       .on(ParticipantEvent.TrackSubscriptionFailed, (trackSid, error) => {
-        this.telemetry.subscribeFailed(
-          trackSid,
-          (SubscriptionError[error ?? SubscriptionError.SE_UNKNOWN] ?? 'SE_UNKNOWN')
-            .replace(/^SE_/, '')
-            .toLowerCase(),
-        );
+        this.telemetry.subscribeFailed(trackSid, enumName(SubscriptionError, error ?? 0, /^SE_/));
         this.emit(RoomEvent.TrackSubscriptionFailed, trackSid, participant, error);
       })
       .on(ParticipantEvent.TrackSubscriptionPermissionChanged, (pub, status) => {
