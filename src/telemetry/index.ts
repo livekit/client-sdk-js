@@ -8,7 +8,7 @@ import { LOG_OWNER, LogLevel, setLogCapture } from '../logger';
 import { getBrowser } from '../utils/browserParser';
 import { version } from '../version';
 import { type DeviceState, captureFailureReason, observeBrowser } from './device';
-import { type Attributes, mask } from './otlp';
+import { mask } from './otlp';
 import { Pipeline } from './pipeline';
 import { type PeerStatsSource, StatsPoller } from './poller';
 import { TelemetryScope, diagnose, guarded } from './scope';
@@ -26,7 +26,7 @@ export type { TrackRef } from './webrtc';
  * @internal
  * What a non-browser host supplies, once at app start before its first Room: React Native sets
  * `sdk` (resource names), `storage` (a file-backed cache) and `observeDevice` (the state a phone
- * can see, reported on change with its initial value, plus the device events a page cannot observe).
+ * can see, reported on change with its initial value).
  * Local e2e runs set `endpoint`, a collector base URL that receives everything without Cloud rules
  * or tokens (the `LK_TELEMETRY_ENDPOINT` of the native cores).
  */
@@ -34,10 +34,7 @@ export interface TelemetryHost {
   sdk?: { name: string; version: string; os?: string; osVersion?: string; deviceModel?: string };
   storage?: TelemetryStorage;
   /** Returns the stop function. Without it, the browser's visibility and connection are observed. */
-  observeDevice?: (
-    report: (state: DeviceState) => void,
-    event: (name: string, attributes: Attributes) => void,
-  ) => (() => void) | void;
+  observeDevice?: (report: (state: DeviceState) => void) => (() => void) | void;
   endpoint?: string;
 }
 
@@ -81,8 +78,7 @@ function applyHost() {
   };
   stopDevice?.();
   const report = (state: DeviceState) => pipeline.deviceState(state);
-  const event = (name: string, attributes: Attributes) => pipeline.emit(name, attributes);
-  stopDevice = (host.observeDevice?.(report, event) ?? observeBrowser(report)) || undefined;
+  stopDevice = (host.observeDevice?.(report) ?? observeBrowser(report)) || undefined;
 }
 
 /** Nothing called from SDK code may throw into it: the pipeline fails open, never the Room. */

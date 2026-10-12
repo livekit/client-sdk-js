@@ -18,12 +18,7 @@ export interface DeviceState {
   thermal?: 'nominal' | 'fair' | 'serious' | 'critical';
   lowPower?: boolean;
   memory?: 'normal' | 'warning' | 'critical';
-  batteryCharge?: number;
-  batteryState?: 'charging' | 'discharging';
 }
-
-const unplugged = (s: DeviceState) =>
-  s.batteryState === 'discharging' && s.batteryCharge !== undefined;
 
 /** SPEC's cadence table; factors multiply, capped at 4×. */
 export function cadenceFactor(s: DeviceState): number {
@@ -33,13 +28,11 @@ export function cadenceFactor(s: DeviceState): number {
   if (s.lowPower) factor *= 2;
   factor *= { serious: 2, critical: 4 }[s.thermal as string] ?? 1;
   factor *= { warning: 2, critical: 4 }[s.memory as string] ?? 1;
-  if (unplugged(s) && s.batteryCharge! <= 0.2) factor *= 2;
   return Math.min(factor, 4);
 }
 
-/** The soft holds a device raises: Low Data Mode / Data Saver, battery at 10 % unplugged. */
-export const softHold = (s: DeviceState) =>
-  s.networkConstrained === true || (unplugged(s) && s.batteryCharge! <= 0.1);
+/** The soft hold a device raises: Low Data Mode / Data Saver. */
+export const softHold = (s: DeviceState) => s.networkConstrained === true;
 
 /** What changed since the last state, as the records SPEC names — one per group, on change only. */
 export function changes(prev: DeviceState, next: DeviceState): Array<[string, Attributes]> {
@@ -67,20 +60,6 @@ export function changes(prev: DeviceState, next: DeviceState): Array<[string, At
   }
   if (changed('memory')) {
     out.push(['lk.device.memory.changed', { 'lk.device.memory.pressure': next.memory }]);
-  }
-  // On charging change, and when the level crosses 20 % or 10 % unplugged — never per percent.
-  const crossed = (threshold: number) =>
-    prev.batteryCharge !== undefined &&
-    next.batteryCharge !== undefined &&
-    prev.batteryCharge > threshold !== next.batteryCharge > threshold;
-  if (
-    next.batteryState !== undefined &&
-    (changed('batteryState') || (unplugged(next) && (crossed(0.2) || crossed(0.1))))
-  ) {
-    out.push([
-      'lk.device.battery.changed',
-      { 'hw.battery.charge': next.batteryCharge, 'hw.battery.state': next.batteryState },
-    ]);
   }
   return out;
 }

@@ -125,8 +125,6 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
       thermal: 'serious',
       lowPower: true,
       memory: 'warning',
-      batteryCharge: 0.15,
-      batteryState: 'discharging',
       networkType: 'cell',
       networkExpensive: true,
     });
@@ -238,7 +236,6 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
       'lk.device.thermal.changed',
       'lk.device.low_power.changed',
       'lk.device.memory.changed',
-      'lk.device.battery.changed',
       'lk.device.audio_route.changed',
       'lk.device.audio.interruption',
       'lk.device.capture.failed',
