@@ -401,6 +401,13 @@ export default class LocalVideoTrack extends LocalTrack<Track.Kind.Video> {
     await sender.setParameters(params);
   }
 
+  /**
+   * Sets a processor on this track, and wires its processed track into the simulcast codecs.
+   *
+   * The processor is destroyed when the track is stopped, which unpublishing and disconnecting
+   * both do by default, so it has to be set again after reconnecting. See {@link TrackProcessor}
+   * for the full lifecycle.
+   */
   async setProcessor(
     processor: TrackProcessor<Track.Kind.Video>,
     showProcessedStreamLocally = true,
@@ -482,10 +489,17 @@ export default class LocalVideoTrack extends LocalTrack<Track.Kind.Video> {
     // browser will reenable disabled codec/layers after new codec has been published,
     // so refresh subscribedCodecs after publish a new codec
     setTimeout(() => {
-      if (this.subscribedCodecs) {
-        this.setPublishingCodecs(this.subscribedCodecs);
-      }
+      this.refreshSubscribedCodecs();
     }, refreshSubscribedCodecAfterNewCodec);
+  }
+
+  /** @interal */
+  async refreshSubscribedCodecs() {
+    if (this.subscribedCodecs) {
+      return this.setPublishingCodecs(this.subscribedCodecs).catch((e) =>
+        this.log.warn(`failed to refresh codec for track`, { ...this.logContext, error: e }),
+      );
+    }
   }
 
   /**

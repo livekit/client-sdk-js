@@ -1,7 +1,7 @@
 import { describe, expect, inject, test, vi } from 'vitest';
 import { configureTelemetryHost, disableTelemetry, telemetry } from '.';
 import { getLogger } from '../logger';
-import Room from '../room/Room';
+import { Room } from '../room/Room';
 import { RoomEvent } from '../room/events';
 import { Track } from '../room/track/Track';
 import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';

@@ -10,8 +10,11 @@ import {
 } from '@livekit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import MockMediaStreamTrack from '../test/MockMediaStreamTrack';
-import Room, { ConnectionState } from './Room';
+import { stubMissingDeflateRawSupport } from '../test/compressionStreamStubs';
+import RTCEngine from './RTCEngine';
+import { ConnectionState, Room } from './Room';
 import { roomConnectOptionDefaults, roomOptionDefaults } from './defaults';
+import { ConnectionError, ConnectionErrorReason } from './errors';
 import { EngineEvent, ParticipantEvent, RoomEvent } from './events';
 import RemoteParticipant from './participant/RemoteParticipant';
 import RemoteTrackPublication from './track/RemoteTrackPublication';
@@ -46,8 +49,8 @@ describe('Active device switch', () => {
 });
 
 describe('Room signaling options', () => {
-  it('advertises packet trailer capability when E2EE can handle trailers', async () => {
-    const room = new Room();
+  /** Drives `connectSignal` with E2EE enabled against a stub engine, returning the `join` mock. */
+  async function connectSignalWithE2EE(room: Room) {
     const join = vi.fn().mockResolvedValue({
       joinResponse: new JoinResponse({
         room: { name: 'test-room', sid: 'room-sid' },
@@ -59,7 +62,7 @@ describe('Room signaling options', () => {
 
     (
       room as unknown as {
-        e2eeManager: unknown;
+        slots: { e2eeManager: unknown };
         connectSignal: (
           url: string,
           token: string,
@@ -69,7 +72,7 @@ describe('Room signaling options', () => {
           abortController: AbortController,
         ) => Promise<JoinResponse>;
       }
-    ).e2eeManager = {};
+    ).slots.e2eeManager = {};
 
     await (
       room as unknown as {
@@ -91,19 +94,44 @@ describe('Room signaling options', () => {
       new AbortController(),
     );
 
+    return join;
+  }
+
+  function expectCapabilities(
+    join: ReturnType<typeof vi.fn>,
+    clientInfoCapabilities: Array<ClientInfo_Capability>,
+  ) {
     expect(join).toHaveBeenCalledWith(
       'wss://test.livekit.io',
       'test-token',
       expect.objectContaining({
-        clientInfoCapabilities: [
-          ClientInfo_Capability.CAP_PACKET_TRAILER,
-          ClientInfo_Capability.CAP_COMPRESSION_DEFLATE_RAW,
-        ],
+        clientInfoCapabilities,
         e2eeEnabled: true,
       }),
       expect.any(AbortSignal),
       false,
     );
+  }
+
+  it('advertises packet trailer capability when E2EE can handle trailers', async () => {
+    const join = await connectSignalWithE2EE(new Room());
+
+    expectCapabilities(join, [
+      ClientInfo_Capability.CAP_PACKET_TRAILER,
+      ClientInfo_Capability.CAP_COMPRESSION_DEFLATE_RAW,
+    ]);
+  });
+
+  it('does not advertise deflate-raw compression when the runtime cannot decompress it', async () => {
+    const restoreCompressionStreams = stubMissingDeflateRawSupport();
+    try {
+      const join = await connectSignalWithE2EE(new Room());
+
+      // Otherwise peers would compress what they send us and we'd have to drop it.
+      expectCapabilities(join, [ClientInfo_Capability.CAP_PACKET_TRAILER]);
+    } finally {
+      restoreCompressionStreams();
+    }
   });
 });
 
@@ -319,5 +347,211 @@ describe('stream state updates', () => {
 
     expect(roomEvents).not.toHaveBeenCalled();
     expect(participantEvents).not.toHaveBeenCalled();
+  });
+});
+
+describe('audio context ownership', () => {
+  class StubAudioContext {
+    state: AudioContextState = 'running';
+
+    closed = false;
+
+    async close() {
+      this.closed = true;
+      this.state = 'closed';
+    }
+
+    async resume() {
+      this.state = 'running';
+    }
+  }
+
+  const created: StubAudioContext[] = [];
+
+  function stubAudioContext() {
+    created.length = 0;
+    vi.stubGlobal(
+      'AudioContext',
+      class extends StubAudioContext {
+        constructor() {
+          super();
+          created.push(this);
+        }
+      },
+    );
+  }
+
+  /** `acquireAudioContext` and `releaseAudioContext` are private */
+  function internals(room: Room) {
+    return room as unknown as {
+      acquireAudioContext: () => Promise<void>;
+      releaseAudioContext: (retained?: unknown[]) => Promise<void>;
+      audioContext?: StubAudioContext;
+      ownsAudioContext: boolean;
+      localParticipant: { setAudioContext: (ctx: AudioContext | undefined) => Promise<void> };
+    };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('closes a context it created for a webAudioMix object that supplies none', async () => {
+    stubAudioContext();
+    const room = internals(new Room({ webAudioMix: {} }));
+
+    await room.acquireAudioContext();
+    expect(created).toHaveLength(1);
+    expect(room.ownsAudioContext).toBe(true);
+    expect(room.audioContext).toBe(created[0]);
+
+    await room.releaseAudioContext();
+    expect(created[0].closed).toBe(true);
+    expect(room.audioContext).toBeUndefined();
+  });
+
+  it('leaves a supplied context open', async () => {
+    stubAudioContext();
+    const provided = new StubAudioContext();
+    const room = internals(
+      new Room({ webAudioMix: { audioContext: provided as unknown as AudioContext } }),
+    );
+
+    await room.acquireAudioContext();
+    expect(room.ownsAudioContext).toBe(false);
+    expect(created).toHaveLength(0);
+
+    await room.releaseAudioContext();
+    expect(provided.closed).toBe(false);
+  });
+
+  it('closes the context even when a retained track fails to detach', async () => {
+    stubAudioContext();
+    const room = internals(new Room({ webAudioMix: {} }));
+    await room.acquireAudioContext();
+
+    const retained = { setAudioContext: () => Promise.reject(new Error('detach failed')) };
+    await room.releaseAudioContext([retained]);
+
+    expect(created[0].closed).toBe(true);
+  });
+
+  it('does not build a context for an acquire queued behind a release', async () => {
+    stubAudioContext();
+    const room = internals(new Room({ webAudioMix: {} }));
+    await room.acquireAudioContext();
+    expect(created).toHaveLength(1);
+
+    // `startAudio` reads `audioContextReleased` before it waits on the mutex, so its acquire can
+    // already be queued behind a disconnect by the time the flag is set
+    const released = room.releaseAudioContext();
+    const acquired = room.acquireAudioContext();
+    await Promise.all([released, acquired]);
+
+    expect(created).toHaveLength(1);
+    expect(created[0].closed).toBe(true);
+    expect(room.audioContext).toBeUndefined();
+  });
+
+  it('closes the outgoing context even when a participant fails to move off it', async () => {
+    stubAudioContext();
+    const room = internals(new Room({ webAudioMix: {} }));
+    await room.acquireAudioContext();
+
+    vi.spyOn(room.localParticipant, 'setAudioContext').mockRejectedValue(new Error('move failed'));
+    await room.releaseAudioContext();
+
+    expect(created[0].closed).toBe(true);
+  });
+});
+
+describe('connection attempt racing disconnect (#2150)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  type AttemptConnection = (
+    url: string,
+    token: string,
+    opts: undefined,
+    abortController: AbortController,
+  ) => Promise<void>;
+
+  /** Starts a connection attempt whose signal join stays pending until `failJoin` is called. */
+  async function startAttempt(room: Room) {
+    let failJoin!: () => void;
+    vi.spyOn(RTCEngine.prototype, 'join').mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          failJoin = () => reject(ConnectionError.cancelled('Connection aborted'));
+        }),
+    );
+    const engine = room.engine;
+    const abortController = new AbortController();
+    (room as unknown as { abortController: AbortController }).abortController = abortController;
+    room.state = ConnectionState.Connecting;
+    const attempt = (room as unknown as { attemptConnection: AttemptConnection }).attemptConnection(
+      'ws://localhost:7880',
+      'token',
+      undefined,
+      abortController,
+    );
+    await vi.waitFor(() => expect(failJoin).toBeDefined());
+    return { attempt, engine, failJoin };
+  }
+
+  it('rejects as cancelled when disconnect() clears the engine mid-join', async () => {
+    const room = new Room();
+    const { attempt, engine, failJoin } = await startAttempt(room);
+    const close = vi.spyOn(engine, 'close');
+
+    await room.disconnect();
+    expect(room.engine).toBeUndefined();
+    failJoin();
+
+    await expect(attempt).rejects.toMatchObject({ reason: ConnectionErrorReason.Cancelled });
+    expect(close).toHaveBeenCalled();
+  });
+
+  it('leaves a newer connect() alone when a stale join fails', async () => {
+    // connect() bails out unless the runtime looks like it supports WebRTC
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTrack() {}
+      },
+    );
+    let failStaleJoin!: () => void;
+    vi.spyOn(RTCEngine.prototype, 'join')
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            failStaleJoin = () => reject(ConnectionError.cancelled('Connection aborted'));
+          }),
+      )
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const room = new Room();
+
+    const stale = room.connect('ws://localhost:7880', 'token');
+    await vi.waitFor(() => expect(failStaleJoin).toBeDefined());
+    await room.disconnect();
+    await expect(stale).rejects.toMatchObject({ reason: ConnectionErrorReason.Cancelled });
+
+    room.connect('ws://localhost:7880', 'token').catch(() => {});
+    await vi.waitFor(() => expect(RTCEngine.prototype.join).toHaveBeenCalledTimes(2));
+    const newerEngine = room.engine;
+    const close = vi.spyOn(newerEngine, 'close');
+    const disconnected = vi.fn();
+    room.on(RoomEvent.Disconnected, disconnected);
+
+    failStaleJoin();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(room.state).toBe(ConnectionState.Connecting);
+    expect(room.engine).toBe(newerEngine);
+    expect(close).not.toHaveBeenCalled();
+    expect(disconnected).not.toHaveBeenCalled();
   });
 });

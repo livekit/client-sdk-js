@@ -5,7 +5,7 @@
 import type { TelemetryRecord } from './otlp';
 
 /**
- * @internal The write-ahead cache a host supplies (React Native: a directory of files). A call that
+ * The write-ahead cache a host supplies (React Native: a directory of files). A call that
  * cannot reach the store right now throws; `read` returning `undefined` means the batch is gone.
  */
 export interface TelemetryStorage {

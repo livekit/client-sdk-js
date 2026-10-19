@@ -8,7 +8,7 @@ import type { Attributes } from './otlp';
 export type NetworkType =
   'wifi' | 'cell' | 'wired' | 'vpn' | 'bluetooth' | 'other' | 'unavailable' | 'unknown';
 
-/** @internal What a host reports about the device; every field optional, reported on change. */
+/** What a host reports about the device; every field optional, reported on change. */
 export interface DeviceState {
   appState?: 'foreground' | 'background';
   networkType?: NetworkType;
