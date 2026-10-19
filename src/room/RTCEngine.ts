@@ -2186,6 +2186,7 @@ export type EngineEventCallbacks = {
   restarted: () => void;
   signalResumed: () => void;
   signalRestarted: (joinResp: JoinResponse) => void;
+  /** @internal */
   signalOpened: () => void;
   closing: () => void;
   mediaTrackAdded: (
