@@ -15,7 +15,7 @@
       "groupName": "devDependencies (non-major)"
     },
     {
-      "description": "LiveKit packages and actions, the verwalter action among them: update as soon as they are released",
+      "description": "LiveKit packages and actions: update as soon as they are released",
       "matchSourceUrlPrefixes": ["https://github.com/livekit/"],
       "rangeStrategy": "replace",
       "groupName": "LiveKit dependencies",
