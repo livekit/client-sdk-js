@@ -73,7 +73,6 @@ import type { DataPublishOptions } from '../types';
 import {
   Future,
   isAudioTrack,
-  isChromiumBased,
   isDeviceAcquisitionFailure,
   isFireFox,
   isLocalAudioTrack,
@@ -1967,8 +1966,9 @@ export class LocalParticipant extends Participant {
    */
   private async restartOnDefaultAudioDevice(track: LocalAudioTrack) {
     try {
-      if (isChromiumBased()) {
-        // only chrome has the notion of a literal `default` device
+      const devices = await DeviceManager.getInstance().getDevices('audioinput', false);
+      if (devices.some((device) => device.deviceId === 'default')) {
+        // the browser lists a literal `default` device (Chromium), which follows the OS default
         await track.setDeviceId({ exact: 'default' });
       } else {
         // just try to restart for other browsers and try to change the device id as a fallback in the catch clause

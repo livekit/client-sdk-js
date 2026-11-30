@@ -31,6 +31,7 @@ import MockMediaStreamTrack from '../test/MockMediaStreamTrack';
 import { stubMissingDeflateRawSupport } from '../test/compressionStreamStubs';
 import { subscribeToEvents } from '../utils/subscribeToEvents';
 import { BackOffStrategy } from './BackOffStrategy';
+import DeviceManager from './DeviceManager';
 import RTCEngine from './RTCEngine';
 import { RegionUrlProvider } from './RegionUrlProvider';
 import { ConnectionState, Room, type RoomEventCallbacks } from './Room';
@@ -116,6 +117,40 @@ describe('Active device switch', () => {
       expect(room.getActiveDevice('audiooutput')).toBe('speaker');
       expect(room.options.audioOutput?.deviceId).toBe('speaker');
     });
+  });
+});
+
+describe('default device change', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function selectDefaultDevices(deviceId: string) {
+    const room = new Room();
+    room.localParticipant.activeDeviceMap.set('audioinput', deviceId);
+    vi.spyOn(DeviceManager, 'getInstance').mockReturnValue({
+      previousDevices: [{ deviceId, kind: 'audioinput', label: 'Mic A' }],
+      getDevices: async () => [{ deviceId, kind: 'audioinput', label: 'Mic B' }],
+    } as unknown as DeviceManager);
+    const deviceChanged = vi.fn();
+    room.on(RoomEvent.ActiveDeviceChanged, deviceChanged);
+    return {
+      run: () =>
+        (room as unknown as { selectDefaultDevices(): Promise<void> }).selectDefaultDevices(),
+      deviceChanged,
+    };
+  }
+
+  it('reports a new OS default where the browser lists a literal default device', async () => {
+    const { run, deviceChanged } = selectDefaultDevices('default');
+    await run();
+    expect(deviceChanged).toHaveBeenCalledWith('audioinput', 'default');
+  });
+
+  it('ignores a changed label where the browser lists no literal default device', async () => {
+    const { run, deviceChanged } = selectDefaultDevices('mic-1');
+    await run();
+    expect(deviceChanged).not.toHaveBeenCalled();
   });
 });
 

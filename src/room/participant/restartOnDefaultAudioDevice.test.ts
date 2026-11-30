@@ -2,16 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import DeviceManager from '../DeviceManager';
 import type LocalAudioTrack from '../track/LocalAudioTrack';
 import { Track } from '../track/Track';
-import { isChromiumBased, markDeviceAcquisitionFailure } from '../utils';
+import { markDeviceAcquisitionFailure } from '../utils';
 import { LocalParticipant } from './LocalParticipant';
 
-vi.mock('../utils', async () => {
-  const actual = await vi.importActual('../utils');
-  return {
-    ...actual,
-    isChromiumBased: vi.fn(() => true),
-  };
-});
+// whether the first enumeration lists a literal `default` device, as Chromium does
+let listsDefault = true;
 
 type DefaultDeviceTestParticipant = {
   restartOnDefaultAudioDevice: (track: LocalAudioTrack) => Promise<void>;
@@ -48,7 +43,11 @@ function makeAudioTrack(
 }
 
 function stubAudioDevices(...deviceIds: string[]) {
-  const getDevices = vi.fn().mockResolvedValue(deviceIds.map((deviceId) => ({ deviceId })));
+  const devices = deviceIds.map((deviceId) => ({ deviceId }));
+  const getDevices = vi
+    .fn()
+    .mockResolvedValueOnce(listsDefault ? [{ deviceId: 'default' }, ...devices] : devices)
+    .mockResolvedValue(devices);
   vi.spyOn(DeviceManager, 'getInstance').mockReturnValue({
     getDevices,
   } as unknown as DeviceManager);
@@ -57,7 +56,7 @@ function stubAudioDevices(...deviceIds: string[]) {
 
 describe('LocalParticipant restartOnDefaultAudioDevice', () => {
   beforeEach(() => {
-    vi.mocked(isChromiumBased).mockReturnValue(true);
+    listsDefault = true;
     stubAudioDevices('mic-1', 'mic-2');
   });
 
@@ -152,7 +151,8 @@ describe('LocalParticipant restartOnDefaultAudioDevice', () => {
   });
 
   it('keeps the existing device id on a browser without a literal default', async () => {
-    vi.mocked(isChromiumBased).mockReturnValue(false);
+    listsDefault = false;
+    stubAudioDevices('mic-1', 'mic-2');
     const setDeviceId = vi.fn();
     const restartTrack = vi.fn().mockResolvedValue(undefined);
     const participant = makeDefaultDeviceParticipant();
@@ -164,7 +164,8 @@ describe('LocalParticipant restartOnDefaultAudioDevice', () => {
   });
 
   it('switches device when a browser without a literal default cannot reacquire', async () => {
-    vi.mocked(isChromiumBased).mockReturnValue(false);
+    listsDefault = false;
+    stubAudioDevices('mic-1', 'mic-2');
     const setDeviceId = vi.fn();
     const restartTrack = vi.fn().mockRejectedValue(errorNamed('OverconstrainedError'));
     const participant = makeDefaultDeviceParticipant();

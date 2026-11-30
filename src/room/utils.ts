@@ -248,7 +248,7 @@ export function isStopTransceiverSupportedByServer(serverProtocol?: number): boo
 }
 
 export function supportsSetSinkId(elm?: HTMLMediaElement): boolean {
-  if (!document || isSafariBased()) {
+  if (!document) {
     return false;
   }
   if (!elm) {
