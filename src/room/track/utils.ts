@@ -1,7 +1,7 @@
 import { TrackInfo, TrackPublishedResponse, TrackSource, VideoQuality } from '@livekit/protocol';
 import log from '../../logger';
 import { cloneDeep } from '../../utils/cloneDeep';
-import { isSafari, sleep } from '../utils';
+import { isSafariBased, sleep } from '../utils';
 import { Track } from './Track';
 import type { TrackPublication } from './TrackPublication';
 import {
@@ -230,7 +230,7 @@ export function screenCaptureToDisplayMediaStreamOptions(
   // treat 0 as uncapped
   if (options.resolution && options.resolution.width > 0 && options.resolution.height > 0) {
     videoConstraints = typeof videoConstraints === 'boolean' ? {} : videoConstraints;
-    if (isSafari()) {
+    if (isSafariBased()) {
       videoConstraints = {
         ...videoConstraints,
         width: { max: options.resolution.width },

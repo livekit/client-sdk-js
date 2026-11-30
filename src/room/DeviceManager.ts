@@ -1,5 +1,5 @@
 import log from '../logger';
-import { isSafari } from './utils';
+import { isSafariBased } from './utils';
 
 const defaultId = 'default';
 
@@ -44,7 +44,7 @@ export default class DeviceManager {
     if (
       requestPermissions &&
       // for safari we need to skip this check, as otherwise it will re-acquire user media and fail on iOS https://bugs.webkit.org/show_bug.cgi?id=179363
-      !(isSafari() && this.hasDeviceInUse(kind))
+      !(isSafariBased() && this.hasDeviceInUse(kind))
     ) {
       const isDummyDeviceOrEmpty =
         devices.filter((d) => !kind || d.kind === kind).length === 0 ||

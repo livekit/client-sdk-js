@@ -7,7 +7,7 @@ import log, { LoggerNames, getLogger } from '../logger';
 import { debounce } from './debounce';
 import { NegotiationError, UnexpectedConnectionState } from './errors';
 import type { LoggerOptions } from './types';
-import { ddExtensionURI, isSVCCodec, isSafari } from './utils';
+import { ddExtensionURI, isSVCCodec, isSafariBased } from './utils';
 
 interface TrackBitrateInfo {
   cid?: string;
@@ -731,7 +731,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
                   appliedVideoStartBitrate;
               }
 
-              if (isSVCCodec(trackbr.codec) && !isSafari()) {
+              if (isSVCCodec(trackbr.codec) && !isSafariBased()) {
                 this.ddExtID = ensureVideoDDExtension(media, sdpParsed, this.ddExtID);
               }
             }

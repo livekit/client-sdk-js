@@ -13,7 +13,7 @@ import type { NonSharedUint8Array } from '../../type-polyfills/non-shared-typed-
 import { TrackEvent } from '../events';
 import { summarizeStatsReport } from '../statsSummary';
 import type { LoggerOptions } from '../types';
-import { isChromiumBased, isFireFox, isSafari, isWeb } from '../utils';
+import { isChromiumBased, isFireFox, isSafariBased, isWeb } from '../utils';
 import type { TrackProcessor } from './processor/types';
 import { getLogContextFromTrack } from './utils';
 
@@ -404,7 +404,7 @@ export function attachToElement(track: MediaStreamTrack, element: HTMLMediaEleme
     mediaStream.addTrack(track);
   }
 
-  if (!isSafari() || !(element instanceof HTMLVideoElement)) {
+  if (!isSafariBased() || !(element instanceof HTMLVideoElement)) {
     // when in low power mode (applies to both macOS and iOS), Safari will show a play/pause overlay
     // when a video starts that has the `autoplay` attribute is set.
     // we work around this by _not_ setting the autoplay attribute on safari and instead call `setTimeout(() => el.play(),0)` further down
@@ -419,7 +419,7 @@ export function attachToElement(track: MediaStreamTrack, element: HTMLMediaEleme
   // avoid flicker
   if (element.srcObject !== mediaStream) {
     element.srcObject = mediaStream;
-    if ((isSafari() || isFireFox()) && element instanceof HTMLVideoElement) {
+    if ((isSafariBased() || isFireFox()) && element instanceof HTMLVideoElement) {
       // Firefox also has a timing issue where video doesn't actually get attached unless
       // performed out-of-band
       // Safari 15 has a bug where in certain layouts, video element renders

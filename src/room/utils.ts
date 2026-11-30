@@ -68,7 +68,7 @@ export function supportsAV1(): boolean {
   if (!('getCapabilities' in RTCRtpSender)) {
     return false;
   }
-  if (isSafari() || isFireFox()) {
+  if (isSafariBased() || isFireFox()) {
     // Safari 17 on iPhone14 reports AV1 capability, but does not actually support it
     // Firefox does support AV1, but SVC publishing is not supported
     return false;
@@ -95,7 +95,7 @@ export function supportsVP9(): boolean {
     // https://bugzilla.mozilla.org/show_bug.cgi?id=1633876
     return false;
   }
-  if (isSafari() && (compareWebKitVersion(getBrowser(), '16') ?? 0) < 0) {
+  if ((compareWebKitVersion(getBrowser(), '16') ?? 0) < 0) {
     // Safari 16 and below does not support VP9
     return false;
   }
@@ -304,6 +304,10 @@ export function isScriptTransformSupportedForWorker(): boolean {
   );
 }
 
+/**
+ * @deprecated Use {@link isSafariBased}. Every browser on iOS runs WebKit, so a check for the Safari
+ * name alone misses the same engine bugs in Chrome and Firefox on iOS.
+ */
 export function isSafari(): boolean {
   return getBrowser()?.name === 'Safari';
 }
