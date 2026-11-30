@@ -1341,6 +1341,96 @@ describe('SignalClient.connect', () => {
     });
   });
 
+  describe('Last pong time on a resume', () => {
+    /** Joins on the v0 path with a `closed` promise the test controls. */
+    async function joinOnV0Path() {
+      let closeTransport: (info: WebSocketCloseInfo) => void = () => {};
+      const closed = new Promise<WebSocketCloseInfo>((resolve) => {
+        closeTransport = resolve;
+      });
+      mockWebSocketStream({
+        connection: createMockConnection(
+          createMockReadableStream([createSignalResponse('join', createJoinResponse())]),
+        ),
+        closed,
+      });
+      await signalClient.join(
+        'wss://test.livekit.io',
+        'test-token',
+        defaultOptions,
+        undefined,
+        true,
+      );
+      return closeTransport;
+    }
+
+    /** Resumes and returns the query parameters of the request. */
+    async function resume() {
+      let capturedUrl = '';
+      mockWebSocketStream({
+        connection: createMockConnection(
+          createMockReadableStream([
+            createSignalResponse('reconnect', new ReconnectResponse({ iceServers: [] })),
+          ]),
+        ),
+        onUrl: (url) => {
+          capturedUrl = url;
+        },
+      });
+      await signalClient.reconnect('wss://test.livekit.io', 'test-token', 'PA_session');
+      return new URL(capturedUrl).searchParams;
+    }
+
+    function pongResp(timestamp: number) {
+      return new SignalResponse({
+        message: {
+          case: 'pongResp',
+          value: { lastPingTimestamp: BigInt(Date.now()), timestamp: BigInt(timestamp) },
+        },
+      });
+    }
+
+    it.each([
+      ['pong', new SignalResponse({ message: { case: 'pong', value: BigInt(1234) } })],
+      ['pongResp', pongResp(1234)],
+    ])('sends the server time of the last %s', async (_, response) => {
+      await joinOnV0Path();
+      (signalClient as any).handleSignalResponse(response);
+
+      expect((await resume()).get('last_pong_timestamp')).toBe('1234');
+    });
+
+    it('sends nothing when no pong was processed', async () => {
+      await joinOnV0Path();
+
+      expect((await resume()).has('last_pong_timestamp')).toBe(false);
+    });
+
+    it('keeps the time of the last pong processed before the transport was lost', async () => {
+      const closeTransport = await joinOnV0Path();
+      (signalClient as any).handleSignalResponse(pongResp(1000));
+
+      closeTransport({ closeCode: 1006, reason: 'transport lost' });
+      await vi.waitFor(() =>
+        expect(signalClient.currentState).toBe(SignalConnectionState.DISCONNECTED),
+      );
+      // the read loop can still deliver a pong from the transport that was given up on
+      (signalClient as any).handleSignalResponse(pongResp(2000));
+
+      expect((await resume()).get('last_pong_timestamp')).toBe('1000');
+    });
+
+    it('does not carry the time into a new session', async () => {
+      await joinOnV0Path();
+      (signalClient as any).handleSignalResponse(pongResp(1000));
+      await signalClient.close();
+
+      await joinOnV0Path();
+
+      expect((await resume()).has('last_pong_timestamp')).toBe(false);
+    });
+  });
+
   describe('Establishing over an existing session', () => {
     async function joinSuccessfully() {
       mockWebSocketStream({
