@@ -1976,6 +1976,10 @@ export class LocalParticipant extends Participant {
   private async restartOnDefaultAudioDevice(track: LocalAudioTrack) {
     try {
       const devices = await DeviceManager.getInstance().getDevices('audioinput', false);
+      // a disconnect can stop the track during the enumeration, and a restart would re-open the device
+      if (track.isStopped) {
+        return;
+      }
       if (devices.some((device) => device.deviceId === 'default')) {
         // the browser lists a literal `default` device (Chromium), which follows the OS default
         await track.setDeviceId({ exact: 'default' });
@@ -1995,6 +1999,9 @@ export class LocalParticipant extends Participant {
       );
       // permission is already granted at this point, so skip the probe that would re-acquire media
       const allDevices = await DeviceManager.getInstance().getDevices('audioinput', false);
+      if (track.isStopped) {
+        return;
+      }
       await track.setDeviceId(allDevices?.[0]?.deviceId ?? 'default');
     }
   }

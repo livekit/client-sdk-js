@@ -31,14 +31,13 @@ function errorNamed(name: string) {
 function makeAudioTrack(
   setDeviceId: ReturnType<typeof vi.fn>,
   restartTrack: ReturnType<typeof vi.fn> = vi.fn(),
-  isStopped = false,
 ) {
   return {
     sid: 'track-sid',
     source: Track.Source.Microphone,
     setDeviceId,
     restartTrack,
-    isStopped,
+    isStopped: false,
   } as unknown as LocalAudioTrack;
 }
 
@@ -140,12 +139,50 @@ describe('LocalParticipant restartOnDefaultAudioDevice', () => {
   });
 
   it('does not retry a track the user stopped while the first attempt was in flight', async () => {
-    const setDeviceId = vi.fn().mockRejectedValue(errorNamed('OverconstrainedError'));
+    const setDeviceId = vi.fn();
+    const track = makeAudioTrack(setDeviceId);
+    setDeviceId.mockImplementation(async () => {
+      (track as { isStopped: boolean }).isStopped = true;
+      throw errorNamed('OverconstrainedError');
+    });
     const participant = makeDefaultDeviceParticipant();
 
-    await expect(
-      participant.restartOnDefaultAudioDevice(makeAudioTrack(setDeviceId, vi.fn(), true)),
-    ).rejects.toThrow();
+    await expect(participant.restartOnDefaultAudioDevice(track)).rejects.toThrow();
+
+    expect(setDeviceId).toHaveBeenCalledOnce();
+  });
+
+  it('does not restart a track that was stopped during the enumeration', async () => {
+    const setDeviceId = vi.fn();
+    const restartTrack = vi.fn();
+    const track = makeAudioTrack(setDeviceId, restartTrack);
+    const getDevices = stubAudioDevices('mic-1');
+    getDevices.mockReset().mockImplementation(async () => {
+      (track as { isStopped: boolean }).isStopped = true;
+      return [{ deviceId: 'default' }, { deviceId: 'mic-1' }];
+    });
+    const participant = makeDefaultDeviceParticipant();
+
+    await participant.restartOnDefaultAudioDevice(track);
+
+    expect(setDeviceId).not.toHaveBeenCalled();
+    expect(restartTrack).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back to another device when the track was stopped during that enumeration', async () => {
+    const setDeviceId = vi.fn().mockRejectedValueOnce(errorNamed('OverconstrainedError'));
+    const track = makeAudioTrack(setDeviceId);
+    const getDevices = stubAudioDevices('mic-1');
+    getDevices
+      .mockReset()
+      .mockResolvedValueOnce([{ deviceId: 'default' }, { deviceId: 'mic-1' }])
+      .mockImplementationOnce(async () => {
+        (track as { isStopped: boolean }).isStopped = true;
+        return [{ deviceId: 'mic-1' }];
+      });
+    const participant = makeDefaultDeviceParticipant();
+
+    await participant.restartOnDefaultAudioDevice(track);
 
     expect(setDeviceId).toHaveBeenCalledOnce();
   });
