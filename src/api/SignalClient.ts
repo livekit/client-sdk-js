@@ -89,7 +89,7 @@ interface ConnectOpts extends SignalOptions {
   /** internal */
   reconnectReason?: number;
   /** internal */
-  lastPongTimestamp?: bigint;
+  lastPongTimestamp?: string;
   /** internal */
   sid?: string;
 }
@@ -317,8 +317,11 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
 
   private pingTimeoutDuration: number | undefined;
 
-  /** server `timestamp` of the last pong processed, the server replays missed updates from it on a resume */
-  private lastPongTimestamp: bigint | undefined;
+  /**
+   * server `timestamp` of the last pong processed, the server replays missed updates from it on a resume.
+   * A string because protobuf-es decodes int64 as a string where `BigInt` is not supported.
+   */
+  private lastPongTimestamp: string | undefined;
 
   private pingIntervalDuration: number | undefined;
 
@@ -1154,7 +1157,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     // only a pong from a live transport counts, the read loop can still deliver one after the
     // transport was given up on
     if (!this.isDisconnected) {
-      this.lastPongTimestamp = timestamp;
+      this.lastPongTimestamp = timestamp.toString();
     }
   }
 
@@ -1437,7 +1440,7 @@ function createConnectionParams(
   }
 
   if (opts.lastPongTimestamp) {
-    params.set('last_pong_timestamp', opts.lastPongTimestamp.toString());
+    params.set('last_pong_timestamp', opts.lastPongTimestamp);
   }
 
   // @ts-ignore
@@ -1472,6 +1475,9 @@ async function createJoinRequestConnectionParams(
   });
   if (opts.reconnectReason) {
     joinRequest.reconnectReason = opts.reconnectReason;
+  }
+  if (opts.lastPongTimestamp) {
+    joinRequest.lastPongTimestamp = protoInt64.parse(opts.lastPongTimestamp);
   }
   const joinRequestBytes = joinRequest.toBinary();
   let requestBytes: Uint8Array;
