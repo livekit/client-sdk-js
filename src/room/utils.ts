@@ -388,11 +388,12 @@ function isWebKitBased(browser: BrowserDetails | undefined): boolean {
 
 /**
  * WebKit before 12 ends the track on `replaceTrack(null)`, see
- * https://bugs.webkit.org/show_bug.cgi?id=184911. An unknown version counts as fixed: iPadOS sends
- * its Mac user agent only from iPadOS 13.
+ * https://bugs.webkit.org/show_bug.cgi?id=184911. WebKit 12 also first exposed the
+ * `RTCPeerConnectionIceEvent` constructor, so its presence proves the fix, also in web views that
+ * send no version. Other engines are not affected, and React Native may lack the global.
  */
 export function supportsPauseUpstream(): boolean {
-  return (compareWebKitVersion(getBrowser(), '12.0') ?? 0) >= 0;
+  return !isWebKitBased(getBrowser()) || typeof RTCPeerConnectionIceEvent !== 'undefined';
 }
 
 /**

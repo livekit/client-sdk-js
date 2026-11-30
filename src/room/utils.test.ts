@@ -431,18 +431,26 @@ describe('WebKit version checks', () => {
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 
   describe('supportsPauseUpstream', () => {
-    it('is supported in web views on current iOS and iPadOS', () => {
+    it('is supported in web views that expose RTCPeerConnectionIceEvent', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', class {});
       stubUserAgent(iPhoneWebView('18_7'));
       expect(supportsPauseUpstream()).toBe(true);
       stubUserAgent(IPAD_WEB_VIEW);
       expect(supportsPauseUpstream()).toBe(true);
     });
 
-    it('is not supported before WebKit 12', () => {
+    it('is not supported in WebKit without RTCPeerConnectionIceEvent, which means before 12', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', undefined);
       stubUserAgent(safari('11.1'));
       expect(supportsPauseUpstream()).toBe(false);
-      stubUserAgent(iPhoneWebView('11_4'));
+      stubUserAgent(IPAD_WEB_VIEW);
       expect(supportsPauseUpstream()).toBe(false);
+    });
+
+    it('does not depend on the global outside WebKit', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', undefined);
+      stubUserAgent(CHROME);
+      expect(supportsPauseUpstream()).toBe(true);
     });
   });
 
