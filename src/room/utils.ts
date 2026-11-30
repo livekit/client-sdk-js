@@ -8,7 +8,7 @@ import {
 } from '@livekit/protocol';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import TypedPromise from '../utils/TypedPromise';
-import { getBrowser } from '../utils/browserParser';
+import { type BrowserDetails, getBrowser } from '../utils/browserParser';
 import { type Throws } from '../utils/throws';
 import { clientProtocol, protocolVersion, version } from '../version';
 import { type ConnectionError, ConnectionErrorReason } from './errors';
@@ -95,7 +95,7 @@ export function supportsVP9(): boolean {
     // https://bugzilla.mozilla.org/show_bug.cgi?id=1633876
     return false;
   }
-  if (isSafari() && (compareWebKitVersion('16') ?? 0) < 0) {
+  if (isSafari() && (compareWebKitVersion(getBrowser(), '16') ?? 0) < 0) {
     // Safari 16 and below does not support VP9
     return false;
   }
@@ -364,8 +364,10 @@ const frozenIOSVersion = '18.6';
  * - An in-app web view (`WKWebView`) sends no `Version/` token, and on iPadOS and macOS its
  *   OS token is frozen at `10.15.7`, so neither can tell.
  */
-function compareWebKitVersion(threshold: string): number | undefined {
-  const browser = getBrowser();
+function compareWebKitVersion(
+  browser: BrowserDetails | undefined,
+  threshold: string,
+): number | undefined {
   if (browser?.name === 'Safari' && browser.version) {
     return compareVersions(browser.version, threshold);
   }
@@ -396,7 +398,7 @@ export function isSafariSvcApi(): boolean {
   if (!isSafariBased()) {
     return false;
   }
-  const result = compareWebKitVersion('18.3');
+  const result = compareWebKitVersion(getBrowser(), '18.3');
   if (result !== undefined) {
     return result > 0;
   }
@@ -420,13 +422,14 @@ export function isMobile(): boolean {
  * https://bugs.webkit.org/show_bug.cgi?id=257803.
  */
 export function isE2EESimulcastSupported(): boolean {
-  if (!getBrowser()) {
+  const browser = getBrowser();
+  if (!browser) {
     return false;
   }
   if (!isSafariBased()) {
     return true;
   }
-  const result = compareWebKitVersion('17.2');
+  const result = compareWebKitVersion(browser, '17.2');
   if (result !== undefined) {
     return result >= 0;
   }
