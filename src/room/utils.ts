@@ -308,9 +308,8 @@ export function isSafari(): boolean {
   return getBrowser()?.name === 'Safari';
 }
 
-export function isSafariBased(): boolean {
-  const b = getBrowser();
-  return b?.name === 'Safari' || b?.os === 'iOS';
+export function isSafariBased(browser: BrowserDetails | undefined = getBrowser()): boolean {
+  return browser?.name === 'Safari' || browser?.os === 'iOS';
 }
 
 /**
@@ -395,10 +394,11 @@ export function supportsPauseUpstream(): boolean {
  * WebKit 18.4 changed the legacy SVC API and requires `scaleResolutionDownBy` on each encoding.
  */
 export function isSafariSvcApi(): boolean {
-  if (!isSafariBased()) {
+  const browser = getBrowser();
+  if (!isSafariBased(browser)) {
     return false;
   }
-  const result = compareWebKitVersion(getBrowser(), '18.3');
+  const result = compareWebKitVersion(browser, '18.3');
   if (result !== undefined) {
     return result > 0;
   }
@@ -426,7 +426,7 @@ export function isE2EESimulcastSupported(): boolean {
   if (!browser) {
     return false;
   }
-  if (!isSafariBased()) {
+  if (!isSafariBased(browser)) {
     return true;
   }
   const result = compareWebKitVersion(browser, '17.2');
