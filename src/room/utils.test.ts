@@ -13,16 +13,19 @@ import {
   isBrowserSupported,
   isCompressionStreamSupported,
   isDeflateRawCompressionSupported,
+  isE2EESimulcastSupported,
   isIPadOS,
   isPermissionDeniedError,
   isSVCSimulcast,
   isSVCSimulcastSupportedByServer,
+  isSafariSvcApi,
   isStopTransceiverSupportedByServer,
   negotiateDependencyDescriptor,
   randomUUID,
   resetDeflateRawCompressionSupportCache,
   splitUtf8,
   supportsAdaptiveStream,
+  supportsPauseUpstream,
   toWebsocketUrl,
   usesLegacySVCEncodings,
 } from './utils';
@@ -405,6 +408,91 @@ describe('usesLegacySVCEncodings', () => {
   it('is legacy on react native regardless of chrome version', () => {
     vi.stubGlobal('navigator', { userAgent: chrome('120.0.0.0'), product: 'ReactNative' });
     expect(usesLegacySVCEncodings()).toBe(true);
+  });
+});
+
+describe('WebKit version checks', () => {
+  const stubUserAgent = (userAgent: string) =>
+    vi.stubGlobal('navigator', { userAgent, product: 'Gecko' });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const safari = (v: string) =>
+    `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${v} Safari/605.1.15`;
+  // in-app web views send no Version/ token (the default WKWebView user agent)
+  const iPhoneWebView = (ios: string) =>
+    `Mozilla/5.0 (iPhone; CPU iPhone OS ${ios} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`;
+  // iPadOS sends the Mac user agent, with the OS token frozen at 10_15_7
+  const IPAD_WEB_VIEW =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) MyApp/1.0';
+  const CHROME =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+  describe('supportsPauseUpstream', () => {
+    it('is supported in web views on current iOS and iPadOS', () => {
+      stubUserAgent(iPhoneWebView('18_7'));
+      expect(supportsPauseUpstream()).toBe(true);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(supportsPauseUpstream()).toBe(true);
+    });
+
+    it('is not supported before WebKit 12', () => {
+      stubUserAgent(safari('11.1'));
+      expect(supportsPauseUpstream()).toBe(false);
+      stubUserAgent(iPhoneWebView('11_4'));
+      expect(supportsPauseUpstream()).toBe(false);
+    });
+  });
+
+  describe('isSafariSvcApi', () => {
+    it('follows the Safari version', () => {
+      expect(isSafariSvcApi(getBrowser(safari('18.3')))).toBe(false);
+      expect(isSafariSvcApi(getBrowser(safari('18.4')))).toBe(true);
+    });
+
+    it('reads the frozen iOS 26 version as 18.6 or later', () => {
+      expect(isSafariSvcApi(getBrowser(iPhoneWebView('18_6')))).toBe(true);
+    });
+
+    it('probes the Cookie Store API when the user agent has no version', () => {
+      vi.stubGlobal('cookieStore', {});
+      expect(isSafariSvcApi(getBrowser(IPAD_WEB_VIEW))).toBe(true);
+    });
+
+    it('keeps the old behavior when neither the user agent nor the probe can tell', () => {
+      vi.stubGlobal('cookieStore', undefined);
+      expect(isSafariSvcApi(getBrowser(IPAD_WEB_VIEW))).toBe(false);
+    });
+
+    it('is false outside WebKit', () => {
+      vi.stubGlobal('cookieStore', {});
+      expect(isSafariSvcApi(getBrowser(CHROME))).toBe(false);
+    });
+  });
+
+  describe('isE2EESimulcastSupported', () => {
+    it('follows the iOS version in an iPhone web view', () => {
+      stubUserAgent(iPhoneWebView('17_1'));
+      expect(isE2EESimulcastSupported()).toBe(false);
+      stubUserAgent(iPhoneWebView('17_2'));
+      expect(isE2EESimulcastSupported()).toBe(true);
+    });
+
+    it('probes the Custom Highlight API in an iPad web view', () => {
+      stubUserAgent(IPAD_WEB_VIEW);
+      vi.stubGlobal('CSS', { highlights: new Map() });
+      expect(isE2EESimulcastSupported()).toBe(true);
+      vi.stubGlobal('CSS', {});
+      expect(isE2EESimulcastSupported()).toBe(false);
+    });
+
+    it('is supported outside WebKit', () => {
+      stubUserAgent(CHROME);
+      vi.stubGlobal('CSS', {});
+      expect(isE2EESimulcastSupported()).toBe(true);
+    });
   });
 });
 
