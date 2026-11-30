@@ -127,11 +127,10 @@ export function computeVideoEncodings(
     }
     // Browsers that read multiple encodings on an SVC codec as SVC rather than as
     // simulcast, see usesLegacySVCEncodings
-    const browser = getBrowser();
     if (usesLegacySVCEncodings()) {
       const bitratesRatio = sm.suffix == 'h' ? 2 : 3;
       // safari 18.4 uses a different svc API that requires scaleResolutionDownBy to be set.
-      const requireScale = isSafariSvcApi(browser);
+      const requireScale = isSafariSvcApi();
       for (let i = 0; i < sm.spatial; i += 1) {
         // in legacy SVC, scaleResolutionDownBy cannot be set
         encodings.push({

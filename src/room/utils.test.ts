@@ -456,27 +456,33 @@ describe('WebKit version checks', () => {
 
   describe('isSafariSvcApi', () => {
     it('follows the Safari version', () => {
-      expect(isSafariSvcApi(getBrowser(safari('18.3')))).toBe(false);
-      expect(isSafariSvcApi(getBrowser(safari('18.4')))).toBe(true);
+      stubUserAgent(safari('18.3'));
+      expect(isSafariSvcApi()).toBe(false);
+      stubUserAgent(safari('18.4'));
+      expect(isSafariSvcApi()).toBe(true);
     });
 
     it('reads the frozen iOS 26 version as 18.6 or later', () => {
-      expect(isSafariSvcApi(getBrowser(iPhoneWebView('18_6')))).toBe(true);
+      stubUserAgent(iPhoneWebView('18_6'));
+      expect(isSafariSvcApi()).toBe(true);
     });
 
     it('probes the Cookie Store API when the user agent has no version', () => {
       vi.stubGlobal('cookieStore', {});
-      expect(isSafariSvcApi(getBrowser(IPAD_WEB_VIEW))).toBe(true);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(isSafariSvcApi()).toBe(true);
     });
 
     it('keeps the old behavior when neither the user agent nor the probe can tell', () => {
       vi.stubGlobal('cookieStore', undefined);
-      expect(isSafariSvcApi(getBrowser(IPAD_WEB_VIEW))).toBe(false);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(isSafariSvcApi()).toBe(false);
     });
 
     it('is false outside WebKit', () => {
       vi.stubGlobal('cookieStore', {});
-      expect(isSafariSvcApi(getBrowser(CHROME))).toBe(false);
+      stubUserAgent(CHROME);
+      expect(isSafariSvcApi()).toBe(false);
     });
   });
 
