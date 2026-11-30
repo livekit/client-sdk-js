@@ -29,6 +29,7 @@ import {
   splitUtf8,
   supportsAdaptiveStream,
   supportsPauseUpstream,
+  supportsSetSinkId,
   toWebsocketUrl,
   usesLegacySVCEncodings,
 } from './utils';
@@ -519,6 +520,24 @@ describe('WebKit version checks', () => {
       vi.stubGlobal('CSS', {});
       expect(isE2EESimulcastSupported()).toBe(true);
     });
+  });
+});
+
+describe('supportsSetSinkId', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('follows the element, also in Safari, which has setSinkId from 18.4', () => {
+    vi.stubGlobal('navigator', {
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15',
+      product: 'Gecko',
+    });
+    expect(supportsSetSinkId({ setSinkId: async () => {} } as unknown as HTMLMediaElement)).toBe(
+      true,
+    );
+    expect(supportsSetSinkId({} as HTMLMediaElement)).toBe(false);
   });
 });
 
