@@ -528,16 +528,25 @@ describe('supportsSetSinkId', () => {
     vi.unstubAllGlobals();
   });
 
-  it('follows the element, also in Safari, which has setSinkId from 18.4', () => {
+  const withSetSinkId = { setSinkId: async () => {} } as unknown as HTMLMediaElement;
+
+  it('follows the element outside WebKit', () => {
+    vi.stubGlobal('navigator', {
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      product: 'Gecko',
+    });
+    expect(supportsSetSinkId(withSetSinkId)).toBe(true);
+    expect(supportsSetSinkId({} as HTMLMediaElement)).toBe(false);
+  });
+
+  it('stays off in WebKit, where setSinkId exists but does not route WebRTC audio', () => {
     vi.stubGlobal('navigator', {
       userAgent:
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15',
       product: 'Gecko',
     });
-    expect(supportsSetSinkId({ setSinkId: async () => {} } as unknown as HTMLMediaElement)).toBe(
-      true,
-    );
-    expect(supportsSetSinkId({} as HTMLMediaElement)).toBe(false);
+    expect(supportsSetSinkId(withSetSinkId)).toBe(false);
   });
 });
 
