@@ -1344,7 +1344,7 @@ describe('SignalClient.connect', () => {
   describe.each([
     ['v0', true],
     ['v1', false],
-  ])('Last pong time on a resume (%s path)', (_, useV0Path) => {
+  ])('Last pong time on a resume (%s path)', (_path, useV0Path) => {
     /** Joins with a `closed` promise the test controls. */
     async function join() {
       let closeTransport: (info: WebSocketCloseInfo) => void = () => {};
