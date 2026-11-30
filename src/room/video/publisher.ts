@@ -114,7 +114,25 @@ export function createVideoPublisher(room: CoreRoom, log: StructuredLogger): Vid
       req.width = dims.width;
       req.height = dims.height;
 
-      // for svc codecs, disable simulcast and use vp8 for backup codec
+      if (isSVCCodec(videoCodec) && track.source === Track.Source.ScreenShare) {
+        // vp9 svc with screenshare cannot encode multiple spatial layers
+        // doing so reduces publish resolution to minimal resolution.
+        // With simulcast enabled this publishes one L1T3 stream per rid.
+        opts.scalabilityMode = 'L1T3';
+        // Chrome does not allow more than 5 fps with L1T3, and it has encoding bugs with L3T3
+        // It has a different path for screenshare handling and it seems to be untested/buggy
+        // As a workaround, we are setting contentHint to force it to go through the same
+        // path as regular camera video. While this is not optimal, it delivers the performance
+        // that we need
+        if ('contentHint' in track.mediaStreamTrack) {
+          track.mediaStreamTrack.contentHint = 'motion';
+          log.debug(
+            'forcing contentHint to motion for screenshare with SVC codecs',
+            getLogContextFromTrack(track),
+          );
+        }
+      }
+
       if (
         isSVCSimulcast(videoCodec, opts) &&
         (usesLegacySVCEncodings() || !isSVCSimulcastSupportedByServer(room.engine?.serverVersion))
@@ -128,23 +146,6 @@ export function createVideoPublisher(room: CoreRoom, log: StructuredLogger): Vid
 
       const svcSimulcast = isSVCSimulcast(videoCodec, opts);
       if (isSVCCodec(videoCodec) && !svcSimulcast) {
-        if (track.source === Track.Source.ScreenShare) {
-          // vp9 svc with screenshare cannot encode multiple spatial layers
-          // doing so reduces publish resolution to minimal resolution
-          opts.scalabilityMode = 'L1T3';
-          // Chrome does not allow more than 5 fps with L1T3, and it has encoding bugs with L3T3
-          // It has a different path for screenshare handling and it seems to be untested/buggy
-          // As a workaround, we are setting contentHint to force it to go through the same
-          // path as regular camera video. While this is not optimal, it delivers the performance
-          // that we need
-          if ('contentHint' in track.mediaStreamTrack) {
-            track.mediaStreamTrack.contentHint = 'motion';
-            log.debug(
-              'forcing contentHint to motion for screenshare with SVC codecs',
-              getLogContextFromTrack(track),
-            );
-          }
-        }
         // set scalabilityMode to 'L3T3_KEY' by default
         opts.scalabilityMode = opts.scalabilityMode ?? 'L3T3_KEY';
       }
