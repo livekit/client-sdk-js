@@ -96,6 +96,7 @@ import {
   getDisconnectReasonFromConnectionError,
   getEmptyAudioStreamTrack,
   isBrowserSupported,
+  isChromiumBased,
   isCloud,
   isDeflateRawCompressionSupported,
   isLocalAudioTrack,
@@ -2264,8 +2265,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     const previousDevices = DeviceManager.getInstance().previousDevices;
     // check for available devices, but don't request permissions in order to avoid prompts for kinds that haven't been used before
     const availableDevices = await DeviceManager.getInstance().getDevices(undefined, false);
-    const browser = getBrowser();
-    if (browser?.name === 'Chrome' && browser.os !== 'iOS') {
+    if (isChromiumBased()) {
       for (let availableDevice of availableDevices) {
         const previousDevice = previousDevices.find(
           (info) => info.deviceId === availableDevice.deviceId,

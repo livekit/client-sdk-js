@@ -11,13 +11,16 @@ import {
   getClientInfo,
   isAppleMobile,
   isBrowserSupported,
+  isChromiumBased,
   isCompressionStreamSupported,
   isDeflateRawCompressionSupported,
   isE2EESimulcastSupported,
+  isFireFox,
   isIPadOS,
   isPermissionDeniedError,
   isSVCSimulcast,
   isSVCSimulcastSupportedByServer,
+  isSafariBased,
   isSafariSvcApi,
   isStopTransceiverSupportedByServer,
   negotiateDependencyDescriptor,
@@ -516,6 +519,29 @@ describe('WebKit version checks', () => {
       vi.stubGlobal('CSS', {});
       expect(isE2EESimulcastSupported()).toBe(true);
     });
+  });
+});
+
+describe('engine checks', () => {
+  const FIREFOX =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0';
+  const FIREFOX_IOS =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/133.0 Mobile/15E148 Safari/605.1.15';
+  const CHROME =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+  const CHROME_IOS =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/130.0.6723.90 Mobile/15E148 Safari/604.1';
+
+  it('reads Firefox on iOS as WebKit, not Gecko', () => {
+    expect(isFireFox(getBrowser(FIREFOX))).toBe(true);
+    expect(isFireFox(getBrowser(FIREFOX_IOS))).toBe(false);
+    expect(isSafariBased(getBrowser(FIREFOX_IOS))).toBe(true);
+  });
+
+  it('reads Chrome on iOS as WebKit, not Chromium', () => {
+    expect(isChromiumBased(getBrowser(CHROME))).toBe(true);
+    expect(isChromiumBased(getBrowser(CHROME_IOS))).toBe(false);
+    expect(isSafariBased(getBrowser(CHROME_IOS))).toBe(true);
   });
 });
 
