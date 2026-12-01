@@ -148,6 +148,31 @@ describe('TokenSource.endpoint', () => {
     }
   });
 
+  it('computes headers from a function for each request to the endpoint', async () => {
+    const { teardown, fetchMock } = mockGlobalFetchResponses([{}, {}]);
+
+    try {
+      let renewals = 0;
+      const tokenSource = TokenSource.endpoint('https://example.com/my/token/endpoint', {
+        headers: async () => ({ Authorization: `Bearer token-${++renewals}` }),
+      });
+      await tokenSource.fetch(EXAMPLE_FETCH_OPTIONS);
+      expect((fetchMock.lastCall![1] as RequestInit).headers).toStrictEqual({
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-1',
+      });
+
+      // A forced fetch calls the endpoint again, so the function runs again.
+      await tokenSource.fetch(EXAMPLE_FETCH_OPTIONS, true);
+      expect((fetchMock.lastCall![1] as RequestInit).headers).toStrictEqual({
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-2',
+      });
+    } finally {
+      teardown();
+    }
+  });
+
   it('sends only provided fields in request body', async () => {
     const { teardown, fetchMock } = mockGlobalFetchResponse();
 

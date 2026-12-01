@@ -129,7 +129,14 @@ class TokenSourceCustom extends TokenSourceCached {
   }
 }
 
-export type EndpointOptions = Omit<RequestInit, 'body'>;
+export type EndpointOptions = Omit<RequestInit, 'body' | 'headers'> & {
+  /**
+   * Headers to send with each request to the endpoint. Pass a function to compute them for each
+   * request, for example to send an authorization token that expires and gets renewed. The function
+   * only runs when the endpoint is called, not when a cached token is returned.
+   */
+  headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
+};
 
 class TokenSourceEndpoint extends TokenSourceCached {
   private url: string;
@@ -219,13 +226,15 @@ class TokenSourceEndpoint extends TokenSourceCached {
 
   protected async update(options: TokenSourceFetchOptions) {
     const request = this.createRequestFromOptions(options);
+    const { headers: headersOption, ...fetchOptions } = this.endpointOptions;
+    const headers = typeof headersOption === 'function' ? await headersOption() : headersOption;
 
     const response = await fetch(this.url, {
-      ...this.endpointOptions,
-      method: this.endpointOptions.method ?? 'POST',
+      ...fetchOptions,
+      method: fetchOptions.method ?? 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...this.endpointOptions.headers,
+        ...headers,
       },
       body: request.toJsonString({
         useProtoFieldName: true,
