@@ -8,8 +8,7 @@ import {
 } from '@livekit/protocol';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import TypedPromise from '../utils/TypedPromise';
-import { getBrowser } from '../utils/browserParser';
-import type { BrowserDetails } from '../utils/browserParser';
+import { type BrowserDetails, getBrowser } from '../utils/browserParser';
 import { type Throws } from '../utils/throws';
 import { clientProtocol, protocolVersion, version } from '../version';
 import { type ConnectionError, ConnectionErrorReason } from './errors';
@@ -69,7 +68,7 @@ export function supportsAV1(): boolean {
   if (!('getCapabilities' in RTCRtpSender)) {
     return false;
   }
-  if (isSafari() || isFireFox()) {
+  if (isSafariBased() || isFireFox()) {
     // Safari 17 on iPhone14 reports AV1 capability, but does not actually support it
     // Firefox does support AV1, but SVC publishing is not supported
     return false;
@@ -96,20 +95,9 @@ export function supportsVP9(): boolean {
     // https://bugzilla.mozilla.org/show_bug.cgi?id=1633876
     return false;
   }
-  if (isSafari()) {
-    const browser = getBrowser();
-    if (browser?.version && compareVersions(browser.version, '16') < 0) {
-      // Safari 16 and below does not support VP9
-      return false;
-    }
-    if (
-      browser?.os === 'iOS' &&
-      browser?.osVersion &&
-      compareVersions(browser.osVersion, '16') < 0
-    ) {
-      // Safari 16 and below on iOS does not support VP9 we need the iOS check to account for other browsers running webkit under the hood
-      return false;
-    }
+  if ((compareWebKitVersion(getBrowser(), '16') ?? 0) < 0) {
+    // Safari 16 and below does not support VP9
+    return false;
   }
   const capabilities = RTCRtpSender.getCapabilities('video');
   let hasVP9 = false;
@@ -316,13 +304,8 @@ export function isScriptTransformSupportedForWorker(): boolean {
   );
 }
 
-export function isSafari(): boolean {
-  return getBrowser()?.name === 'Safari';
-}
-
-export function isSafariBased(): boolean {
-  const b = getBrowser();
-  return b?.name === 'Safari' || b?.os === 'iOS';
+export function isSafariBased(browser: BrowserDetails | undefined = getBrowser()): boolean {
+  return browser?.name === 'Safari' || browser?.os === 'iOS';
 }
 
 /**
@@ -360,17 +343,65 @@ export function isSafari17Based(): boolean {
   );
 }
 
-export function isSafariSvcApi(browser?: BrowserDetails): boolean {
-  if (!browser) {
-    browser = getBrowser();
+/**
+ * The iOS version that the user agent of iOS 26 and later still reports. From this version on, the
+ * iOS version is only a lower bound for the WebKit version.
+ */
+const frozenIOSVersion = '18.6';
+const frozenMacVersion = '10.15.7';
+
+/**
+ * Compares the WebKit version with `threshold` and returns -1, 0 or 1, like {@link compareVersions}.
+ * Returns undefined when the browser is not WebKit based or the user agent cannot tell:
+ *
+ * - Safari's `Version/` token is exact.
+ * - Every iOS browser runs the system WebKit, so the iOS version stands in for it. iOS 26 and later
+ *   report a frozen `18.6`, which only says "18.6 or later".
+ * - An in-app web view (`WKWebView`) sends no `Version/` token. On iPadOS every browser sends the
+ *   Mac OS token, frozen at `10.15.7`, so it cannot tell either.
+ */
+function compareWebKitVersion(
+  browser: BrowserDetails | undefined,
+  threshold: string,
+): number | undefined {
+  if (browser?.name === 'Safari' && browser.version) {
+    return compareVersions(browser.version, threshold);
   }
-  // Safari 18.4 requires legacy svc api and scaleResolutionDown to be set
-  return (
-    (browser?.name === 'Safari' && compareVersions(browser.version, '18.3') > 0) ||
-    (browser?.os === 'iOS' &&
-      !!browser?.osVersion &&
-      compareVersions(browser.osVersion, '18.3') > 0)
-  );
+  if (browser?.os === 'iOS' && browser.osVersion && browser.osVersion !== frozenMacVersion) {
+    const result = compareVersions(browser.osVersion, threshold);
+    if (result < 0 && compareVersions(browser.osVersion, frozenIOSVersion) >= 0) {
+      return undefined;
+    }
+    return result;
+  }
+  return undefined;
+}
+
+/**
+ * WebKit before 12 ends the track on `replaceTrack(null)`, see
+ * https://bugs.webkit.org/show_bug.cgi?id=184911. WebKit 12 also first exposed the
+ * `RTCPeerConnectionIceEvent` constructor, so its presence proves the fix, also in web views that
+ * send no version. Other engines are not affected, and React Native may lack the global.
+ */
+export function supportsPauseUpstream(): boolean {
+  return !isSafariBased() || typeof RTCPeerConnectionIceEvent !== 'undefined';
+}
+
+/**
+ * WebKit 18.4 changed the legacy SVC API and requires `scaleResolutionDownBy` on each encoding.
+ */
+export function isSafariSvcApi(): boolean {
+  const browser = getBrowser();
+  if (!isSafariBased(browser)) {
+    return false;
+  }
+  const result = compareWebKitVersion(browser, '18.3');
+  if (result !== undefined) {
+    return result > 0;
+  }
+  // The Cookie Store API shipped in WebKit 18.4. It exists only in secure contexts, so a missing
+  // API does not prove an older version; that case keeps the old behavior.
+  return !!(globalThis as { cookieStore?: unknown }).cookieStore;
 }
 
 export function isMobile(): boolean {
@@ -383,27 +414,24 @@ export function isMobile(): boolean {
   );
 }
 
-export function isE2EESimulcastSupported() {
+/**
+ * WebKit before 17.2 cannot encrypt simulcast layers, see
+ * https://bugs.webkit.org/show_bug.cgi?id=257803.
+ */
+export function isE2EESimulcastSupported(): boolean {
   const browser = getBrowser();
-  const supportedSafariVersion = '17.2'; // see https://bugs.webkit.org/show_bug.cgi?id=257803
-  if (browser) {
-    if (browser.name !== 'Safari' && browser.os !== 'iOS') {
-      return true;
-    } else if (
-      browser.os === 'iOS' &&
-      browser.osVersion &&
-      compareVersions(browser.osVersion, supportedSafariVersion) >= 0
-    ) {
-      return true;
-    } else if (
-      browser.name === 'Safari' &&
-      compareVersions(browser.version, supportedSafariVersion) >= 0
-    ) {
-      return true;
-    } else {
-      return false;
-    }
+  if (!browser) {
+    return false;
   }
+  if (!isSafariBased(browser)) {
+    return true;
+  }
+  const result = compareWebKitVersion(browser, '17.2');
+  if (result !== undefined) {
+    return result >= 0;
+  }
+  // The Custom Highlight API shipped in WebKit 17.2.
+  return typeof CSS !== 'undefined' && 'highlights' in CSS;
 }
 
 export function isWeb(): boolean {

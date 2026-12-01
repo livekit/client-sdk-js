@@ -13,16 +13,19 @@ import {
   isBrowserSupported,
   isCompressionStreamSupported,
   isDeflateRawCompressionSupported,
+  isE2EESimulcastSupported,
   isIPadOS,
   isPermissionDeniedError,
   isSVCSimulcast,
   isSVCSimulcastSupportedByServer,
+  isSafariSvcApi,
   isStopTransceiverSupportedByServer,
   negotiateDependencyDescriptor,
   randomUUID,
   resetDeflateRawCompressionSupportCache,
   splitUtf8,
   supportsAdaptiveStream,
+  supportsPauseUpstream,
   toWebsocketUrl,
   usesLegacySVCEncodings,
 } from './utils';
@@ -405,6 +408,114 @@ describe('usesLegacySVCEncodings', () => {
   it('is legacy on react native regardless of chrome version', () => {
     vi.stubGlobal('navigator', { userAgent: chrome('120.0.0.0'), product: 'ReactNative' });
     expect(usesLegacySVCEncodings()).toBe(true);
+  });
+});
+
+describe('WebKit version checks', () => {
+  const stubUserAgent = (userAgent: string) =>
+    vi.stubGlobal('navigator', { userAgent, product: 'Gecko' });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const safari = (v: string) =>
+    `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${v} Safari/605.1.15`;
+  // in-app web views send no Version/ token (the default WKWebView user agent)
+  const iPhoneWebView = (ios: string) =>
+    `Mozilla/5.0 (iPhone; CPU iPhone OS ${ios} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`;
+  // iPadOS sends the Mac user agent, with the OS token frozen at 10_15_7
+  const IPAD_WEB_VIEW =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) MyApp/1.0';
+  // Chrome on iPad sends the Mac user agent too, with a CriOS token
+  const IPAD_CHROME =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/130.0.6723.90 Mobile/15E148 Safari/604.1';
+  const CHROME =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+  describe('supportsPauseUpstream', () => {
+    it('is supported in web views that expose RTCPeerConnectionIceEvent', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', class {});
+      stubUserAgent(iPhoneWebView('18_7'));
+      expect(supportsPauseUpstream()).toBe(true);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(supportsPauseUpstream()).toBe(true);
+    });
+
+    it('is not supported in WebKit without RTCPeerConnectionIceEvent, which means before 12', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', undefined);
+      stubUserAgent(safari('11.1'));
+      expect(supportsPauseUpstream()).toBe(false);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(supportsPauseUpstream()).toBe(false);
+    });
+
+    it('does not depend on the global outside WebKit', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', undefined);
+      stubUserAgent(CHROME);
+      expect(supportsPauseUpstream()).toBe(true);
+    });
+  });
+
+  describe('isSafariSvcApi', () => {
+    it('follows the Safari version', () => {
+      stubUserAgent(safari('18.3'));
+      expect(isSafariSvcApi()).toBe(false);
+      stubUserAgent(safari('18.4'));
+      expect(isSafariSvcApi()).toBe(true);
+    });
+
+    it('reads the frozen iOS 26 version as 18.6 or later', () => {
+      stubUserAgent(iPhoneWebView('18_6'));
+      expect(isSafariSvcApi()).toBe(true);
+    });
+
+    it('probes the Cookie Store API when the user agent has no version', () => {
+      vi.stubGlobal('cookieStore', {});
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(isSafariSvcApi()).toBe(true);
+    });
+
+    it('keeps the old behavior when neither the user agent nor the probe can tell', () => {
+      vi.stubGlobal('cookieStore', undefined);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(isSafariSvcApi()).toBe(false);
+    });
+
+    it('is false outside WebKit', () => {
+      vi.stubGlobal('cookieStore', {});
+      stubUserAgent(CHROME);
+      expect(isSafariSvcApi()).toBe(false);
+    });
+  });
+
+  describe('isE2EESimulcastSupported', () => {
+    it('follows the iOS version in an iPhone web view', () => {
+      stubUserAgent(iPhoneWebView('17_1'));
+      expect(isE2EESimulcastSupported()).toBe(false);
+      stubUserAgent(iPhoneWebView('17_2'));
+      expect(isE2EESimulcastSupported()).toBe(true);
+    });
+
+    it('probes the Custom Highlight API in an iPad web view', () => {
+      stubUserAgent(IPAD_WEB_VIEW);
+      vi.stubGlobal('CSS', { highlights: new Map() });
+      expect(isE2EESimulcastSupported()).toBe(true);
+      vi.stubGlobal('CSS', {});
+      expect(isE2EESimulcastSupported()).toBe(false);
+    });
+
+    it('probes the Custom Highlight API in Chrome on iPad, whose OS token is frozen', () => {
+      stubUserAgent(IPAD_CHROME);
+      vi.stubGlobal('CSS', { highlights: new Map() });
+      expect(isE2EESimulcastSupported()).toBe(true);
+    });
+
+    it('is supported outside WebKit', () => {
+      stubUserAgent(CHROME);
+      vi.stubGlobal('CSS', {});
+      expect(isE2EESimulcastSupported()).toBe(true);
+    });
   });
 });
 

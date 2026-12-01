@@ -238,3 +238,8 @@ Managers (e.g. `RpcClientManager`, `RpcServerManager`, `OutgoingDataTrackManager
   `resolve`/`reject` callbacks and a `.promise` property.
 - Error classes use a `Reasoned` pattern: `DataTrackSubscribeError<Reason>` with a `reason` enum
   and static factory methods (`.timeout()`, `.cancelled()`, `.disconnected()`).
+- Browser version checks are helpers named for the behavior (`supportsPauseUpstream()`), not inline
+  compares. WebKit thresholds go through `compareWebKitVersion()` in `src/room/utils.ts`. It returns
+  `undefined` when the user agent cannot tell: in-app web views send no `Version/` token, iPadOS
+  sends a Mac user agent, and iOS 26 and later freeze the OS version at 18.6. The helper then probes
+  a feature that shipped in the same WebKit release, or returns a stated default.

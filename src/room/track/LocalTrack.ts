@@ -1,17 +1,16 @@
 import { Mutex } from '@livekit/mutex';
-import { getBrowser } from '../../utils/browserParser';
 import DeviceManager from '../DeviceManager';
 import { debounce } from '../debounce';
 import { DeviceUnsupportedError, TrackInvalidError } from '../errors';
 import { TrackEvent } from '../events';
 import type { LoggerOptions } from '../types';
 import {
-  compareVersions,
   isAppleMobile,
   isChromiumBased,
   isMobile,
   markDeviceAcquisitionFailure,
   sleep,
+  supportsPauseUpstream,
   unwrapConstraint,
 } from '../utils';
 import { Track, attachToElement, detachTrack } from './Track';
@@ -565,9 +564,7 @@ export default abstract class LocalTrack<
 
       this._isUpstreamPaused = true;
       this.emit(TrackEvent.UpstreamPaused, this);
-      const browser = getBrowser();
-      if (browser?.name === 'Safari' && compareVersions(browser.version, '12.0') < 0) {
-        // https://bugs.webkit.org/show_bug.cgi?id=184911
+      if (!supportsPauseUpstream()) {
         throw new DeviceUnsupportedError('pauseUpstream is not supported on Safari < 12.');
       }
       if (this.sender.transport?.state !== 'closed') {
