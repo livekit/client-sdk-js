@@ -457,8 +457,6 @@ export function getReactNativeOsVersion(): string | undefined {
     return undefined;
   }
 
-  // Undefined when @livekit/react-native predates reporting this, in which case
-  // the session reports no OS version rather than a wrong one.
   return getLKReactNativeInfo()?.osVersion;
 }
 
