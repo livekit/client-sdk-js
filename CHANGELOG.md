@@ -1,5 +1,16 @@
 # Change Log
 
+## 2.26.1
+
+### Patch Changes
+
+- `setMicrophoneEnabled()` announces the microphone publication (muted) while the device is still being captured, so the published track attaches without another publication negotiation and unmutes when media starts. - [#2292](https://github.com/livekit/client-sdk-js/pull/2292) ([@xianshijing-lk](https://github.com/xianshijing-lk))
+  
+  `publishTrack()` called before `connect()` sends microphone and camera tracks with the join request, so they are published as soon as the room connects.
+  
+  Install preconnect-buffer listeners before emitting LocalTrackPublished so synchronous subscription notifications are handled and listeners are cleaned up for ordinary and prepared publications.
+- Forward the React Native OS version in client info. - [#2319](https://github.com/livekit/client-sdk-js/pull/2319) ([@xianshijing-lk](https://github.com/xianshijing-lk))
+
 ## 2.26.0
 
 ### Minor Changes
