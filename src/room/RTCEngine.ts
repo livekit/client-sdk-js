@@ -70,7 +70,7 @@ import TypedPromise from '../utils/TypedPromise';
 import { TTLMap } from '../utils/ttlmap';
 import { PROTOCOL_NEGOTIATED_DATA_CHANNELS } from '../version';
 import PCTransport, { PCEvents } from './PCTransport';
-import { PCTransportManager, PCTransportState } from './PCTransportManager';
+import { type IceSessions, PCTransportManager, PCTransportState } from './PCTransportManager';
 import type { ReconnectContext, ReconnectPolicy } from './ReconnectPolicy';
 import { DataChannelManager } from './data-channel/DataChannelManager';
 import type { FlowControlledDataChannel } from './data-channel/FlowControlledDataChannel';
@@ -112,6 +112,11 @@ import {
   toHttpUrl,
 } from './utils';
 
+/**
+ * How long a resume waits for evidence that the transports run on a new ICE session before it
+ * trusts their `connected` state, which can still be the previous session's. Only reached when
+ * the browser reports neither a state transition nor a new candidate pair.
+ */
 const minReconnectWait = 2 * 1000;
 const leaveReconnect = 'leave-reconnect';
 
@@ -1677,6 +1682,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     this.log.info(`resuming signal connection, attempt ${this.reconnectAttempts}`);
     this.emit(EngineEvent.Resuming);
+    // taken before the signal reconnects: the server restarts the subscriber's ICE with an offer
+    // that can arrive right behind the reconnect response
+    const sessionsBeforeRestart = await this.pcManager.getIceSessions();
     let res: ReconnectResponse | undefined;
     try {
       this.setupSignalClientCallbacks();
@@ -1714,7 +1722,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     await this.pcManager.triggerIceRestart();
 
-    await this.waitForPCReconnected();
+    await this.waitForPCReconnected(sessionsBeforeRestart);
 
     // re-check signal connection state before setting engine as resumed
     if (this.client.currentState !== SignalConnectionState.CONNECTED) {
@@ -1786,12 +1794,24 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
   }
 
-  private async waitForPCReconnected() {
+  /**
+   * On a resume, pass the transports' ICE sessions from before the restart: the wait ends as soon
+   * as they run on newer ones and only falls back to the fixed `minReconnectWait` without that
+   * evidence. A full reconnect has fresh transports, so it waits for them to connect directly.
+   */
+  private async waitForPCReconnected(sessionsBeforeRestart?: IceSessions) {
     this.pcState = PCState.Reconnecting;
 
     this.log.debug('waiting for peer connection to reconnect');
     try {
-      await sleep(minReconnectWait); // FIXME setTimeout again not ideal for a connection critical path
+      if (sessionsBeforeRestart && this.pcManager) {
+        const start = Date.now();
+        const signals = await this.pcManager.waitForIceRestart(
+          sessionsBeforeRestart,
+          minReconnectWait,
+        );
+        this.log.debug('ICE restart wait ended', { ...signals, elapsedMs: Date.now() - start });
+      }
       if (!this.pcManager) {
         throw new UnexpectedConnectionState('PC manager is closed');
       }

@@ -7,7 +7,7 @@ import log, { LoggerNames, getLogger } from '../logger';
 import { debounce } from './debounce';
 import { NegotiationError, UnexpectedConnectionState } from './errors';
 import type { LoggerOptions } from './types';
-import { ddExtensionURI, isSVCCodec, isSafari } from './utils';
+import { ddExtensionURI, isSVCCodec, isSafari, sleep } from './utils';
 
 interface TrackBitrateInfo {
   cid?: string;
@@ -267,6 +267,9 @@ export function applyVideoStartBitrate(
   return true;
 }
 
+/** How often `waitForNewIceSession` reads the stats while no state change arrives */
+const iceSessionPollInterval = 100;
+
 export const PCEvents = {
   NegotiationStarted: 'negotiationStarted',
   NegotiationComplete: 'negotiationComplete',
@@ -276,7 +279,22 @@ export const PCEvents = {
   // specific offer has been negotiated end-to-end.
   OfferAnswered: 'offerAnswered',
   RTPVideoPayloadTypes: 'rtpVideoPayloadTypes',
+  // Fired on every connection or ICE connection state change of the peer connection.
+  StateChanged: 'stateChanged',
 } as const;
+
+/**
+ * The nominated ICE candidate pair a transport runs on, as `getStats()` reports it. An ICE
+ * restart replaces it: new candidates, so a new pair id, and a new local username fragment.
+ * Both are undefined while nothing is nominated.
+ */
+export type IceSession = {
+  pairId?: string;
+  localUfrag?: string;
+};
+
+/** What ended `PCTransport.waitForNewIceSession` */
+export type IceReconnectSignal = 'transition' | 'new-pair' | 'timeout';
 
 export interface PCTransportOptions {
   singlePeerConnection?: boolean;
@@ -402,6 +420,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     pc.oniceconnectionstatechange = () => {
       this.iceLog.debug(`ICE connection state: ${pc.iceConnectionState}`);
       this.onIceConnectionStateChange?.(pc.iceConnectionState);
+      this.emit(PCEvents.StateChanged);
     };
 
     pc.onsignalingstatechange = () => {
@@ -412,6 +431,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     pc.onconnectionstatechange = () => {
       this.log.debug(`connection state: ${pc.connectionState}`);
       this.onConnectionStateChange?.(pc.connectionState);
+      this.emit(PCEvents.StateChanged);
     };
     pc.ondatachannel = (ev) => {
       this.log.debug('data channel opened by peer', {
@@ -945,6 +965,81 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this._pc?.sctp?.maxMessageSize;
   }
 
+  /** The nominated candidate pair the transport runs on right now, see `IceSession` */
+  async getIceSession(): Promise<IceSession> {
+    const stats = await this._pc?.getStats().catch(() => undefined);
+    let pair: RTCIceCandidatePairStats | undefined;
+    stats?.forEach((s) => {
+      if (s.type === 'candidate-pair' && s.state === 'succeeded' && s.nominated) {
+        pair = s;
+      }
+    });
+    if (!pair) {
+      return {};
+    }
+    // `usernameFragment` on local-candidate stats: Chromium reports it, WebKit (Safari) does not
+    return { pairId: pair.id, localUfrag: stats?.get(pair.localCandidateId)?.usernameFragment };
+  }
+
+  /**
+   * Resolves once the transport is connected on an ICE session newer than `before` (its
+   * `getIceSession` from before the restart), with what proved it:
+   * - `transition`: the connection left `connected` and came back,
+   * - `new-pair`: a nominated pair other than the old one carries the connection (where the
+   *   browser reports the local username fragment, it must differ from the old one too),
+   * - `timeout`: neither within `timeout` ms. The caller then has no more than the old
+   *   `connected` state to go on, which can still be the previous session.
+   *
+   * Why not the state alone: right after an ICE restart offer the browser keeps reporting the
+   * previous session as `connected` until the new checks finish, and libwebrtc keeps using the
+   * old pair meanwhile. A restart that completes within the poll interval shows no transition at
+   * all, so the stats are checked on every poll as well.
+   */
+  async waitForNewIceSession(before: IceSession, timeout: number): Promise<IceReconnectSignal> {
+    const deadline = Date.now() + timeout;
+    let left = !this.isConnected();
+    // a state change re-checks at once instead of at the next poll
+    const wakeup = { resolve: () => {} };
+    const onStateChanged = () => {
+      left ||= !this.isConnected();
+      wakeup.resolve();
+    };
+    this.on(PCEvents.StateChanged, onStateChanged);
+    try {
+      while (Date.now() < deadline) {
+        if (this.isConnected()) {
+          if (left) {
+            return 'transition';
+          }
+          const now = await this.getIceSession();
+          if (
+            now.pairId !== undefined &&
+            now.pairId !== before.pairId &&
+            (now.localUfrag === undefined || now.localUfrag !== before.localUfrag)
+          ) {
+            return 'new-pair';
+          }
+        }
+        await Promise.race([
+          sleep(Math.min(iceSessionPollInterval, deadline - Date.now())),
+          new Promise<void>((resolve) => {
+            wakeup.resolve = resolve;
+          }),
+        ]);
+      }
+      return 'timeout';
+    } finally {
+      this.off(PCEvents.StateChanged, onStateChanged);
+    }
+  }
+
+  private isConnected() {
+    const ice = this.getICEConnectionState();
+    return (
+      this.getConnectionState() === 'connected' && (ice === 'connected' || ice === 'completed')
+    );
+  }
+
   async getConnectedAddress(): Promise<string | undefined> {
     if (!this._pc) {
       return;
@@ -1377,4 +1472,5 @@ type PCTransportEventCallbacks = {
   negotiationComplete: () => void;
   offerAnswered: (offerId: number) => void;
   rtpVideoPayloadTypes: (attributes: MediaAttributes['rtp']) => void;
+  stateChanged: () => void;
 };

@@ -924,3 +924,134 @@ describe('audio NACK negotiation', () => {
     });
   });
 });
+
+describe('waitForNewIceSession', () => {
+  type Pair = { id: string; localUfrag?: string };
+
+  /** A peer connection stuck in whatever states and nominated pair the test sets. */
+  class FakePC {
+    connectionState: RTCPeerConnectionState = 'connected';
+
+    iceConnectionState: RTCIceConnectionState = 'connected';
+
+    signalingState: RTCSignalingState = 'stable';
+
+    onconnectionstatechange: (() => void) | null = null;
+
+    oniceconnectionstatechange: (() => void) | null = null;
+
+    pair: Pair | undefined = { id: 'old', localUfrag: 'ufrag-old' };
+
+    async getStats() {
+      const report = new Map<string, Record<string, unknown>>();
+      if (this.pair) {
+        report.set(this.pair.id, {
+          type: 'candidate-pair',
+          id: this.pair.id,
+          state: 'succeeded',
+          nominated: true,
+          localCandidateId: 'local',
+        });
+        report.set('local', { type: 'local-candidate', usernameFragment: this.pair.localUfrag });
+      }
+      return report;
+    }
+
+    setConnectionState(state: RTCPeerConnectionState) {
+      this.connectionState = state;
+      this.onconnectionstatechange?.();
+    }
+
+    close() {}
+  }
+
+  let originalRTCPeerConnection: unknown;
+  let pc: FakePC;
+  let transport: PCTransport;
+
+  beforeEach(() => {
+    originalRTCPeerConnection = globalThis.RTCPeerConnection;
+    (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection = FakePC;
+    vi.useFakeTimers();
+    transport = new PCTransport();
+    pc = (transport as unknown as { _pc: FakePC })._pc;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection =
+      originalRTCPeerConnection;
+  });
+
+  /** starts the wait against a snapshot of the current session */
+  const startWait = async () => {
+    const before = await transport.getIceSession();
+    return { wait: transport.waitForNewIceSession(before, 2000) };
+  };
+
+  it('snapshots the nominated pair and its local username fragment', async () => {
+    expect(await transport.getIceSession()).toEqual({ pairId: 'old', localUfrag: 'ufrag-old' });
+    pc.pair = undefined;
+    expect(await transport.getIceSession()).toEqual({});
+  });
+
+  it('ends on a transition away from connected and back', async () => {
+    const { wait } = await startWait();
+    pc.setConnectionState('connecting');
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('transition');
+  });
+
+  it('counts coming back from disconnected as a transition', async () => {
+    pc.connectionState = 'disconnected';
+    const { wait } = await startWait();
+    await vi.advanceTimersByTimeAsync(300);
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('transition');
+  });
+
+  it('ends on a nominated pair of a new ICE generation without any state change', async () => {
+    const { wait } = await startWait();
+    await vi.advanceTimersByTimeAsync(300);
+    pc.pair = { id: 'new', localUfrag: 'ufrag-new' };
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('new-pair');
+  });
+
+  it('accepts a new pair when the browser reports no username fragment', async () => {
+    pc.pair = { id: 'old' };
+    const { wait } = await startWait();
+    pc.pair = { id: 'new' };
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('new-pair');
+  });
+
+  it('ignores a new pair of the same generation', async () => {
+    const { wait } = await startWait();
+    pc.pair = { id: 'new', localUfrag: 'ufrag-old' };
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('times out while the old pair still carries the connection', async () => {
+    const { wait } = await startWait();
+    let settled = false;
+    wait.then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(1900);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('does not end on a new pair while the connection is not connected', async () => {
+    const { wait } = await startWait();
+    pc.connectionState = 'connecting';
+    pc.pair = { id: 'new', localUfrag: 'ufrag-new' };
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+});
