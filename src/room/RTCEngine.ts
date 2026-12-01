@@ -527,7 +527,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       // Publications that wait for capture are registered as soon as the JOIN answer is applied.
       this.canReserve =
         sendOfferWithJoin && !this.e2eeManager && !this.frameMetadataOptions && !opts.e2eeEnabled;
-      void this.reservePublications();
+      this.reservePublications();
 
       return { joinResponse, serverInfo };
     } catch (e) {

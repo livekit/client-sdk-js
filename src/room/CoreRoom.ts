@@ -751,7 +751,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       this.log.debug('publication cannot be prepared', { ...this.logContext, error });
       return;
     }
-    void this.engine?.reservePublications();
+    this.engine?.reservePublications();
     return prepared;
   };
 

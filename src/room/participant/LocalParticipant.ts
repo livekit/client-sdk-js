@@ -992,8 +992,8 @@ export class LocalParticipant extends Participant {
       this.engine.client.currentState !== SignalConnectionState.CONNECTED
     ) {
       track = this.toLocalTrack(track);
-      const reserved = this.pendingReservations.get(track);
-      if (reserved) return reserved.publishing;
+      const pending = this.pendingReservations.get(track);
+      if (pending) return pending.publishing;
       const publishing =
         this.pendingPublishPromises.has(track) ||
         [...this.trackPublications.values()].some((pub) => pub.track === track);
