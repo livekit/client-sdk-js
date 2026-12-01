@@ -427,6 +427,9 @@ describe('WebKit version checks', () => {
   // iPadOS sends the Mac user agent, with the OS token frozen at 10_15_7
   const IPAD_WEB_VIEW =
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) MyApp/1.0';
+  // Chrome on iPad sends the Mac user agent too, with a CriOS token
+  const IPAD_CHROME =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/130.0.6723.90 Mobile/15E148 Safari/604.1';
   const CHROME =
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 
@@ -500,6 +503,12 @@ describe('WebKit version checks', () => {
       expect(isE2EESimulcastSupported()).toBe(true);
       vi.stubGlobal('CSS', {});
       expect(isE2EESimulcastSupported()).toBe(false);
+    });
+
+    it('probes the Custom Highlight API in Chrome on iPad, whose OS token is frozen', () => {
+      stubUserAgent(IPAD_CHROME);
+      vi.stubGlobal('CSS', { highlights: new Map() });
+      expect(isE2EESimulcastSupported()).toBe(true);
     });
 
     it('is supported outside WebKit', () => {

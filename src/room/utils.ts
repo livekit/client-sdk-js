@@ -304,14 +304,6 @@ export function isScriptTransformSupportedForWorker(): boolean {
   );
 }
 
-/**
- * @deprecated Use {@link isSafariBased}. Every browser on iOS runs WebKit, so a check for the Safari
- * name alone misses the same engine bugs in Chrome and Firefox on iOS.
- */
-export function isSafari(): boolean {
-  return getBrowser()?.name === 'Safari';
-}
-
 export function isSafariBased(browser: BrowserDetails | undefined = getBrowser()): boolean {
   return browser?.name === 'Safari' || browser?.os === 'iOS';
 }
@@ -356,6 +348,7 @@ export function isSafari17Based(): boolean {
  * iOS version is only a lower bound for the WebKit version.
  */
 const frozenIOSVersion = '18.6';
+const frozenMacVersion = '10.15.7';
 
 /**
  * Compares the WebKit version with `threshold` and returns -1, 0 or 1, like {@link compareVersions}.
@@ -364,8 +357,8 @@ const frozenIOSVersion = '18.6';
  * - Safari's `Version/` token is exact.
  * - Every iOS browser runs the system WebKit, so the iOS version stands in for it. iOS 26 and later
  *   report a frozen `18.6`, which only says "18.6 or later".
- * - An in-app web view (`WKWebView`) sends no `Version/` token, and on iPadOS and macOS its
- *   OS token is frozen at `10.15.7`, so neither can tell.
+ * - An in-app web view (`WKWebView`) sends no `Version/` token. On iPadOS every browser sends the
+ *   Mac OS token, frozen at `10.15.7`, so it cannot tell either.
  */
 function compareWebKitVersion(
   browser: BrowserDetails | undefined,
@@ -374,7 +367,7 @@ function compareWebKitVersion(
   if (browser?.name === 'Safari' && browser.version) {
     return compareVersions(browser.version, threshold);
   }
-  if (browser?.os === 'iOS' && browser.osVersion) {
+  if (browser?.os === 'iOS' && browser.osVersion && browser.osVersion !== frozenMacVersion) {
     const result = compareVersions(browser.osVersion, threshold);
     if (result < 0 && compareVersions(browser.osVersion, frozenIOSVersion) >= 0) {
       return undefined;
