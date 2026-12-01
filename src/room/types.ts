@@ -91,6 +91,10 @@ export type LiveKitReactNativeInfo = {
   // Corresponds to RN's PlatformOSType
   platform: 'ios' | 'android' | 'windows' | 'macos' | 'web' | 'native';
   devicePixelRatio: number;
+  // RN's Platform.Version as a string: an API level on Android, an OS version on
+  // iOS. Optional because @livekit/react-native supplies it, and may be older than
+  // this SDK.
+  osVersion?: string;
 };
 
 export type SimulationScenario =
