@@ -112,11 +112,7 @@ import {
   toHttpUrl,
 } from './utils';
 
-/**
- * How long a resume waits for evidence that the transports run on a new ICE session before it
- * trusts their `connected` state, which can still be the previous session's. Only reached when
- * the browser reports neither a state transition nor a new candidate pair.
- */
+/** how long a resume waits for evidence of a new ICE session before trusting `connected` */
 const minReconnectWait = 2 * 1000;
 const leaveReconnect = 'leave-reconnect';
 
@@ -1685,12 +1681,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     this.log.info(`resuming signal connection, attempt ${this.reconnectAttempts}`);
     this.emit(EngineEvent.Resuming);
-    // taken before the signal reconnects: the server restarts the subscriber's ICE with an offer
-    // that can arrive right behind the reconnect response
+    // before the signal reconnects: the subscriber restart offer can follow its response at once
     const sessionsBeforeRestart = await this.pcManager.getIceSessions();
     if (abortSignal.aborted) {
-      // the engine closed while the stats were read; a reconnect now would reopen the signal
-      // socket of a room that is gone
+      // the engine closed during the snapshot; reconnecting now would reopen the signal socket
       this.log.info('resume cancelled after the ICE session snapshot');
       return;
     }
@@ -1803,11 +1797,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
   }
 
-  /**
-   * On a resume, pass the transports' ICE sessions from before the restart: the wait ends as soon
-   * as they run on newer ones and only falls back to the fixed `minReconnectWait` without that
-   * evidence. A full reconnect has fresh transports, so it waits for them to connect directly.
-   */
+  /** a resume passes the ICE sessions from before the restart; a full reconnect starts fresh */
   private async waitForPCReconnected(sessionsBeforeRestart?: IceSessions) {
     this.pcState = PCState.Reconnecting;
 

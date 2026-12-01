@@ -283,11 +283,7 @@ export const PCEvents = {
   StateChanged: 'stateChanged',
 } as const;
 
-/**
- * The nominated ICE candidate pair a transport runs on, as `getStats()` reports it. An ICE
- * restart replaces it: new candidates, so a new pair id, and a new local username fragment.
- * Both are undefined while nothing is nominated.
- */
+/** The nominated candidate pair of a transport, which an ICE restart replaces */
 export type IceSession = {
   pairId?: string;
   localUfrag?: string;
@@ -981,20 +977,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return { pairId: pair.id, localUfrag: stats?.get(pair.localCandidateId)?.usernameFragment };
   }
 
-  /**
-   * Resolves once the transport is connected on an ICE session newer than `before` (its
-   * `getIceSession` from before the restart), with what proved it:
-   * - `transition`: the connection left `connected` and came back,
-   * - `new-pair`: a nominated pair other than the old one carries the connection (where the
-   *   browser reports the local username fragment, it must differ from the old one too),
-   * - `timeout`: neither within `timeout` ms. The caller then has no more than the old
-   *   `connected` state to go on, which can still be the previous session.
-   *
-   * Why not the state alone: right after an ICE restart offer the browser keeps reporting the
-   * previous session as `connected` until the new checks finish, and libwebrtc keeps using the
-   * old pair meanwhile. A restart that completes within the poll interval shows no transition at
-   * all, so the stats are checked on every poll as well.
-   */
+  /** Resolves once connected on an ICE session newer than `before`, or after `timeout` ms */
   async waitForNewIceSession(before: IceSession, timeout: number): Promise<IceReconnectSignal> {
     const deadline = Date.now() + timeout;
     let left = !this.isConnected();

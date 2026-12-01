@@ -210,11 +210,7 @@ export class PCTransportManager {
     return { publisher, subscriber };
   }
 
-  /**
-   * Resolves once every required transport runs on an ICE session newer than `before`, or after
-   * `timeout` ms without that evidence, see `PCTransport.waitForNewIceSession`. Returns what ended
-   * the wait of each transport.
-   */
+  /** Resolves once every required transport is on a newer ICE session, or after `timeout` ms */
   async waitForIceRestart(
     before: IceSessions,
     timeout: number,
