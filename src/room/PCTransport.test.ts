@@ -942,9 +942,17 @@ describe('waitForNewIceSession', () => {
 
     pair: Pair | undefined = { id: 'old', localUfrag: 'ufrag-old' };
 
+    /** ufrag of the local description; an ICE restart offer or answer changes it */
+    ufrag = 'ufrag-old';
+
+    get localDescription() {
+      return { sdp: `v=0\r\na=ice-ufrag:${this.ufrag}\r\na=ice-pwd:x\r\n` };
+    }
+
     async getStats() {
       const report = new Map<string, Record<string, unknown>>();
       if (this.pair) {
+        report.set('T', { type: 'transport', id: 'T', selectedCandidatePairId: this.pair.id });
         report.set(this.pair.id, {
           type: 'candidate-pair',
           id: this.pair.id,
@@ -955,6 +963,12 @@ describe('waitForNewIceSession', () => {
         report.set('local', { type: 'local-candidate', usernameFragment: this.pair.localUfrag });
       }
       return report;
+    }
+
+    /** the restart offer is applied locally and a pair of the new generation gets selected */
+    restartTo(pair: Pair) {
+      this.ufrag = 'ufrag-new';
+      this.pair = pair;
     }
 
     setConnectionState(state: RTCPeerConnectionState) {
@@ -989,10 +1003,14 @@ describe('waitForNewIceSession', () => {
     return { wait: transport.waitForNewIceSession(before, 2000) };
   };
 
-  it('snapshots the nominated pair and its local username fragment', async () => {
-    expect(await transport.getIceSession()).toEqual({ pairId: 'old', localUfrag: 'ufrag-old' });
+  it('snapshots the selected pair, its username fragment and the local ufrag', async () => {
+    expect(await transport.getIceSession()).toEqual({
+      pairId: 'old',
+      pairUfrag: 'ufrag-old',
+      localUfrag: 'ufrag-old',
+    });
     pc.pair = undefined;
-    expect(await transport.getIceSession()).toEqual({});
+    expect(await transport.getIceSession()).toEqual({ localUfrag: 'ufrag-old' });
   });
 
   it('ends on a transition away from connected and back', async () => {
@@ -1012,10 +1030,10 @@ describe('waitForNewIceSession', () => {
     expect(await wait).toBe('transition');
   });
 
-  it('ends on a nominated pair of a new ICE generation without any state change', async () => {
+  it('ends on a selected pair of the new ICE generation without any state change', async () => {
     const { wait } = await startWait();
     await vi.advanceTimersByTimeAsync(300);
-    pc.pair = { id: 'new', localUfrag: 'ufrag-new' };
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
     await vi.advanceTimersByTimeAsync(100);
     expect(await wait).toBe('new-pair');
   });
@@ -1023,14 +1041,22 @@ describe('waitForNewIceSession', () => {
   it('accepts a new pair when the browser reports no username fragment', async () => {
     pc.pair = { id: 'old' };
     const { wait } = await startWait();
-    pc.pair = { id: 'new' };
+    pc.restartTo({ id: 'new' });
     await vi.advanceTimersByTimeAsync(100);
     expect(await wait).toBe('new-pair');
   });
 
-  it('ignores a new pair of the same generation', async () => {
+  it('ignores a pair switch while the local description has not restarted', async () => {
     const { wait } = await startWait();
     pc.pair = { id: 'new', localUfrag: 'ufrag-old' };
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('ignores a pair of the old generation after the restart offer is applied', async () => {
+    const { wait } = await startWait();
+    // the offer is set locally at once; the selected pair is still the old generation's
+    pc.restartTo({ id: 'other-old', localUfrag: 'ufrag-old' });
     await vi.advanceTimersByTimeAsync(2000);
     expect(await wait).toBe('timeout');
   });
@@ -1050,7 +1076,7 @@ describe('waitForNewIceSession', () => {
   it('does not end on a new pair while the connection is not connected', async () => {
     const { wait } = await startWait();
     pc.connectionState = 'connecting';
-    pc.pair = { id: 'new', localUfrag: 'ufrag-new' };
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
     await vi.advanceTimersByTimeAsync(2000);
     expect(await wait).toBe('timeout');
   });

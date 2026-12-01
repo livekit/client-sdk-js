@@ -283,9 +283,11 @@ export const PCEvents = {
   StateChanged: 'stateChanged',
 } as const;
 
-/** The nominated candidate pair of a transport, which an ICE restart replaces */
+/** The selected candidate pair of a transport and the ICE ufrag of its local description */
 export type IceSession = {
   pairId?: string;
+  /** `usernameFragment` of the pair's local candidate; Chromium reports it, WebKit does not */
+  pairUfrag?: string;
   localUfrag?: string;
 };
 
@@ -961,20 +963,26 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this._pc?.sctp?.maxMessageSize;
   }
 
-  /** The nominated candidate pair the transport runs on right now, see `IceSession` */
+  /** The selected candidate pair the transport runs on right now, see `IceSession` */
   async getIceSession(): Promise<IceSession> {
+    const localUfrag = this._pc?.localDescription?.sdp.match(/a=ice-ufrag:(\S+)/)?.[1];
     const stats = await this._pc?.getStats().catch(() => undefined);
-    let pair: RTCIceCandidatePairStats | undefined;
+    let pairId: string | undefined;
+    let markedPairId: string | undefined;
     stats?.forEach((s) => {
-      if (s.type === 'candidate-pair' && s.state === 'succeeded' && s.nominated) {
-        pair = s;
+      if (s.type === 'transport') {
+        pairId = s.selectedCandidatePairId;
+      } else if (s.type === 'candidate-pair' && s.selected) {
+        // Firefox has no transport stats and marks the selected pair instead
+        markedPairId = s.id;
       }
     });
-    if (!pair) {
-      return {};
+    pairId ??= markedPairId;
+    const pair = pairId ? stats?.get(pairId) : undefined;
+    if (!pair || pair.state !== 'succeeded') {
+      return { localUfrag };
     }
-    // `usernameFragment` on local-candidate stats: Chromium reports it, WebKit (Safari) does not
-    return { pairId: pair.id, localUfrag: stats?.get(pair.localCandidateId)?.usernameFragment };
+    return { localUfrag, pairId, pairUfrag: stats?.get(pair.localCandidateId)?.usernameFragment };
   }
 
   /** Resolves once connected on an ICE session newer than `before`, or after `timeout` ms */
@@ -996,9 +1004,12 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
           }
           const now = await this.getIceSession();
           if (
+            // another pair carries the connection, the restart was applied locally, and where the
+            // browser tells, the pair belongs to the new generation
             now.pairId !== undefined &&
             now.pairId !== before.pairId &&
-            (now.localUfrag === undefined || now.localUfrag !== before.localUfrag)
+            now.localUfrag !== before.localUfrag &&
+            (now.pairUfrag === undefined || now.pairUfrag === now.localUfrag)
           ) {
             return 'new-pair';
           }
