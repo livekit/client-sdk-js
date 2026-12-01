@@ -1503,7 +1503,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (fullReconnect) {
         await this.restartConnection(abortController.signal);
       } else {
-        await this.resumeConnection(reason);
+        await this.resumeConnection(abortController.signal, reason);
       }
       if (abortController.signal.aborted) {
         this.log.info('reconnect attempt cancelled, not marking it as succeeded');
@@ -1670,7 +1670,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
   }
 
-  private async resumeConnection(reason?: ReconnectReason): Promise<void> {
+  private async resumeConnection(
+    abortSignal: AbortSignal,
+    reason?: ReconnectReason,
+  ): Promise<void> {
     if (!this.url || !this.token) {
       // permanent failure, don't attempt reconnection
       throw new UnexpectedConnectionState('could not reconnect, url or token not saved');
@@ -1685,6 +1688,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     // taken before the signal reconnects: the server restarts the subscriber's ICE with an offer
     // that can arrive right behind the reconnect response
     const sessionsBeforeRestart = await this.pcManager.getIceSessions();
+    if (abortSignal.aborted) {
+      // the engine closed while the stats were read; a reconnect now would reopen the signal
+      // socket of a room that is gone
+      this.log.info('resume cancelled after the ICE session snapshot');
+      return;
+    }
     let res: ReconnectResponse | undefined;
     try {
       this.setupSignalClientCallbacks();

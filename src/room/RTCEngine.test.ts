@@ -925,7 +925,7 @@ describe('RTCEngine', () => {
       attemptingReconnect: boolean;
       clientConfiguration: unknown;
       pcManager: unknown;
-      resumeConnection: (reason?: number) => Promise<void>;
+      resumeConnection: (abortSignal: AbortSignal, reason?: number) => Promise<void>;
       restartConnection: (abortSignal: AbortSignal, regionUrl?: string) => Promise<void>;
       clearPendingReconnect: () => void;
       handleDisconnect: (connection: string, reason?: number) => void;
@@ -1703,5 +1703,38 @@ describe('RTCEngine', () => {
       expect(setPublisherAnswer).toHaveBeenLastCalledWith(answer, 3);
       expect(trackIdFor('1')).toBe('TR_video');
     });
+  });
+});
+
+describe('RTCEngine.resumeConnection', () => {
+  it('does not reconnect the signal client when the engine closed during the ICE snapshot', async () => {
+    const engine = new RTCEngine(roomOptionDefaults);
+    let releaseStats!: () => void;
+    const stats = new Promise<Record<string, never>>((resolve) => {
+      releaseStats = () => resolve({});
+    });
+    const reconnect = vi.fn();
+    const internals = engine as unknown as {
+      url: string;
+      token: string;
+      pcManager: unknown;
+      client: unknown;
+      setupSignalClientCallbacks: () => void;
+      resumeConnection: (abortSignal: AbortSignal) => Promise<void>;
+    };
+    internals.url = 'ws://localhost';
+    internals.token = 'token';
+    internals.pcManager = { getIceSessions: () => stats };
+    internals.client = { reconnect };
+    internals.setupSignalClientCallbacks = () => {};
+    const abort = new AbortController();
+
+    const resume = internals.resumeConnection(abort.signal);
+    // the user leaves while the browser is still collecting the stats
+    abort.abort();
+    releaseStats();
+
+    await expect(resume).resolves.toBeUndefined();
+    expect(reconnect).not.toHaveBeenCalled();
   });
 });
