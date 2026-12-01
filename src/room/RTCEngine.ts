@@ -112,8 +112,12 @@ import {
   toHttpUrl,
 } from './utils';
 
-/** how long a resume waits for evidence of a new ICE session before trusting `connected` */
-const minReconnectWait = 2 * 1000;
+/**
+ * How long a resume waits for evidence of a new ICE session before trusting `connected`.
+ * Outlasts libwebrtc's 2.5 s ICE receiving timeout: a far end that silently went away still
+ * reports `connected` until then, after which it reports `disconnected` and the wait below holds.
+ */
+const minReconnectWait = 3 * 1000;
 const leaveReconnect = 'leave-reconnect';
 
 /**
