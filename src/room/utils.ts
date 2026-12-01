@@ -480,6 +480,14 @@ export function getReactNativeOs(): string | undefined {
   return undefined;
 }
 
+export function getReactNativeOsVersion(): string | undefined {
+  if (!isReactNative()) {
+    return undefined;
+  }
+
+  return getLKReactNativeInfo()?.osVersion;
+}
+
 export function getDevicePixelRatio(): number {
   if (isWeb()) {
     return window.devicePixelRatio;
@@ -608,6 +616,7 @@ export function getClientInfo(capabilities?: ClientInfo_Capability[]): ClientInf
 
   if (isReactNative()) {
     info.os = getReactNativeOs() ?? '';
+    info.osVersion = getReactNativeOsVersion() ?? '';
   }
   return info;
 }
