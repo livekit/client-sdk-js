@@ -1,0 +1,4 @@
+{
+  "packages": ["."],
+  "checkVersionBump": false
+}

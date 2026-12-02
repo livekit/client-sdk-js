@@ -117,3 +117,6 @@ examples/**/build/
 
 # scratch dir of scripts/check-core-types.mjs
 .tmp-core-types-*
+
+# scratch dir of break-check
+.api-snapshots*

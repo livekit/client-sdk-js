@@ -76,11 +76,12 @@ user-facing API.
   `@livekit/throws-transformer` (a devDependency). If `dist` still shows an old inferred type after
   a type-only change, delete `node_modules/.cache/rollup-plugin-typescript2`: its cache misses those.
 
-- **Public tests:** `tests/public` is the compatibility contract. `pnpm test:public` runs it against
-  the current source. `pnpm check:breaks` (break-check) restores the folder from the newest release
-  tag and runs it again: a failing restored test needs a `major` changeset. Tests there import only
-  from `src/index` and `src/core`. Record a new value export in `tests/public/exports.json`.
-  break-check needs a clean working tree, untracked files included.
+- **Breaking changes:** the `api-check` job in `test.yaml` runs
+  [clerk/break-check](https://github.com/clerk/break-check) on each PR. It builds the PR base and
+  the PR head, and compares the declarations of every entry in `exports`
+  (`break-check.config.json`). It checks types only. A breaking change needs a `major` changeset.
+  To run it by hand: build the base, `npx @clerk/break-check snapshot --output <dir>`, build your
+  branch, `npx @clerk/break-check detect --baseline <dir>`.
 
 - **Browser APIs in dependencies:** Babel converts syntax only and adds no polyfills, so a
   dependency that calls a newer runtime API breaks the browsers in `browserslist`. The
