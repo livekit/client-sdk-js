@@ -76,12 +76,12 @@ user-facing API.
   `@livekit/throws-transformer` (a devDependency). If `dist` still shows an old inferred type after
   a type-only change, delete `node_modules/.cache/rollup-plugin-typescript2`: its cache misses those.
 
-- **Breaking changes:** the `api-check` job in `test.yaml` runs
-  [clerk/break-check](https://github.com/clerk/break-check) on each PR. It builds the PR base and
-  the PR head, and compares the declarations of every entry in `exports`
-  (`break-check.config.json`). It checks types only. A breaking change needs a `major` changeset.
-  To run it by hand: build the base, `npx @clerk/break-check snapshot --output <dir>`, build your
-  branch, `npx @clerk/break-check detect --baseline <dir>`.
+- **Breaking changes:** `verwalter check` (the `Changeset check` workflow) runs
+  `scripts/api-check.sh` for a PR with a changeset (`[check].api` in `verwalter.toml`). The script
+  builds the PR base and the working tree and compares the declarations of every entry in `exports`
+  with [clerk/break-check](https://github.com/clerk/break-check) (`break-check.config.json`). It
+  checks types only. The check fails when the changeset level is below what the script prints.
+  A PR with the `internal` label gets no API check.
 
 - **Browser APIs in dependencies:** Babel converts syntax only and adds no polyfills, so a
   dependency that calls a newer runtime API breaks the browsers in `browserslist`. The

@@ -4,3 +4,6 @@
 path = "."
 versioning.files = ["package.json"]
 publish.registry = "npm"
+
+[check]
+api = 'sh "$VERWALTER_ROOT/scripts/api-check.sh"'
