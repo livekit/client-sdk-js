@@ -382,6 +382,40 @@ describe('video start bitrate', () => {
 describe('createProbeOffer', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it('creates no peer connection when the transport closed while it waited', async () => {
+    let releaseFirstOffer = () => {};
+    const firstOfferReleased = new Promise<void>((resolve) => (releaseFirstOffer = resolve));
+    let constructed = 0;
+    let offers = 0;
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        constructor() {
+          constructed += 1;
+        }
+
+        close() {}
+
+        async createOffer() {
+          offers += 1;
+          await firstOfferReleased;
+          return { type: 'offer', sdp: 'first' };
+        }
+      },
+    );
+    const transport = new PCTransport();
+
+    const first = transport.createProbeOffer();
+    await vi.waitFor(() => expect(offers).toBe(1));
+    const waiting = transport.createProbeOffer();
+    transport.close();
+    releaseFirstOffer();
+
+    expect(await first).toBe('first');
+    expect(await waiting).toBe('');
+    expect(constructed).toBe(1);
+  });
+
   it('waits for a negotiation that is between createOffer and setLocalDescription', async () => {
     let releaseFirstOffer = () => {};
     const firstOfferReleased = new Promise<void>((resolve) => (releaseFirstOffer = resolve));

@@ -298,7 +298,8 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     // must not run between a negotiation's createOffer and its setLocalDescription.
     const unlock = await this.offerLock.lock();
     try {
-      return (await this.pc.createOffer()).sdp ?? '';
+      // not `this.pc`: after close() that getter would create a peer connection nobody closes
+      return (await this._pc?.createOffer())?.sdp ?? '';
     } finally {
       unlock();
     }
