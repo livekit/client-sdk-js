@@ -7,7 +7,7 @@ import log, { LoggerNames, getLogger } from '../logger';
 import { debounce } from './debounce';
 import { NegotiationError, UnexpectedConnectionState } from './errors';
 import type { LoggerOptions } from './types';
-import { ddExtensionURI, isSVCCodec, isSafari, sleep } from './utils';
+import { Future, ddExtensionURI, isSVCCodec, isSafari, sleep } from './utils';
 
 interface TrackBitrateInfo {
   cid?: string;
@@ -994,14 +994,16 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     const deadline = Date.now() + timeout;
     let left = !this.isConnected();
     // a state change re-checks at once instead of at the next poll
-    const wakeup = { resolve: () => {} };
+    let stateChanged = new Future<void, never>();
     const onStateChanged = () => {
       left ||= !this.isConnected();
-      wakeup.resolve();
+      stateChanged.resolve?.();
     };
     this.on(PCEvents.StateChanged, onStateChanged);
     try {
       while (Date.now() < deadline) {
+        // renewed before the check, so a change during the stats read is not missed
+        stateChanged = new Future<void, never>();
         if (this.isConnected()) {
           const now = await this.getIceSession();
           // without a ufrag in the stats there is no telling the generations apart: time out
@@ -1011,9 +1013,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
         }
         await Promise.race([
           sleep(Math.min(iceSessionPollInterval, deadline - Date.now())),
-          new Promise<void>((resolve) => {
-            wakeup.resolve = resolve;
-          }),
+          stateChanged.promise,
         ]);
       }
       return 'timeout';

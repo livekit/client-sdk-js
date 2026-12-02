@@ -1017,7 +1017,8 @@ describe('waitForNewIceSession', () => {
     pc.setConnectionState('connecting');
     pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
     pc.setConnectionState('connected');
-    await vi.advanceTimersByTimeAsync(100);
+    // no poll interval passes: the state change itself ends the wait
+    await vi.advanceTimersByTimeAsync(0);
     expect(await wait).toBe('transition');
   });
 
