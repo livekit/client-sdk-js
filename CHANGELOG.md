@@ -1,5 +1,12 @@
 # Change Log
 
+## 2.26.2
+
+### Patch Changes
+
+- Enabling the microphone during the negotiation of another track no longer fails with a `NegotiationError` ("SDP is modified in a non-acceptable way") - [#2325](https://github.com/livekit/client-sdk-js/pull/2325) ([@lukasIO](https://github.com/lukasIO))
+- Fix `pauseUpstream()` throwing "not supported on Safari < 12" in in-app web views on iOS and iPadOS, detect the WebKit version for SVC and E2EE simulcast in iPad web views, and apply the Safari workarounds to every browser on iOS - [#2311](https://github.com/livekit/client-sdk-js/pull/2311) ([@lukasIO](https://github.com/lukasIO))
+
 ## 2.26.1
 
 ### Patch Changes
