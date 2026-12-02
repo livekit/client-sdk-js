@@ -294,7 +294,14 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
 
   /** An offer that is never applied, for reading sender identities (MSIDs). */
   async createProbeOffer() {
-    return (await this.pc.createOffer()).sdp ?? '';
+    // Chrome only accepts the most recently created offer in setLocalDescription, so the probe
+    // must not run between a negotiation's createOffer and its setLocalDescription.
+    const unlock = await this.offerLock.lock();
+    try {
+      return (await this.pc.createOffer()).sdp ?? '';
+    } finally {
+      unlock();
+    }
   }
 
   private config?: RTCConfiguration;

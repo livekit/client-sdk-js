@@ -379,6 +379,49 @@ describe('video start bitrate', () => {
   });
 });
 
+describe('createProbeOffer', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('waits for a negotiation that is between createOffer and setLocalDescription', async () => {
+    let releaseFirstOffer = () => {};
+    const firstOfferReleased = new Promise<void>((resolve) => (releaseFirstOffer = resolve));
+    let version = 0;
+    let lastCreatedOffer = '';
+    // Like Chrome, accept only the most recently created offer as a local description.
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        signalingState = 'stable';
+
+        getTransceivers = () => [];
+
+        async createOffer() {
+          version += 1;
+          const sdp = `v=0\r\no=- 1 ${version} IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n`;
+          lastCreatedOffer = sdp;
+          if (version === 1) await firstOfferReleased;
+          return { type: 'offer', sdp };
+        }
+
+        async setLocalDescription(sd: RTCSessionDescriptionInit) {
+          if (sd.sdp !== lastCreatedOffer) throw new Error('SDP is modified');
+        }
+      },
+    );
+    const transport = new PCTransport();
+    transport.onOffer = vi.fn();
+
+    const negotiation = transport.createAndSendOffer();
+    await vi.waitFor(() => expect(version).toBe(1));
+    const probe = transport.createProbeOffer();
+    releaseFirstOffer();
+
+    await expect(negotiation).resolves.toBeUndefined();
+    expect(transport.onOffer).toHaveBeenCalledTimes(1);
+    expect(await probe).toContain('o=- 1 2 IN');
+  });
+});
+
 describe('placeholderMidsFromTransceivers', () => {
   const tr = (mid: string | null, track: unknown) =>
     ({ mid, sender: { track } }) as unknown as RTCRtpTransceiver;
