@@ -1003,34 +1003,25 @@ describe('waitForNewIceSession', () => {
     return { wait: transport.waitForNewIceSession(before, 2000) };
   };
 
-  it('snapshots the selected pair, its username fragment and the local ufrag', async () => {
+  it('snapshots the ufrag of the local description and of the selected pair', async () => {
     expect(await transport.getIceSession()).toEqual({
-      pairId: 'old',
-      pairUfrag: 'ufrag-old',
       localUfrag: 'ufrag-old',
+      pairUfrag: 'ufrag-old',
     });
     pc.pair = undefined;
     expect(await transport.getIceSession()).toEqual({ localUfrag: 'ufrag-old' });
   });
 
-  it('ends on a transition away from connected and back', async () => {
+  it('ends on a transition onto a pair of the new generation', async () => {
     const { wait } = await startWait();
     pc.setConnectionState('connecting');
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
     pc.setConnectionState('connected');
     await vi.advanceTimersByTimeAsync(100);
     expect(await wait).toBe('transition');
   });
 
-  it('counts coming back from disconnected as a transition', async () => {
-    pc.connectionState = 'disconnected';
-    const { wait } = await startWait();
-    await vi.advanceTimersByTimeAsync(300);
-    pc.setConnectionState('connected');
-    await vi.advanceTimersByTimeAsync(100);
-    expect(await wait).toBe('transition');
-  });
-
-  it('ends on a selected pair of the new ICE generation without any state change', async () => {
+  it('ends on a selected pair of the new generation without any state change', async () => {
     const { wait } = await startWait();
     await vi.advanceTimersByTimeAsync(300);
     pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
@@ -1038,25 +1029,37 @@ describe('waitForNewIceSession', () => {
     expect(await wait).toBe('new-pair');
   });
 
-  it('accepts a new pair when the browser reports no username fragment', async () => {
-    pc.pair = { id: 'old' };
+  it('ignores the old pair dropping and recovering before the restart', async () => {
     const { wait } = await startWait();
-    pc.restartTo({ id: 'new' });
-    await vi.advanceTimersByTimeAsync(100);
-    expect(await wait).toBe('new-pair');
-  });
-
-  it('ignores a pair switch while the local description has not restarted', async () => {
-    const { wait } = await startWait();
-    pc.pair = { id: 'new', localUfrag: 'ufrag-old' };
+    pc.setConnectionState('disconnected');
+    pc.setConnectionState('connected');
     await vi.advanceTimersByTimeAsync(2000);
     expect(await wait).toBe('timeout');
   });
 
-  it('ignores a pair of the old generation after the restart offer is applied', async () => {
+  it('ignores the old pair recovering after the restart offer is applied', async () => {
+    pc.connectionState = 'disconnected';
     const { wait } = await startWait();
-    // the offer is set locally at once; the selected pair is still the old generation's
+    // the offer is set locally at once; the pair that comes back is the old generation's
+    pc.restartTo({ id: 'old', localUfrag: 'ufrag-old' });
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('ignores a switch to another pair of the old generation', async () => {
+    const { wait } = await startWait();
     pc.restartTo({ id: 'other-old', localUfrag: 'ufrag-old' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('times out when the stats carry no username fragment to tell the generation by', async () => {
+    pc.pair = { id: 'old' };
+    const { wait } = await startWait();
+    pc.setConnectionState('connecting');
+    pc.restartTo({ id: 'new' });
+    pc.setConnectionState('connected');
     await vi.advanceTimersByTimeAsync(2000);
     expect(await wait).toBe('timeout');
   });

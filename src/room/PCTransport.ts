@@ -283,12 +283,12 @@ export const PCEvents = {
   StateChanged: 'stateChanged',
 } as const;
 
-/** The selected candidate pair of a transport and the ICE ufrag of its local description */
+/** Which ICE generation a transport is on: an ICE restart gives both values a new ufrag */
 export type IceSession = {
-  pairId?: string;
-  /** `usernameFragment` of the pair's local candidate; Chromium reports it, WebKit does not */
-  pairUfrag?: string;
+  /** `ice-ufrag` of the local description */
   localUfrag?: string;
+  /** `usernameFragment` of the selected pair's local candidate, where the stats report it */
+  pairUfrag?: string;
 };
 
 /** What ended `PCTransport.waitForNewIceSession` */
@@ -963,7 +963,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this._pc?.sctp?.maxMessageSize;
   }
 
-  /** The selected candidate pair the transport runs on right now, see `IceSession` */
+  /** The ICE generation of the local description and of the selected candidate pair */
   async getIceSession(): Promise<IceSession> {
     const localUfrag = this._pc?.localDescription?.sdp.match(/a=ice-ufrag:(\S+)/)?.[1];
     const stats = await this._pc?.getStats().catch(() => undefined);
@@ -977,15 +977,19 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
         markedPairId = s.id;
       }
     });
-    pairId ??= markedPairId;
-    const pair = pairId ? stats?.get(pairId) : undefined;
-    if (!pair || pair.state !== 'succeeded') {
+    const pair = stats?.get(pairId ?? markedPairId ?? '');
+    if (pair?.state !== 'succeeded') {
       return { localUfrag };
     }
-    return { localUfrag, pairId, pairUfrag: stats?.get(pair.localCandidateId)?.usernameFragment };
+    return { localUfrag, pairUfrag: stats?.get(pair.localCandidateId)?.usernameFragment };
   }
 
-  /** Resolves once connected on an ICE session newer than `before`, or after `timeout` ms */
+  /**
+   * Resolves once the transport is connected over a candidate pair of an ICE restart made since
+   * `before`, or after `timeout` ms. `transition` and `new-pair` only tell whether the connection
+   * state left `connected` on the way; a state change alone proves nothing, the old pair can
+   * drop and recover.
+   */
   async waitForNewIceSession(before: IceSession, timeout: number): Promise<IceReconnectSignal> {
     const deadline = Date.now() + timeout;
     let left = !this.isConnected();
@@ -999,19 +1003,10 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     try {
       while (Date.now() < deadline) {
         if (this.isConnected()) {
-          if (left) {
-            return 'transition';
-          }
           const now = await this.getIceSession();
-          if (
-            // another pair carries the connection, the restart was applied locally, and where the
-            // browser tells, the pair belongs to the new generation
-            now.pairId !== undefined &&
-            now.pairId !== before.pairId &&
-            now.localUfrag !== before.localUfrag &&
-            (now.pairUfrag === undefined || now.pairUfrag === now.localUfrag)
-          ) {
-            return 'new-pair';
+          // without a ufrag in the stats there is no telling the generations apart: time out
+          if (now.localUfrag !== before.localUfrag && now.pairUfrag === now.localUfrag) {
+            return left ? 'transition' : 'new-pair';
           }
         }
         await Promise.race([

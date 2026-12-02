@@ -113,11 +113,10 @@ import {
 } from './utils';
 
 /**
- * How long a resume waits for evidence of a new ICE session before trusting `connected`.
- * Outlasts libwebrtc's 2.5 s ICE receiving timeout: a far end that silently went away still
- * reports `connected` until then, after which it reports `disconnected` and the wait below holds.
+ * How long a resume waits for evidence of a new ICE session before it trusts `connected`. A
+ * heuristic: a far end that went away can keep reporting `connected` for longer than this.
  */
-const minReconnectWait = 3 * 1000;
+const iceRestartEvidenceTimeout = 3 * 1000;
 const leaveReconnect = 'leave-reconnect';
 
 /**
@@ -1811,7 +1810,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         const start = Date.now();
         const signals = await this.pcManager.waitForIceRestart(
           sessionsBeforeRestart,
-          minReconnectWait,
+          iceRestartEvidenceTimeout,
         );
         this.log.debug('ICE restart wait ended', { ...signals, elapsedMs: Date.now() - start });
       }

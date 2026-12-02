@@ -1738,3 +1738,34 @@ describe('RTCEngine.resumeConnection', () => {
     expect(reconnect).not.toHaveBeenCalled();
   });
 });
+
+describe('RTCEngine.waitForPCReconnected', () => {
+  function primeEngine() {
+    const engine = new RTCEngine(roomOptionDefaults);
+    const pcManager = {
+      waitForIceRestart: vi.fn().mockResolvedValue({ publisher: 'new-pair' }),
+      ensurePCTransportConnection: vi.fn().mockResolvedValue(undefined),
+    };
+    const internals = engine as unknown as {
+      pcManager: unknown;
+      waitForPCReconnected: (sessionsBeforeRestart?: unknown) => Promise<void>;
+    };
+    internals.pcManager = pcManager;
+    return { internals, pcManager };
+  }
+
+  it('skips the ICE restart evidence wait on a full reconnect', async () => {
+    const { internals, pcManager } = primeEngine();
+    await internals.waitForPCReconnected();
+    expect(pcManager.waitForIceRestart).not.toHaveBeenCalled();
+    expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for ICE restart evidence on a resume, then for the transports', async () => {
+    const { internals, pcManager } = primeEngine();
+    const sessions = { publisher: { localUfrag: 'a' }, subscriber: {} };
+    await internals.waitForPCReconnected(sessions);
+    expect(pcManager.waitForIceRestart).toHaveBeenCalledWith(sessions, 3000);
+    expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
+  });
+});
