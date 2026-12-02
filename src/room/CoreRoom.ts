@@ -43,6 +43,7 @@ import TypedPromise from '../utils/TypedPromise';
 import { getBrowser } from '../utils/browserParser';
 import { BackOffStrategy } from './BackOffStrategy';
 import DeviceManager from './DeviceManager';
+import { type PreparePublicationOptions, PreparedPublicationState } from './PreparedPublication';
 import RTCEngine, { type RegionStrategy } from './RTCEngine';
 import { DEFAULT_MAX_AGE_MS, RegionUrlProvider } from './RegionUrlProvider';
 import type { DataChannelKind } from './data-channel/types';
@@ -325,6 +326,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
     this.disconnectLock = new Mutex();
     this.localParticipant = new LocalParticipant('', '', this.engine, this.options, this.slots);
+    this.localParticipant.reservePublication = this.reservePublication;
 
     if (this.options.videoCaptureDefaults.deviceId) {
       this.localParticipant.activeDeviceMap.set(
@@ -451,6 +453,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       return;
     }
     this.disposed = true;
+    for (const prepared of this.preparedPublications) prepared.disconnected();
     if (this.state !== ConnectionState.Disconnected) {
       await this.disconnect();
     }
@@ -528,6 +531,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
 
     this.engine = new RTCEngine(this.options);
+    this.engine.preparedPublications = this.preparedPublications;
     this.applySlotsToEngine();
 
     this.engine
@@ -724,6 +728,46 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     } catch (e) {
       this.log.warn('could not prepare connection', { error: e });
     }
+  }
+
+  private readonly preparedPublications = new Set<PreparedPublicationState>();
+
+  private readonly pendingInitialTrackSubscriptions = new Map<string, PreparedPublicationState>();
+
+  /**
+   * Reserves a sender for a publication whose media is not attached yet, in any room state. A
+   * reservation made before the JOIN offer is built goes into the JOIN. A later one is registered
+   * right after the JOIN answer while connecting, or at once when connected. Returns undefined
+   * when the publication cannot be prepared; the caller then publishes as usual.
+   */
+  private reservePublication = (
+    options: PreparePublicationOptions,
+  ): PreparedPublicationState | undefined => {
+    if (this.disposed) return;
+    let prepared: PreparedPublicationState;
+    try {
+      prepared = this.prepareSessionPublication(options);
+    } catch (error) {
+      this.log.debug('publication cannot be prepared', { ...this.logContext, error });
+      return;
+    }
+    this.engine?.reservePublications();
+    return prepared;
+  };
+
+  /** Snapshot device-free publication intent. */
+  private prepareSessionPublication(options: PreparePublicationOptions): PreparedPublicationState {
+    if (this.disposed) {
+      throw new UnexpectedConnectionState('room has been disposed');
+    }
+    const prepared = this.localParticipant.preparePublication(options, (p) => {
+      this.preparedPublications.delete(p);
+      for (const [sid, owner] of this.pendingInitialTrackSubscriptions) {
+        if (owner === p) this.pendingInitialTrackSubscriptions.delete(sid);
+      }
+    });
+    this.preparedPublications.add(prepared);
+    return prepared;
   }
 
   connect = async (url: string, token: string, opts?: RoomConnectOptions): Promise<void> => {
@@ -1063,6 +1107,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     const unlock = await this.disconnectLock.lock();
     try {
       if (this.state === ConnectionState.Disconnected) {
+        for (const prepared of this.preparedPublications) prepared.disconnected();
         this.log.debug('already disconnected');
         return;
       }
@@ -1708,6 +1753,16 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       return;
     }
 
+    const preparation = Array.from(this.preparedPublications).find(
+      (plan) => !plan.isCancelled && plan.initialTrackSid === subscribedSid,
+    );
+    if (preparation) {
+      // Device permission can take arbitrarily long. The preparation/room lifecycle,
+      // rather than the ordinary publish timeout, owns these deferred notifications.
+      this.pendingInitialTrackSubscriptions.set(subscribedSid, preparation);
+      return;
+    }
+
     // the track publication may not be registered yet if the server signals
     // the subscription before publishTrack has finished adding the publication.
     // defer with a timeout until LocalTrackPublished fires for the matching trackSid
@@ -1814,6 +1869,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   };
 
   private handleDisconnect(shouldStopTracks = true, reason?: DisconnectReason) {
+    this.pendingInitialTrackSubscriptions.clear();
+    for (const prepared of this.preparedPublications) prepared.disconnected();
+
     this.clearConnectionReconcile();
     this.isResuming = false;
     this.bufferedEvents = [];
@@ -2785,6 +2843,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     pub.track?.getProcessor()?.onPublish?.(this);
 
     this.emit(RoomEvent.LocalTrackPublished, pub, this.localParticipant);
+    if (this.pendingInitialTrackSubscriptions.delete(pub.trackSid))
+      this.emitLocalTrackSubscribed(pub);
 
     if (isLocalAudioTrack(pub.track)) {
       const trackIsSilent = await pub.track.checkForSilence();

@@ -1,6 +1,6 @@
 {
   "name": "livekit-client",
-  "version": "2.26.0",
+  "version": "2.26.2",
   "description": "JavaScript/TypeScript client SDK for LiveKit",
   "main": "./dist/livekit-client.umd.js",
   "unpkg": "./dist/livekit-client.umd.js",
@@ -93,7 +93,7 @@
   },
   "dependencies": {
     "@livekit/mutex": "1.1.1",
-    "@livekit/protocol": "1.54.2",
+    "@livekit/protocol": "1.55.0",
     "@types/sdp-transform": "^2.15.0",
     "events": "^3.3.0",
     "jose": "^6.1.0",

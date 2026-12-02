@@ -15,11 +15,13 @@
       "groupName": "devDependencies (non-major)"
     },
     {
+      "description": "LiveKit packages and actions: update as soon as they are released",
       "matchSourceUrlPrefixes": ["https://github.com/livekit/"],
       "rangeStrategy": "replace",
       "groupName": "LiveKit dependencies",
       "automerge": true,
-      "minimumReleaseAge": null
+      "minimumReleaseAge": null,
+      "schedule": ["at any time"]
     },
     {
       "matchPackageNames": ["typescript"],

@@ -7,7 +7,7 @@ import log, { LoggerNames, getLogger } from '../logger';
 import { debounce } from './debounce';
 import { NegotiationError, UnexpectedConnectionState } from './errors';
 import type { LoggerOptions } from './types';
-import { Future, ddExtensionURI, isSVCCodec, isSafari, sleep } from './utils';
+import { Future, ddExtensionURI, isSVCCodec, isSafariBased, sleep } from './utils';
 
 interface TrackBitrateInfo {
   cid?: string;
@@ -308,6 +308,19 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this._pc;
   }
 
+  /** An offer that is never applied, for reading sender identities (MSIDs). */
+  async createProbeOffer() {
+    // Chrome only accepts the most recently created offer in setLocalDescription, so the probe
+    // must not run between a negotiation's createOffer and its setLocalDescription.
+    const unlock = await this.offerLock.lock();
+    try {
+      // not `this.pc`: after close() that getter would create a peer connection nobody closes
+      return (await this._pc?.createOffer())?.sdp ?? '';
+    } finally {
+      unlock();
+    }
+  }
+
   private config?: RTCConfiguration;
 
   private log = log;
@@ -329,7 +342,11 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
 
   private offerLock: Mutex;
 
-  private pendingInitialOffer?: { original: RTCSessionDescriptionInit; munged: string };
+  private pendingInitialOffer?: {
+    original: RTCSessionDescriptionInit;
+    munged: string;
+    appliedVideoStartBitrate: boolean;
+  };
 
   private readonly offeredAudioNackMids: string[];
 
@@ -517,10 +534,12 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       this.remoteNackMids = nackMids;
     } else if (sd.type === 'answer') {
       if (this.pendingInitialOffer && this._pc) {
-        const { original, munged } = this.pendingInitialOffer;
+        const { original, munged, appliedVideoStartBitrate } = this.pendingInitialOffer;
         this.pendingInitialOffer = undefined;
         this.log.debug('setting pending initial offer before processing answer');
         await this.setMungedSDP(original, munged);
+        if (appliedVideoStartBitrate && original.sdp === munged)
+          this.hasAppliedVideoStartBitrate = true;
       }
       const sdpParsed = parse(sd.sdp ?? '');
       sdpParsed.media.forEach((media) => {
@@ -640,6 +659,74 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     }
   }, debounceInterval);
 
+  /** Applies the same codec and start-bitrate policy to initial and later publisher offers. */
+  private preparePublisherOffer(
+    sdpParsed: ReturnType<typeof parse>,
+    stereo = true,
+    initial = false,
+  ) {
+    // One value for every video m-section, written only on the first offer that carries
+    // local video: the hint is connection-level in libwebrtc, so differing per-section
+    // values would be last-writer-wins on m-section order. Offers before any video is
+    // published (data channel or audio only) find no target and leave the latch unset.
+    const connectionStartBitrate = this.hasAppliedVideoStartBitrate
+      ? undefined
+      : computeConnectionStartBitrate(
+          sdpParsed.media,
+          this.trackBitrates,
+          this.connectionSetupTimeEstimateMs(),
+        );
+    let appliedVideoStartBitrate = false;
+    sdpParsed.media.forEach((media) => {
+      ensureIPAddrMatchVersion(media);
+      if (media.type === 'audio') {
+        ensureAudioNackAndStereo(media, stereo ? ['all'] : [], this.offeredAudioNackMids);
+      } else if (media.type === 'video') {
+        this.trackBitrates.some((trackbr): boolean => {
+          if (!trackbr.cid) {
+            return false;
+          }
+
+          const codecPayload = findTrackCodecPayload(media, trackbr.cid, trackbr.codec);
+          if (codecPayload === undefined) {
+            return false;
+          }
+
+          if (codecPayload > 0) {
+            if (connectionStartBitrate !== undefined) {
+              appliedVideoStartBitrate =
+                applyVideoStartBitrate(media, codecPayload, connectionStartBitrate) ||
+                appliedVideoStartBitrate;
+            }
+
+            if (isSVCCodec(trackbr.codec) && !isSafariBased()) {
+              this.ddExtID = ensureVideoDDExtension(media, sdpParsed, this.ddExtID);
+            }
+          }
+
+          return true;
+        });
+      }
+    });
+    // Conform the placeholder sections (pre-populated, or reverted after an
+    // unpublish on a server below protocol 19, which keeps the transceiver; from
+    // protocol 19 unpublish stops it) so every shared payload type carries
+    // identical fmtp across the bundle, otherwise libwebrtc flags a "bundled
+    // payload type collision".
+    // Detection is by transceiver (mids are stable across renegotiations) since
+    // an unpublished section keeps its `a=msid`.
+    const placeholderMids = this.getPlaceholderMids();
+    if (initial || placeholderMids.size > 0) {
+      conformBundledCodecFmtp(
+        sdpParsed.media,
+        (media) =>
+          placeholderMids.has(getMidString(media.mid!)) ||
+          (initial && media.direction === 'recvonly'),
+      );
+    }
+    return { connectionStartBitrate, appliedVideoStartBitrate };
+  }
+
   async createInitialOffer() {
     const unlock = await this.offerLock.lock();
     try {
@@ -652,14 +739,9 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       const offer = await this.pc.createOffer();
       const original = { sdp: offer.sdp, type: offer.type };
       const sdpParsed = parse(offer.sdp ?? '');
-      sdpParsed.media.forEach((media) => {
-        ensureIPAddrMatchVersion(media);
-        if (media.type === 'audio') {
-          ensureAudioNackAndStereo(media, [], this.offeredAudioNackMids);
-        }
-      });
+      const { appliedVideoStartBitrate } = this.preparePublisherOffer(sdpParsed, false, true);
       offer.sdp = write(sdpParsed);
-      this.pendingInitialOffer = { original, munged: offer.sdp };
+      this.pendingInitialOffer = { original, munged: offer.sdp, appliedVideoStartBitrate };
       return { offer, offerId };
     } finally {
       unlock();
@@ -715,62 +797,8 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       this.log.debug('original offer', { sdp: offer.sdp });
 
       const sdpParsed = parse(offer.sdp ?? '');
-      // One value for every video m-section, written only on the first offer that carries
-      // local video: the hint is connection-level in libwebrtc, so differing per-section
-      // values would be last-writer-wins on m-section order. Offers before any video is
-      // published (data channel or audio only) find no target and leave the latch unset.
-      const connectionStartBitrate = this.hasAppliedVideoStartBitrate
-        ? undefined
-        : computeConnectionStartBitrate(
-            sdpParsed.media,
-            this.trackBitrates,
-            this.connectionSetupTimeEstimateMs(),
-          );
-      let appliedVideoStartBitrate = false;
-      sdpParsed.media.forEach((media) => {
-        ensureIPAddrMatchVersion(media);
-        if (media.type === 'audio') {
-          ensureAudioNackAndStereo(media, ['all'], this.offeredAudioNackMids);
-        } else if (media.type === 'video') {
-          this.trackBitrates.some((trackbr): boolean => {
-            if (!trackbr.cid) {
-              return false;
-            }
-
-            const codecPayload = findTrackCodecPayload(media, trackbr.cid, trackbr.codec);
-            if (codecPayload === undefined) {
-              return false;
-            }
-
-            if (codecPayload > 0) {
-              if (connectionStartBitrate !== undefined) {
-                appliedVideoStartBitrate =
-                  applyVideoStartBitrate(media, codecPayload, connectionStartBitrate) ||
-                  appliedVideoStartBitrate;
-              }
-
-              if (isSVCCodec(trackbr.codec) && !isSafari()) {
-                this.ddExtID = ensureVideoDDExtension(media, sdpParsed, this.ddExtID);
-              }
-            }
-
-            return true;
-          });
-        }
-      });
-      // Conform the placeholder sections (pre-populated, or reverted after an
-      // unpublish on a server below protocol 19, which keeps the transceiver; from
-      // protocol 19 unpublish stops it) so every shared payload type carries
-      // identical fmtp across the bundle, otherwise libwebrtc flags a "bundled
-      // payload type collision".
-      // Detection is by transceiver (mids are stable across renegotiations) since
-      // an unpublished section keeps its `a=msid`.
-      const placeholderMids = this.getPlaceholderMids();
-      if (placeholderMids.size > 0) {
-        conformBundledCodecFmtp(sdpParsed.media, (media) =>
-          placeholderMids.has(getMidString(media.mid!)),
-        );
-      }
+      const { connectionStartBitrate, appliedVideoStartBitrate } =
+        this.preparePublisherOffer(sdpParsed);
       if (this.latestOfferId > offerId) {
         this.log.warn('latestOfferId mismatch', {
           latestOfferId: this.latestOfferId,
@@ -808,6 +836,19 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return answer;
   }
 
+  /** Transceivers reserved for outgoing media before capture completes. */
+  private readonly reservedSenders = new WeakSet<RTCRtpTransceiver>();
+
+  /** Keep a trackless outgoing reservation distinct from receive placeholders. @internal */
+  reserveSender(transceiver: RTCRtpTransceiver) {
+    this.reservedSenders.add(transceiver);
+  }
+
+  /** Release outgoing intent when the reservation is discarded. @internal */
+  releaseSender(transceiver: RTCRtpTransceiver) {
+    this.reservedSenders.delete(transceiver);
+  }
+
   /**
    * Returns the mids of transceivers that carry no outgoing track on this
    * (publisher) connection: the pre-populated placeholders added by
@@ -817,7 +858,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
    * so a shared payload type stays consistent across the bundle.
    */
   private getPlaceholderMids(): Set<string> {
-    return placeholderMidsFromTransceivers(this._pc?.getTransceivers() ?? []);
+    return placeholderMidsFromTransceivers(this._pc?.getTransceivers() ?? [], this.reservedSenders);
   }
 
   createDataChannel(label: string, dataChannelDict: RTCDataChannelInit) {
@@ -1309,10 +1350,11 @@ export function ensureAudioNackAndStereo(
  */
 export function placeholderMidsFromTransceivers(
   transceivers: readonly RTCRtpTransceiver[],
+  reservedSenders: WeakSet<RTCRtpTransceiver> = new WeakSet(),
 ): Set<string> {
   const mids = new Set<string>();
   for (const transceiver of transceivers) {
-    if (transceiver.mid && !transceiver.sender.track) {
+    if (transceiver.mid && !transceiver.sender.track && !reservedSenders.has(transceiver)) {
       mids.add(transceiver.mid);
     }
   }

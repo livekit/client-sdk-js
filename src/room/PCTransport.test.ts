@@ -1,4 +1,4 @@
-import { type MediaDescription, parse } from 'sdp-transform';
+import { type MediaDescription, parse, write } from 'sdp-transform';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import PCTransport, {
   applyVideoStartBitrate,
@@ -376,6 +376,83 @@ describe('video start bitrate', () => {
         { cid: 'other-track', codec: 'VP8', maxbr: 8_000, isScreenShare: true },
       ]),
     ).toBeUndefined();
+  });
+});
+
+describe('createProbeOffer', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('creates no peer connection when the transport closed while it waited', async () => {
+    let releaseFirstOffer = () => {};
+    const firstOfferReleased = new Promise<void>((resolve) => (releaseFirstOffer = resolve));
+    let constructed = 0;
+    let offers = 0;
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        constructor() {
+          constructed += 1;
+        }
+
+        close() {}
+
+        async createOffer() {
+          offers += 1;
+          await firstOfferReleased;
+          return { type: 'offer', sdp: 'first' };
+        }
+      },
+    );
+    const transport = new PCTransport();
+
+    const first = transport.createProbeOffer();
+    await vi.waitFor(() => expect(offers).toBe(1));
+    const waiting = transport.createProbeOffer();
+    transport.close();
+    releaseFirstOffer();
+
+    expect(await first).toBe('first');
+    expect(await waiting).toBe('');
+    expect(constructed).toBe(1);
+  });
+
+  it('waits for a negotiation that is between createOffer and setLocalDescription', async () => {
+    let releaseFirstOffer = () => {};
+    const firstOfferReleased = new Promise<void>((resolve) => (releaseFirstOffer = resolve));
+    let version = 0;
+    let lastCreatedOffer = '';
+    // Like Chrome, accept only the most recently created offer as a local description.
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        signalingState = 'stable';
+
+        getTransceivers = () => [];
+
+        async createOffer() {
+          version += 1;
+          const sdp = `v=0\r\no=- 1 ${version} IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n`;
+          lastCreatedOffer = sdp;
+          if (version === 1) await firstOfferReleased;
+          return { type: 'offer', sdp };
+        }
+
+        async setLocalDescription(sd: RTCSessionDescriptionInit) {
+          if (sd.sdp !== lastCreatedOffer) throw new Error('SDP is modified');
+        }
+      },
+    );
+    const transport = new PCTransport();
+    transport.onOffer = vi.fn();
+
+    const negotiation = transport.createAndSendOffer();
+    await vi.waitFor(() => expect(version).toBe(1));
+    const probe = transport.createProbeOffer();
+    releaseFirstOffer();
+
+    await expect(negotiation).resolves.toBeUndefined();
+    expect(transport.onOffer).toHaveBeenCalledTimes(1);
+    expect(await probe).toContain('o=- 1 2 IN');
   });
 });
 
@@ -899,6 +976,22 @@ describe('audio NACK negotiation', () => {
       return { transport, initial: (await transport.createInitialOffer())! };
     };
 
+    it('applies a reserved camera start bitrate set before the initial offer', async () => {
+      const sdp = TWO_VIDEO_SECTIONS.replace('a=sendonly', 'a=recvonly').replace(
+        'a=msid:PA_remote|camera other-track',
+        '',
+      );
+      stubPeerConnectionReturning(sdp);
+      const transport = new PCTransport(undefined, {}, { singlePeerConnection: true });
+      // the engine registers a reservation's start bitrate before it builds the JOIN offer
+      transport.setTrackCodecBitrate({ cid: 'camera-cid', codec: 'vp8', maxbr: 3000 });
+      const initial = await transport.createInitialOffer();
+      expect(initial?.offer.sdp).toContain('x-google-start-bitrate=');
+      expect(transport.getLocalDescription()).toBeUndefined();
+      const media = parse(initial!.offer.sdp!).media;
+      expect(fmtpOf(media, '0', 96)).toBe(fmtpOf(media, '1', 96));
+    });
+
     it('offers Opus NACK on every audio section', async () => {
       const { initial } = await initialOfferAndTransport();
 
@@ -1083,5 +1176,43 @@ describe('waitForNewIceSession', () => {
     pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
     await vi.advanceTimersByTimeAsync(2000);
     expect(await wait).toBe('timeout');
+  });
+});
+
+describe('trackless outgoing microphone codec settings', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('preserves the reserved microphone answer and conforms receive placeholders to it', async () => {
+    const incoming = { mid: '1', sender: { track: null } } as unknown as RTCRtpTransceiver;
+    const outgoing = { mid: '0', sender: { track: null } } as unknown as RTCRtpTransceiver;
+    let applied = '';
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        signalingState = 'have-local-offer';
+
+        getTransceivers() {
+          return [incoming, outgoing];
+        }
+
+        async setRemoteDescription(description: RTCSessionDescriptionInit) {
+          applied = description.sdp!;
+        }
+      },
+    );
+    const transport = new PCTransport();
+    transport.reserveSender(outgoing);
+    // Put receive defaults first: treating every trackless sender as a placeholder
+    // would otherwise overwrite the microphone's negotiated Opus configuration.
+    const parsed = parse(PUBLISHER_SDP);
+    const mic = parsed.media.find((m) => `${m.mid}` === '0')!;
+    mic.fmtp.find((f) => f.payload === 111)!.config = 'minptime=10;stereo=1;usedtx=1';
+    parsed.media = [parsed.media[1], parsed.media[0], ...parsed.media.slice(2)];
+    await transport.setRemoteDescription({ type: 'answer', sdp: write(parsed) }, 1);
+    const answer = parse(applied).media;
+    expect(paramSet(fmtpOf(answer, '0', 111)!)).toContain('stereo=1');
+    expect(paramSet(fmtpOf(answer, '0', 111)!)).toContain('usedtx=1');
+    expect(fmtpOf(answer, '1', 111)).toBe(fmtpOf(answer, '0', 111));
+    transport.releaseSender(outgoing);
+    expect(placeholderMidsFromTransceivers([incoming, outgoing])).toEqual(new Set(['0', '1']));
   });
 });

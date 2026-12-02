@@ -78,7 +78,7 @@ jobs:
           ref: ${{ github.event.pull_request.merge_commit_sha || inputs.ref || github.sha }}
           fetch-depth: 0
       - id: verwalter
-        uses: livekit/verwalter@39e3d7c57c2b6d96cf2d4b7771f3ab199490faba # v0.31.0
+        uses: livekit/verwalter@f9dbd7f409625db0a367b62118e67f561b3201b5 # v0.33.0
         with:
           command: release
           app-client-id: ${{ secrets.VERWALTER_RELEASE_CLIENT_ID }}
@@ -119,7 +119,7 @@ jobs:
           name: dist
           path: dist
       - id: publish
-        uses: livekit/verwalter@39e3d7c57c2b6d96cf2d4b7771f3ab199490faba # v0.31.0
+        uses: livekit/verwalter@f9dbd7f409625db0a367b62118e67f561b3201b5 # v0.33.0
         env:
           GH_TOKEN: ${{ github.token }}
         with:
@@ -172,7 +172,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha || inputs.ref || github.sha }}
           fetch-depth: 0
-      - uses: livekit/verwalter@39e3d7c57c2b6d96cf2d4b7771f3ab199490faba # v0.31.0
+      - uses: livekit/verwalter@f9dbd7f409625db0a367b62118e67f561b3201b5 # v0.33.0
         with:
           command: status
           args: --check

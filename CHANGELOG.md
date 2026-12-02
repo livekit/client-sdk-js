@@ -1,5 +1,23 @@
 # Change Log
 
+## 2.26.2
+
+### Patch Changes
+
+- Enabling the microphone during the negotiation of another track no longer fails with a `NegotiationError` ("SDP is modified in a non-acceptable way") - [#2325](https://github.com/livekit/client-sdk-js/pull/2325) ([@lukasIO](https://github.com/lukasIO))
+- Fix `pauseUpstream()` throwing "not supported on Safari < 12" in in-app web views on iOS and iPadOS, detect the WebKit version for SVC and E2EE simulcast in iPad web views, and apply the Safari workarounds to every browser on iOS - [#2311](https://github.com/livekit/client-sdk-js/pull/2311) ([@lukasIO](https://github.com/lukasIO))
+
+## 2.26.1
+
+### Patch Changes
+
+- `setMicrophoneEnabled()` announces the microphone publication (muted) while the device is still being captured, so the published track attaches without another publication negotiation and unmutes when media starts. - [#2292](https://github.com/livekit/client-sdk-js/pull/2292) ([@xianshijing-lk](https://github.com/xianshijing-lk))
+  
+  `publishTrack()` called before `connect()` sends microphone and camera tracks with the join request, so they are published as soon as the room connects.
+  
+  Install preconnect-buffer listeners before emitting LocalTrackPublished so synchronous subscription notifications are handled and listeners are cleaned up for ordinary and prepared publications.
+- Forward the React Native OS version in client info. - [#2319](https://github.com/livekit/client-sdk-js/pull/2319) ([@xianshijing-lk](https://github.com/xianshijing-lk))
+
 ## 2.26.0
 
 ### Minor Changes
