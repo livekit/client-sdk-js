@@ -16,11 +16,11 @@
     "livekit-client": "file:./livekit-client.tgz"
   },
   "devDependencies": {
-    "@playwright/test": "1.61.1",
-    "playwright": "1.61.1",
+    "@playwright/test": "1.65.1",
+    "playwright": "1.65.1",
     "http-server": "14.1.1",
-    "vite": "8.1.6",
-    "webpack": "5.108.4",
+    "vite": "8.3.8",
+    "webpack": "5.112.2",
     "webpack-cli": "5.1.4"
   }
 }
