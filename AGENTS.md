@@ -77,7 +77,7 @@ user-facing API.
   a type-only change, delete `node_modules/.cache/rollup-plugin-typescript2`: its cache misses those.
 
 - **Breaking changes:** `verwalter check` (the `Changeset check` workflow) runs
-  `scripts/api-check.sh` for a PR with a changeset (`[check].api` in `verwalter.toml`). The script
+  `pnpm check:api` (`scripts/api-check.sh`) for a PR with a changeset (`[check].api` in `verwalter.toml`). The script
   builds the PR base and the working tree and compares the declarations of every entry in `exports`
   with [clerk/break-check](https://github.com/clerk/break-check) (`break-check.config.json`). It
   checks types only. The check fails when the changeset level is below what the script prints.

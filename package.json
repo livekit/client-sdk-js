@@ -87,7 +87,8 @@
     "compat": "eslint --config ./eslint.config.dist.mjs --no-inline-config  ./dist/livekit-client.esm.mjs",
     "size-limit": "size-limit",
     "check:core": "node scripts/check-core-imports.mjs && node scripts/check-core-types.mjs",
-    "check:published-types": "node scripts/check-published-types.mjs"
+    "check:published-types": "node scripts/check-published-types.mjs",
+    "check:api": "sh scripts/api-check.sh"
   },
   "dependencies": {
     "@livekit/mutex": "1.1.1",
@@ -109,6 +110,7 @@
     "@babel/core": "7.29.7",
     "@babel/preset-env": "7.29.7",
     "@bufbuild/protoc-gen-es": "^1.10.0",
+    "@clerk/break-check": "0.6.0",
     "@eslint/js": "10.0.1",
     "@livekit/throws-transformer": "^0.1.3",
     "@nbilyk/downlevel-dts": "^0.15.2",

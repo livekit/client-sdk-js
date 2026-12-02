@@ -6,4 +6,4 @@ versioning.files = ["package.json"]
 publish.registry = "npm"
 
 [check]
-api = 'sh "$VERWALTER_ROOT/scripts/api-check.sh"'
+api = 'pnpm --silent check:api'
