@@ -316,7 +316,9 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
             info,
             compressed
               ? inflateRawByteChunkStream(stream, streamHeader.streamId, this.maxPayloadByteLength)
-              : stream.pipeThrough(ensureOrderedChunks(streamHeader.streamId)),
+              : stream.pipeThrough(
+                  ensureOrderedChunks(streamHeader.streamId, this.maxPayloadByteLength),
+                ),
             // `totalLength` is the pre-compression size, and the reader counts decompressed bytes,
             // so it applies to both paths (mirrors text).
             bigIntToNumber(streamHeader.totalLength),
@@ -456,7 +458,9 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
               info,
               compressed
                 ? inflateRawChunkStream(stream, streamHeader.streamId, this.maxPayloadByteLength)
-                : stream.pipeThrough(ensureOrderedChunks(streamHeader.streamId)),
+                : stream.pipeThrough(
+                    ensureOrderedChunks(streamHeader.streamId, this.maxPayloadByteLength),
+                  ),
               // `totalLength` is the pre-compression size, and the reader sees decompressed bytes,
               // so it applies to both paths.
               bigIntToNumber(streamHeader.totalLength),
@@ -594,8 +598,10 @@ function createInlineStream(
  */
 function ensureOrderedChunks(
   streamId: string,
+  maxByteLength = Infinity,
 ): TransformStream<DataStream_Chunk, DataStream_Chunk> {
   let lastChunkIndex = -1;
+  let total = 0;
   return new TransformStream({
     transform: (value, controller) => {
       const index = bigIntToNumber(value.chunkIndex);
@@ -614,6 +620,13 @@ function ensureOrderedChunks(
       lastChunkIndex = index;
       if (value.content.length === 0) {
         return;
+      }
+      total += value.content.length;
+      if (total > maxByteLength) {
+        throw new DataStreamError(
+          `Data stream ${streamId} exceeds the maximum payload size of ${maxByteLength} bytes`,
+          DataStreamErrorReason.PayloadTooLarge,
+        );
       }
       controller.enqueue(value);
     },
