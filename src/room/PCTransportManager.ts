@@ -3,7 +3,7 @@ import { SignalTarget } from '@livekit/protocol';
 import log, { LoggerNames, getLogger } from '../logger';
 import TypedPromise from '../utils/TypedPromise';
 import type { Throws } from '../utils/throws';
-import PCTransport, { PCEvents } from './PCTransport';
+import PCTransport, { type IceReconnectSignal, type IceSession, PCEvents } from './PCTransport';
 import { roomConnectOptionDefaults } from './defaults';
 import { ConnectionError, NegotiationError } from './errors';
 import CriticalTimers from './timers';
@@ -20,6 +20,12 @@ export enum PCTransportState {
 }
 
 type PCMode = 'subscriber-primary' | 'publisher-primary' | 'publisher-only';
+
+/** `PCTransport.getIceSession` of both transports, taken before an ICE restart */
+export type IceSessions = {
+  publisher: IceSession;
+  subscriber: IceSession;
+};
 
 export type PCTransportManagerOptions = {
   rtcConfig?: RTCConfiguration;
@@ -194,6 +200,30 @@ export class PCTransportManager {
     if (this.needsPublisher) {
       await this.createAndSendPublisherOffer({ iceRestart: true });
     }
+  }
+
+  async getIceSessions(): Promise<IceSessions> {
+    const [publisher, subscriber] = await Promise.all([
+      this.publisher.getIceSession(),
+      this.subscriber?.getIceSession() ?? {},
+    ]);
+    return { publisher, subscriber };
+  }
+
+  /** Resolves once every required transport is on a newer ICE session, or after `timeout` ms */
+  async waitForIceRestart(
+    before: IceSessions,
+    timeout: number,
+  ): Promise<{ publisher?: IceReconnectSignal; subscriber?: IceReconnectSignal }> {
+    const [publisher, subscriber] = await Promise.all([
+      this.needsPublisher
+        ? this.publisher.waitForNewIceSession(before.publisher, timeout)
+        : undefined,
+      this.needsSubscriber
+        ? this.subscriber?.waitForNewIceSession(before.subscriber, timeout)
+        : undefined,
+    ]);
+    return { publisher, subscriber };
   }
 
   async addIceCandidate(candidate: RTCIceCandidateInit, target: SignalTarget) {

@@ -70,7 +70,7 @@ import TypedPromise from '../utils/TypedPromise';
 import { TTLMap } from '../utils/ttlmap';
 import { PROTOCOL_NEGOTIATED_DATA_CHANNELS } from '../version';
 import PCTransport, { PCEvents } from './PCTransport';
-import { PCTransportManager, PCTransportState } from './PCTransportManager';
+import { type IceSessions, PCTransportManager, PCTransportState } from './PCTransportManager';
 import { type PreparedPublicationState, reservedSenderCid } from './PreparedPublication';
 import type { ReconnectContext, ReconnectPolicy } from './ReconnectPolicy';
 import { DataChannelManager } from './data-channel/DataChannelManager';
@@ -113,7 +113,11 @@ import {
   toHttpUrl,
 } from './utils';
 
-const minReconnectWait = 2 * 1000;
+/**
+ * How long a resume waits for evidence of a new ICE session before it trusts `connected`. A
+ * heuristic: a far end that went away can keep reporting `connected` for longer than this.
+ */
+const iceRestartEvidenceTimeout = 3 * 1000;
 const leaveReconnect = 'leave-reconnect';
 
 /**
@@ -1721,7 +1725,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (fullReconnect) {
         await this.restartConnection(abortController.signal);
       } else {
-        await this.resumeConnection(reason);
+        await this.resumeConnection(abortController.signal, reason);
       }
       if (abortController.signal.aborted) {
         this.log.info('reconnect attempt cancelled, not marking it as succeeded');
@@ -1888,7 +1892,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
   }
 
-  private async resumeConnection(reason?: ReconnectReason): Promise<void> {
+  private async resumeConnection(
+    abortSignal: AbortSignal,
+    reason?: ReconnectReason,
+  ): Promise<void> {
     if (!this.url || !this.token) {
       // permanent failure, don't attempt reconnection
       throw new UnexpectedConnectionState('could not reconnect, url or token not saved');
@@ -1900,6 +1907,13 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     this.log.info(`resuming signal connection, attempt ${this.reconnectAttempts}`);
     this.emit(EngineEvent.Resuming);
+    // before the signal reconnects: the subscriber restart offer can follow its response at once
+    const sessionsBeforeRestart = await this.pcManager.getIceSessions();
+    if (abortSignal.aborted) {
+      // the engine closed during the snapshot; reconnecting now would reopen the signal socket
+      this.log.info('resume cancelled after the ICE session snapshot');
+      return;
+    }
     let res: ReconnectResponse | undefined;
     try {
       this.setupSignalClientCallbacks();
@@ -1937,7 +1951,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     await this.pcManager.triggerIceRestart();
 
-    await this.waitForPCReconnected();
+    await this.waitForPCReconnected(sessionsBeforeRestart);
 
     // re-check signal connection state before setting engine as resumed
     if (this.client.currentState !== SignalConnectionState.CONNECTED) {
@@ -2009,12 +2023,20 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
   }
 
-  private async waitForPCReconnected() {
+  /** a resume passes the ICE sessions from before the restart; a full reconnect starts fresh */
+  private async waitForPCReconnected(sessionsBeforeRestart?: IceSessions) {
     this.pcState = PCState.Reconnecting;
 
     this.log.debug('waiting for peer connection to reconnect');
     try {
-      await sleep(minReconnectWait); // FIXME setTimeout again not ideal for a connection critical path
+      if (sessionsBeforeRestart && this.pcManager) {
+        const start = Date.now();
+        const signals = await this.pcManager.waitForIceRestart(
+          sessionsBeforeRestart,
+          iceRestartEvidenceTimeout,
+        );
+        this.log.debug('ICE restart wait ended', { ...signals, elapsedMs: Date.now() - start });
+      }
       if (!this.pcManager) {
         throw new UnexpectedConnectionState('PC manager is closed');
       }

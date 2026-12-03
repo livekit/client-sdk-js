@@ -925,7 +925,7 @@ describe('RTCEngine', () => {
       attemptingReconnect: boolean;
       clientConfiguration: unknown;
       pcManager: unknown;
-      resumeConnection: (reason?: number) => Promise<void>;
+      resumeConnection: (abortSignal: AbortSignal, reason?: number) => Promise<void>;
       restartConnection: (abortSignal: AbortSignal, regionUrl?: string) => Promise<void>;
       clearPendingReconnect: () => void;
       handleDisconnect: (connection: string, reason?: number) => void;
@@ -1703,5 +1703,69 @@ describe('RTCEngine', () => {
       expect(setPublisherAnswer).toHaveBeenLastCalledWith(answer, 3);
       expect(trackIdFor('1')).toBe('TR_video');
     });
+  });
+});
+
+describe('RTCEngine.resumeConnection', () => {
+  it('does not reconnect the signal client when the engine closed during the ICE snapshot', async () => {
+    const engine = new RTCEngine(roomOptionDefaults);
+    let releaseStats!: () => void;
+    const stats = new Promise<Record<string, never>>((resolve) => {
+      releaseStats = () => resolve({});
+    });
+    const reconnect = vi.fn();
+    const internals = engine as unknown as {
+      url: string;
+      token: string;
+      pcManager: unknown;
+      client: unknown;
+      setupSignalClientCallbacks: () => void;
+      resumeConnection: (abortSignal: AbortSignal) => Promise<void>;
+    };
+    internals.url = 'ws://localhost';
+    internals.token = 'token';
+    internals.pcManager = { getIceSessions: () => stats };
+    internals.client = { reconnect };
+    internals.setupSignalClientCallbacks = () => {};
+    const abort = new AbortController();
+
+    const resume = internals.resumeConnection(abort.signal);
+    // the user leaves while the browser is still collecting the stats
+    abort.abort();
+    releaseStats();
+
+    await expect(resume).resolves.toBeUndefined();
+    expect(reconnect).not.toHaveBeenCalled();
+  });
+});
+
+describe('RTCEngine.waitForPCReconnected', () => {
+  function primeEngine() {
+    const engine = new RTCEngine(roomOptionDefaults);
+    const pcManager = {
+      waitForIceRestart: vi.fn().mockResolvedValue({ publisher: 'new-pair' }),
+      ensurePCTransportConnection: vi.fn().mockResolvedValue(undefined),
+    };
+    const internals = engine as unknown as {
+      pcManager: unknown;
+      waitForPCReconnected: (sessionsBeforeRestart?: unknown) => Promise<void>;
+    };
+    internals.pcManager = pcManager;
+    return { internals, pcManager };
+  }
+
+  it('skips the ICE restart evidence wait on a full reconnect', async () => {
+    const { internals, pcManager } = primeEngine();
+    await internals.waitForPCReconnected();
+    expect(pcManager.waitForIceRestart).not.toHaveBeenCalled();
+    expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for ICE restart evidence on a resume, then for the transports', async () => {
+    const { internals, pcManager } = primeEngine();
+    const sessions = { publisher: { localUfrag: 'a' }, subscriber: {} };
+    await internals.waitForPCReconnected(sessions);
+    expect(pcManager.waitForIceRestart).toHaveBeenCalledWith(sessions, 3000);
+    expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
   });
 });

@@ -1018,6 +1018,167 @@ describe('audio NACK negotiation', () => {
   });
 });
 
+describe('waitForNewIceSession', () => {
+  type Pair = { id: string; localUfrag?: string };
+
+  /** A peer connection stuck in whatever states and nominated pair the test sets. */
+  class FakePC {
+    connectionState: RTCPeerConnectionState = 'connected';
+
+    iceConnectionState: RTCIceConnectionState = 'connected';
+
+    signalingState: RTCSignalingState = 'stable';
+
+    onconnectionstatechange: (() => void) | null = null;
+
+    oniceconnectionstatechange: (() => void) | null = null;
+
+    pair: Pair | undefined = { id: 'old', localUfrag: 'ufrag-old' };
+
+    /** ufrag of the local description; an ICE restart offer or answer changes it */
+    ufrag = 'ufrag-old';
+
+    get localDescription() {
+      return { sdp: `v=0\r\na=ice-ufrag:${this.ufrag}\r\na=ice-pwd:x\r\n` };
+    }
+
+    async getStats() {
+      const report = new Map<string, Record<string, unknown>>();
+      if (this.pair) {
+        report.set('T', { type: 'transport', id: 'T', selectedCandidatePairId: this.pair.id });
+        report.set(this.pair.id, {
+          type: 'candidate-pair',
+          id: this.pair.id,
+          state: 'succeeded',
+          nominated: true,
+          localCandidateId: 'local',
+        });
+        report.set('local', { type: 'local-candidate', usernameFragment: this.pair.localUfrag });
+      }
+      return report;
+    }
+
+    /** the restart offer is applied locally and a pair of the new generation gets selected */
+    restartTo(pair: Pair) {
+      this.ufrag = 'ufrag-new';
+      this.pair = pair;
+    }
+
+    setConnectionState(state: RTCPeerConnectionState) {
+      this.connectionState = state;
+      this.onconnectionstatechange?.();
+    }
+
+    close() {}
+  }
+
+  let originalRTCPeerConnection: unknown;
+  let pc: FakePC;
+  let transport: PCTransport;
+
+  beforeEach(() => {
+    originalRTCPeerConnection = globalThis.RTCPeerConnection;
+    (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection = FakePC;
+    vi.useFakeTimers();
+    transport = new PCTransport();
+    pc = (transport as unknown as { _pc: FakePC })._pc;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection =
+      originalRTCPeerConnection;
+  });
+
+  /** starts the wait against a snapshot of the current session */
+  const startWait = async () => {
+    const before = await transport.getIceSession();
+    return { wait: transport.waitForNewIceSession(before, 2000) };
+  };
+
+  it('snapshots the ufrag of the local description and of the selected pair', async () => {
+    expect(await transport.getIceSession()).toEqual({
+      localUfrag: 'ufrag-old',
+      pairUfrag: 'ufrag-old',
+    });
+    pc.pair = undefined;
+    expect(await transport.getIceSession()).toEqual({ localUfrag: 'ufrag-old' });
+  });
+
+  it('ends on a transition onto a pair of the new generation', async () => {
+    const { wait } = await startWait();
+    pc.setConnectionState('connecting');
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
+    pc.setConnectionState('connected');
+    // no poll interval passes: the state change itself ends the wait
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await wait).toBe('transition');
+  });
+
+  it('ends on a selected pair of the new generation without any state change', async () => {
+    const { wait } = await startWait();
+    await vi.advanceTimersByTimeAsync(300);
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('new-pair');
+  });
+
+  it('ignores the old pair dropping and recovering before the restart', async () => {
+    const { wait } = await startWait();
+    pc.setConnectionState('disconnected');
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('ignores the old pair recovering after the restart offer is applied', async () => {
+    pc.connectionState = 'disconnected';
+    const { wait } = await startWait();
+    // the offer is set locally at once; the pair that comes back is the old generation's
+    pc.restartTo({ id: 'old', localUfrag: 'ufrag-old' });
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('ignores a switch to another pair of the old generation', async () => {
+    const { wait } = await startWait();
+    pc.restartTo({ id: 'other-old', localUfrag: 'ufrag-old' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('times out when the stats carry no username fragment to tell the generation by', async () => {
+    pc.pair = { id: 'old' };
+    const { wait } = await startWait();
+    pc.setConnectionState('connecting');
+    pc.restartTo({ id: 'new' });
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('times out while the old pair still carries the connection', async () => {
+    const { wait } = await startWait();
+    let settled = false;
+    wait.then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(1900);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('does not end on a new pair while the connection is not connected', async () => {
+    const { wait } = await startWait();
+    pc.connectionState = 'connecting';
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+});
+
 describe('trackless outgoing microphone codec settings', () => {
   afterEach(() => vi.unstubAllGlobals());
   it('preserves the reserved microphone answer and conforms receive placeholders to it', async () => {
