@@ -150,9 +150,6 @@ importers:
       gh-pages:
         specifier: 6.3.0
         version: 6.3.0
-      glob:
-        specifier: ^13.0.6
-        version: 13.0.6
       happy-dom:
         specifier: ^21.0.0
         version: 21.0.4
