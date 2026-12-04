@@ -1236,6 +1236,120 @@ describe('participant updates for an earlier session (#2228)', () => {
   });
 });
 
+describe('identity assigned by the server', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    BackOffStrategy.getInstance().resetAll();
+  });
+
+  /** An unsigned token with `claims`: the client reads the claims and does not verify them. */
+  const tokenWith = (claims: object) => `${base64url({ alg: 'none' })}.${base64url(claims)}.`;
+  const base64url = (json: object) => Buffer.from(JSON.stringify(json)).toString('base64url');
+
+  const joinAs = (identity: string) =>
+    new JoinResponse({ participant: { sid: 'PA_local', identity } });
+
+  it.each([
+    ['sub', { sub: 'bob' }],
+    ['jti when sub is empty', { sub: '', jti: 'bob' }],
+  ])('takes the local identity from the token %s before the join response', async (_, claims) => {
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTrack() {}
+      },
+    );
+    const joined = new Future<void, Error>();
+    vi.spyOn(RTCEngine.prototype, 'join').mockReturnValue(new Promise(() => joined.resolve?.()));
+    const room = new Room();
+
+    room.connect('wss://example.test', tokenWith(claims)).catch(() => {});
+    await joined.promise;
+
+    expect(room.localParticipant.identity).toBe('bob');
+    await room.disconnect();
+  });
+
+  it('rejects connect() when the join response assigns another identity', async () => {
+    // connect() bails out unless the runtime looks like it supports WebRTC
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTrack() {}
+      },
+    );
+    vi.spyOn(RTCEngine.prototype, 'join').mockImplementation(async function (this: RTCEngine) {
+      // as the real join, emit the response before returning it
+      this.emit(EngineEvent.SignalConnected, joinAs('alice'));
+      return { joinResponse: joinAs('alice'), serverInfo: { version: '1.0.0' } };
+    });
+    const room = new Room();
+    // what a publish started before the join waits for
+    const engineConnected = (
+      room.localParticipant as unknown as { waitUntilEngineConnected(): Promise<void> }
+    )
+      .waitUntilEngineConnected()
+      .then(
+        () => 'connected',
+        () => 'rejected',
+      );
+
+    const error = await room
+      .connect('wss://example.test', tokenWith({ sub: 'bob' }))
+      .catch((e) => e);
+
+    expect(error).toMatchObject({ reason: ConnectionErrorReason.InternalError });
+    expect(room.localParticipant.identity).toBe('bob');
+    expect(room.state).toBe(ConnectionState.Disconnected);
+    // a failed connect() leaves the wait to the next attempt, as any other failed join does
+    expect(await Promise.race([engineConnected, Promise.resolve('pending')])).toBe('pending');
+  });
+
+  it('leaves the room when a full reconnect assigns another identity', async () => {
+    const room = new Room();
+    room.state = ConnectionState.Connected;
+    room.localParticipant.identity = 'bob';
+    const republish = vi.spyOn(room.localParticipant, 'republishAllTracks');
+    const disconnected = new Promise((resolve) => room.once(RoomEvent.Disconnected, resolve));
+
+    // as the real restart, the join emits the response before the engine reports the restart
+    room.engine.emit(EngineEvent.SignalConnected, joinAs('alice'));
+    room.engine.emit(EngineEvent.SignalRestarted, joinAs('alice'), new AbortController().signal);
+
+    expect(await disconnected).toBe(DisconnectReason.STATE_MISMATCH);
+    expect(republish).not.toHaveBeenCalled();
+    expect(room.localParticipant.identity).toBe('bob');
+  });
+
+  it('keeps the session identity for a full reconnect while connect() with another token waits', async () => {
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTrack() {}
+      },
+    );
+    const backOff = new Future<void, Error>();
+    vi.spyOn(BackOffStrategy.getInstance(), 'getBackOffPromise').mockReturnValue(backOff.promise);
+    const room = new Room();
+    room.state = ConnectionState.Reconnecting;
+    room.localParticipant.identity = 'bob';
+    vi.spyOn(room.engine, 'waitForRestarted').mockResolvedValue(true);
+    const disconnected = vi.fn();
+    room.on(RoomEvent.Disconnected, disconnected);
+
+    room.connect('wss://example.test', tokenWith({ sub: 'carol' })).catch(() => {});
+    await vi.waitFor(() => expect(room.state).toBe(ConnectionState.Connecting));
+    // the running session's full reconnect finishes while connect() waits for its back-off
+    room.engine.emit(EngineEvent.SignalRestarted, joinAs('bob'), new AbortController().signal);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(disconnected).not.toHaveBeenCalled();
+    expect(room.localParticipant.identity).toBe('bob');
+    await room.disconnect();
+  });
+});
+
 describe('rpc', () => {
   it('rejects a pending performRpc when the room disconnects', async () => {
     const room = new Room();
