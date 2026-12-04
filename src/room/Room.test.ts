@@ -1236,6 +1236,58 @@ describe('participant updates for an earlier session (#2228)', () => {
   });
 });
 
+describe('identity assigned by the server', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    BackOffStrategy.getInstance().resetAll();
+  });
+
+  /** An unsigned token for `identity`: the client reads the claims and does not verify them. */
+  const tokenFor = (identity: string) =>
+    `${base64url({ alg: 'none' })}.${base64url({ sub: identity })}.`;
+  const base64url = (json: object) => Buffer.from(JSON.stringify(json)).toString('base64url');
+
+  const joinAs = (identity: string) =>
+    new JoinResponse({ participant: { sid: 'PA_local', identity } });
+
+  it('rejects connect() when the join response assigns another identity', async () => {
+    // connect() bails out unless the runtime looks like it supports WebRTC
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTrack() {}
+      },
+    );
+    vi.spyOn(RTCEngine.prototype, 'join').mockResolvedValue({
+      joinResponse: joinAs('alice'),
+      serverInfo: { version: '1.0.0' },
+    } as Awaited<ReturnType<RTCEngine['join']>>);
+    const room = new Room();
+
+    const error = await room.connect('wss://example.test', tokenFor('bob')).catch((e) => e);
+
+    expect(error).toMatchObject({ reason: ConnectionErrorReason.InternalError });
+    expect(room.localParticipant.identity).not.toBe('alice');
+    expect(room.state).toBe(ConnectionState.Disconnected);
+  });
+
+  it('leaves the room when a full reconnect assigns another identity', async () => {
+    const room = new Room();
+    room.state = ConnectionState.Connected;
+    (room as unknown as { tokenIdentity: string }).tokenIdentity = 'bob';
+    room.localParticipant.identity = 'bob';
+    const republish = vi.spyOn(room.localParticipant, 'republishAllTracks');
+    const disconnected = new Promise((resolve) => room.once(RoomEvent.Disconnected, resolve));
+
+    room.engine.emit(EngineEvent.SignalRestarted, joinAs('alice'), new AbortController().signal);
+
+    expect(await disconnected).toBe(DisconnectReason.STATE_MISMATCH);
+    expect(republish).not.toHaveBeenCalled();
+    expect(room.localParticipant.identity).toBe('bob');
+  });
+});
+
 describe('rpc', () => {
   it('rejects a pending performRpc when the room disconnects', async () => {
     const room = new Room();
