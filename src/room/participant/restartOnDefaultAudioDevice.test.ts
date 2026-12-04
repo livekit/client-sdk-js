@@ -2,16 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import DeviceManager from '../DeviceManager';
 import type LocalAudioTrack from '../track/LocalAudioTrack';
 import { Track } from '../track/Track';
-import { isChromiumBased, markDeviceAcquisitionFailure } from '../utils';
+import { markDeviceAcquisitionFailure } from '../utils';
 import { LocalParticipant } from './LocalParticipant';
 
-vi.mock('../utils', async () => {
-  const actual = await vi.importActual('../utils');
-  return {
-    ...actual,
-    isChromiumBased: vi.fn(() => true),
-  };
-});
+// whether the first enumeration lists a literal `default` device, as Chromium does
+let listsDefault = true;
 
 type DefaultDeviceTestParticipant = {
   restartOnDefaultAudioDevice: (track: LocalAudioTrack) => Promise<void>;
@@ -36,19 +31,22 @@ function errorNamed(name: string) {
 function makeAudioTrack(
   setDeviceId: ReturnType<typeof vi.fn>,
   restartTrack: ReturnType<typeof vi.fn> = vi.fn(),
-  isStopped = false,
 ) {
   return {
     sid: 'track-sid',
     source: Track.Source.Microphone,
     setDeviceId,
     restartTrack,
-    isStopped,
+    isStopped: false,
   } as unknown as LocalAudioTrack;
 }
 
 function stubAudioDevices(...deviceIds: string[]) {
-  const getDevices = vi.fn().mockResolvedValue(deviceIds.map((deviceId) => ({ deviceId })));
+  const devices = deviceIds.map((deviceId) => ({ deviceId }));
+  const getDevices = vi
+    .fn()
+    .mockResolvedValueOnce(listsDefault ? [{ deviceId: 'default' }, ...devices] : devices)
+    .mockResolvedValue(devices);
   vi.spyOn(DeviceManager, 'getInstance').mockReturnValue({
     getDevices,
   } as unknown as DeviceManager);
@@ -57,7 +55,7 @@ function stubAudioDevices(...deviceIds: string[]) {
 
 describe('LocalParticipant restartOnDefaultAudioDevice', () => {
   beforeEach(() => {
-    vi.mocked(isChromiumBased).mockReturnValue(true);
+    listsDefault = true;
     stubAudioDevices('mic-1', 'mic-2');
   });
 
@@ -141,18 +139,57 @@ describe('LocalParticipant restartOnDefaultAudioDevice', () => {
   });
 
   it('does not retry a track the user stopped while the first attempt was in flight', async () => {
-    const setDeviceId = vi.fn().mockRejectedValue(errorNamed('OverconstrainedError'));
+    const setDeviceId = vi.fn();
+    const track = makeAudioTrack(setDeviceId);
+    setDeviceId.mockImplementation(async () => {
+      (track as { isStopped: boolean }).isStopped = true;
+      throw errorNamed('OverconstrainedError');
+    });
     const participant = makeDefaultDeviceParticipant();
 
-    await expect(
-      participant.restartOnDefaultAudioDevice(makeAudioTrack(setDeviceId, vi.fn(), true)),
-    ).rejects.toThrow();
+    await expect(participant.restartOnDefaultAudioDevice(track)).rejects.toThrow();
+
+    expect(setDeviceId).toHaveBeenCalledOnce();
+  });
+
+  it('does not restart a track that was stopped during the enumeration', async () => {
+    const setDeviceId = vi.fn();
+    const restartTrack = vi.fn();
+    const track = makeAudioTrack(setDeviceId, restartTrack);
+    const getDevices = stubAudioDevices('mic-1');
+    getDevices.mockReset().mockImplementation(async () => {
+      (track as { isStopped: boolean }).isStopped = true;
+      return [{ deviceId: 'default' }, { deviceId: 'mic-1' }];
+    });
+    const participant = makeDefaultDeviceParticipant();
+
+    await participant.restartOnDefaultAudioDevice(track);
+
+    expect(setDeviceId).not.toHaveBeenCalled();
+    expect(restartTrack).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back to another device when the track was stopped during that enumeration', async () => {
+    const setDeviceId = vi.fn().mockRejectedValueOnce(errorNamed('OverconstrainedError'));
+    const track = makeAudioTrack(setDeviceId);
+    const getDevices = stubAudioDevices('mic-1');
+    getDevices
+      .mockReset()
+      .mockResolvedValueOnce([{ deviceId: 'default' }, { deviceId: 'mic-1' }])
+      .mockImplementationOnce(async () => {
+        (track as { isStopped: boolean }).isStopped = true;
+        return [{ deviceId: 'mic-1' }];
+      });
+    const participant = makeDefaultDeviceParticipant();
+
+    await participant.restartOnDefaultAudioDevice(track);
 
     expect(setDeviceId).toHaveBeenCalledOnce();
   });
 
   it('keeps the existing device id on a browser without a literal default', async () => {
-    vi.mocked(isChromiumBased).mockReturnValue(false);
+    listsDefault = false;
+    stubAudioDevices('mic-1', 'mic-2');
     const setDeviceId = vi.fn();
     const restartTrack = vi.fn().mockResolvedValue(undefined);
     const participant = makeDefaultDeviceParticipant();
@@ -164,7 +201,8 @@ describe('LocalParticipant restartOnDefaultAudioDevice', () => {
   });
 
   it('switches device when a browser without a literal default cannot reacquire', async () => {
-    vi.mocked(isChromiumBased).mockReturnValue(false);
+    listsDefault = false;
+    stubAudioDevices('mic-1', 'mic-2');
     const setDeviceId = vi.fn();
     const restartTrack = vi.fn().mockRejectedValue(errorNamed('OverconstrainedError'));
     const participant = makeDefaultDeviceParticipant();
