@@ -1020,7 +1020,7 @@ export class FrameCryptor extends BaseFrameCryptor {
     const metadata = frame.getMetadata();
     if (metadata.mimeType) {
       const maybeKnownCodec = mimeTypeToVideoCodecString(metadata.mimeType);
-      if (videoCodecs.includes(maybeKnownCodec)) {
+      if (maybeKnownCodec && videoCodecs.includes(maybeKnownCodec)) {
         return maybeKnownCodec;
       }
     }
