@@ -1251,6 +1251,24 @@ describe('identity assigned by the server', () => {
   const joinAs = (identity: string) =>
     new JoinResponse({ participant: { sid: 'PA_local', identity } });
 
+  it('takes the local identity from the token before the join response', async () => {
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTrack() {}
+      },
+    );
+    const joined = new Future<void, Error>();
+    vi.spyOn(RTCEngine.prototype, 'join').mockReturnValue(new Promise(() => joined.resolve?.()));
+    const room = new Room();
+
+    room.connect('wss://example.test', tokenFor('bob')).catch(() => {});
+    await joined.promise;
+
+    expect(room.localParticipant.identity).toBe('bob');
+    await room.disconnect();
+  });
+
   it('rejects connect() when the join response assigns another identity', async () => {
     // connect() bails out unless the runtime looks like it supports WebRTC
     vi.stubGlobal(
@@ -1268,7 +1286,7 @@ describe('identity assigned by the server', () => {
     const error = await room.connect('wss://example.test', tokenFor('bob')).catch((e) => e);
 
     expect(error).toMatchObject({ reason: ConnectionErrorReason.InternalError });
-    expect(room.localParticipant.identity).not.toBe('alice');
+    expect(room.localParticipant.identity).toBe('bob');
     expect(room.state).toBe(ConnectionState.Disconnected);
   });
 

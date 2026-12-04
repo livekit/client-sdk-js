@@ -811,6 +811,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
     this.setAndEmitConnectionState(ConnectionState.Connecting);
     this.tokenIdentity = getTokenIdentity(token);
+    if (this.tokenIdentity !== undefined) {
+      this.localParticipant.identity = this.tokenIdentity;
+    }
     if (this.regionUrlProvider?.getServerUrl().toString() !== ensureTrailingSlash(url)) {
       this.regionUrl = undefined;
       this.regionUrlProvider = undefined;
