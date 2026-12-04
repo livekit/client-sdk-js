@@ -146,10 +146,12 @@ export class FrameCryptor extends BaseFrameCryptor {
   constructor(opts: {
     keys: ParticipantKeyHandler;
     participantIdentity: string;
+    trackId?: string;
     keyProviderOptions: KeyProviderOptions;
     sifTrailer?: NonSharedUint8Array;
   }) {
     super();
+    this.trackId = opts.trackId;
     this.sendCounts = new Map();
     this.keys = opts.keys;
     this.participantIdentity = opts.participantIdentity;
