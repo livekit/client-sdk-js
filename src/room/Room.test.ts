@@ -1279,11 +1279,21 @@ describe('identity assigned by the server', () => {
         addTrack() {}
       },
     );
-    vi.spyOn(RTCEngine.prototype, 'join').mockResolvedValue({
-      joinResponse: joinAs('alice'),
-      serverInfo: { version: '1.0.0' },
-    } as Awaited<ReturnType<RTCEngine['join']>>);
+    vi.spyOn(RTCEngine.prototype, 'join').mockImplementation(async function (this: RTCEngine) {
+      // as the real join, emit the response before returning it
+      this.emit(EngineEvent.SignalConnected, joinAs('alice'));
+      return { joinResponse: joinAs('alice'), serverInfo: { version: '1.0.0' } };
+    });
     const room = new Room();
+    // what a publish started before the join waits for
+    const engineConnected = (
+      room.localParticipant as unknown as { waitUntilEngineConnected(): Promise<void> }
+    )
+      .waitUntilEngineConnected()
+      .then(
+        () => 'connected',
+        () => 'rejected',
+      );
 
     const error = await room
       .connect('wss://example.test', tokenWith({ sub: 'bob' }))
@@ -1292,6 +1302,8 @@ describe('identity assigned by the server', () => {
     expect(error).toMatchObject({ reason: ConnectionErrorReason.InternalError });
     expect(room.localParticipant.identity).toBe('bob');
     expect(room.state).toBe(ConnectionState.Disconnected);
+    // a failed connect() leaves the wait to the next attempt, as any other failed join does
+    expect(await Promise.race([engineConnected, Promise.resolve('pending')])).toBe('pending');
   });
 
   it('leaves the room when a full reconnect assigns another identity', async () => {
@@ -1301,6 +1313,8 @@ describe('identity assigned by the server', () => {
     const republish = vi.spyOn(room.localParticipant, 'republishAllTracks');
     const disconnected = new Promise((resolve) => room.once(RoomEvent.Disconnected, resolve));
 
+    // as the real restart, the join emits the response before the engine reports the restart
+    room.engine.emit(EngineEvent.SignalConnected, joinAs('alice'));
     room.engine.emit(EngineEvent.SignalRestarted, joinAs('alice'), new AbortController().signal);
 
     expect(await disconnected).toBe(DisconnectReason.STATE_MISMATCH);

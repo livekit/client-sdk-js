@@ -29,9 +29,11 @@ Each region attempt of a full reconnect has its own `AbortSignal`, passed as the
 later restart) and on close. `CoreRoom.handleSignalRestarted` awaits a republish, so it checks that
 signal before it reports the recovery. Failover regression tests live in `Room.test.ts`.
 
-`applyJoinResponse` is the only place that sets the local identity from the server. On a join, it
-rejects an identity other than the one in the token (`sub`, or `jti` if `sub` is empty, as the
-server reads it). On a full reconnect, it rejects an identity other than the session's.
+The local identity is known before each join response: `attemptConnection` sets it from the token
+(`sub`, or `jti` if `sub` is empty, as the server reads it), and a full reconnect keeps the
+session's. `RTCEngine.join` emits `SignalConnected` before the room sees the response, and
+`LocalParticipant.handleSignalConnected` applies it and releases waiting publishes. So that handler
+ignores a response with another identity, and `applyJoinResponse` then rejects it.
 
 ### Data transport APIs
 

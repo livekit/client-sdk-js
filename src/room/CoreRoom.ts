@@ -967,10 +967,14 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     return joinResponse;
   };
 
-  /** Throws if the join response assigns an identity other than `expectedIdentity`. */
-  private applyJoinResponse = (joinResponse: JoinResponse, expectedIdentity?: string) => {
+  /**
+   * Throws if the join response assigns an identity other than the local participant's: the one
+   * from the token on a join, the session's on a full reconnect.
+   */
+  private applyJoinResponse = (joinResponse: JoinResponse) => {
     const pi = joinResponse.participant!;
-    if (expectedIdentity !== undefined && pi.identity !== expectedIdentity) {
+    const expectedIdentity = this.localParticipant.identity;
+    if (expectedIdentity !== '' && pi.identity !== expectedIdentity) {
       throw ConnectionError.internal(
         `server assigned identity "${pi.identity}", expected "${expectedIdentity}"`,
       );
@@ -1018,10 +1022,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
     // a concurrent disconnect() or connect() can replace or clear `this.engine` while we await below
     const engine = this.engine;
-    const tokenIdentity = getTokenIdentity(token);
-    if (tokenIdentity !== undefined) {
-      this.localParticipant.identity = tokenIdentity;
-    }
+    // the join response must assign this identity; '' when the token does not tell
+    this.localParticipant.identity = getTokenIdentity(token) ?? '';
     if (this.regionUrlProvider?.isCloud()) {
       engine.setRegionStrategy(this.createRegionStrategy());
     }
@@ -1049,7 +1051,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         abortController,
       );
 
-      this.applyJoinResponse(joinResponse, tokenIdentity);
+      this.applyJoinResponse(joinResponse);
       // forward metadata changed for the local participant
       this.setupLocalParticipantEvents();
       this.emit(RoomEvent.SignalConnected);
@@ -1853,8 +1855,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     const restarted = this.engine.waitForRestarted(restartAttempt);
 
     try {
-      // a full reconnect continues the session, so it keeps the session's identity
-      this.applyJoinResponse(joinResponse, this.localParticipant.identity || undefined);
+      this.applyJoinResponse(joinResponse);
     } catch (error) {
       this.log.error('leaving the room after a full reconnect', { ...this.logContext, error });
       // cancels a connect() that is still waiting for this reconnect
