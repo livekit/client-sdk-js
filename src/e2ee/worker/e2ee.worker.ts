@@ -232,6 +232,11 @@ onmessage = (ev) => {
           });
         }
         break;
+      case 'setEncrypted':
+        getTrackCryptor('decode', data.participantIdentity, data.trackId).setEncrypted(
+          data.encrypted,
+        );
+        break;
       case 'setRTPMap':
         // this is only used for the local participant
         rtpMap = data.map;
@@ -422,7 +427,9 @@ if (self.RTCTransformEvent) {
     const { kind, participantIdentity, trackId, codec, hasPacketTrailer } = options;
     messageQueue.run(async () => {
       const cryptor = getTrackCryptor(kind, participantIdentity, trackId);
-      if (kind === 'decode') {
+      // A `setEncrypted` message can arrive before this event. It is newer than the options,
+      // so the options only fill in a state the cryptor does not know yet.
+      if (kind === 'decode' && cryptor.isEnabled() === undefined) {
         cryptor.setEncrypted(options.encrypted);
       }
       cryptor.setHasFrameMetadata(hasPacketTrailer);
