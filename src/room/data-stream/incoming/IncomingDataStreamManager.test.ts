@@ -1882,6 +1882,28 @@ describe('IncomingDataStreamManager', () => {
       await expect(reader.readAll()).rejects.toThrow('maximum payload size');
     });
 
+    it('should error an uncompressed chunked stream that exceeds the max payload size', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      const readerPromise = new Promise<ByteStreamReader>((resolve) => {
+        manager.registerByteStreamHandler('my-topic', (reader) => resolve(reader));
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'byteHeader'), Encryption_Type.NONE);
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, new Uint8Array(15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      const reader = await readerPromise;
+      await expect(reader.readAll()).rejects.toThrow('maximum payload size');
+    });
+
     it('should error the reader when the trailer has a mismatched encryption type', async () => {
       const manager = new IncomingDataStreamManager();
       manager.setConnected(true);
