@@ -260,7 +260,7 @@ export function screenCaptureToDisplayMediaStreamOptions(
 }
 
 export function mimeTypeToVideoCodecString(mimeType: string) {
-  return mimeType.split('/')[1].toLowerCase() as VideoCodec;
+  return mimeType.split('/')[1]?.toLowerCase() as VideoCodec | undefined;
 }
 
 export function getTrackPublicationInfo<T extends TrackPublication>(
