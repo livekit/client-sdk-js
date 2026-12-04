@@ -233,9 +233,6 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   /** future holding client initiated connection attempt */
   private connectFuture?: Future<void, Error>;
 
-  /** The `sub` claim of the token passed to `connect()`. Every join response must assign it. */
-  private tokenIdentity?: string;
-
   private disconnectLock: Mutex;
 
   /** the E2EE manager slot; filled by the `e2ee` extension */
@@ -810,10 +807,6 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
 
     this.setAndEmitConnectionState(ConnectionState.Connecting);
-    this.tokenIdentity = getTokenIdentity(token);
-    if (this.tokenIdentity !== undefined) {
-      this.localParticipant.identity = this.tokenIdentity;
-    }
     if (this.regionUrlProvider?.getServerUrl().toString() !== ensureTrailingSlash(url)) {
       this.regionUrl = undefined;
       this.regionUrlProvider = undefined;
@@ -974,11 +967,12 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     return joinResponse;
   };
 
-  private applyJoinResponse = (joinResponse: JoinResponse) => {
+  /** Throws if the join response assigns an identity other than `expectedIdentity`. */
+  private applyJoinResponse = (joinResponse: JoinResponse, expectedIdentity?: string) => {
     const pi = joinResponse.participant!;
-    if (this.tokenIdentity !== undefined && pi.identity !== this.tokenIdentity) {
+    if (expectedIdentity !== undefined && pi.identity !== expectedIdentity) {
       throw ConnectionError.internal(
-        `server assigned identity "${pi.identity}", but the token is for "${this.tokenIdentity}"`,
+        `server assigned identity "${pi.identity}", expected "${expectedIdentity}"`,
       );
     }
 
@@ -1024,6 +1018,10 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
     // a concurrent disconnect() or connect() can replace or clear `this.engine` while we await below
     const engine = this.engine;
+    const tokenIdentity = getTokenIdentity(token);
+    if (tokenIdentity !== undefined) {
+      this.localParticipant.identity = tokenIdentity;
+    }
     if (this.regionUrlProvider?.isCloud()) {
       engine.setRegionStrategy(this.createRegionStrategy());
     }
@@ -1051,7 +1049,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         abortController,
       );
 
-      this.applyJoinResponse(joinResponse);
+      this.applyJoinResponse(joinResponse, tokenIdentity);
       // forward metadata changed for the local participant
       this.setupLocalParticipantEvents();
       this.emit(RoomEvent.SignalConnected);
@@ -1855,7 +1853,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     const restarted = this.engine.waitForRestarted(restartAttempt);
 
     try {
-      this.applyJoinResponse(joinResponse);
+      // a full reconnect continues the session, so it keeps the session's identity
+      this.applyJoinResponse(joinResponse, this.localParticipant.identity || undefined);
     } catch (error) {
       this.log.error('leaving the room after a full reconnect', { ...this.logContext, error });
       // cancels a connect() that is still waiting for this reconnect
@@ -3101,10 +3100,11 @@ export type RoomEventCallbacks = {
   localDataTrackUnpublished: (sid: DataTrackSid) => void;
 };
 
-/** The identity in the token, or `undefined` if the token is not a JWT with a `sub` claim. */
+/** The identity in the token, read like the server does: `sub`, or `jti` if `sub` is empty. */
 function getTokenIdentity(token: string): string | undefined {
   try {
-    return decodeJwt(token).sub;
+    const { sub, jti } = decodeJwt(token);
+    return sub || jti || undefined;
   } catch {
     return undefined;
   }

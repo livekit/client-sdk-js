@@ -29,9 +29,9 @@ Each region attempt of a full reconnect has its own `AbortSignal`, passed as the
 later restart) and on close. `CoreRoom.handleSignalRestarted` awaits a republish, so it checks that
 signal before it reports the recovery. Failover regression tests live in `Room.test.ts`.
 
-`applyJoinResponse` is the only place that sets the local identity. It rejects a join response
-whose identity differs from the `sub` claim of the token passed to `connect()`. Server token
-refreshes do not change the pinned identity.
+`applyJoinResponse` is the only place that sets the local identity from the server. On a join, it
+rejects an identity other than the one in the token (`sub`, or `jti` if `sub` is empty, as the
+server reads it). On a full reconnect, it rejects an identity other than the session's.
 
 ### Data transport APIs
 
