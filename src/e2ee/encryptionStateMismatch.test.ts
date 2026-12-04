@@ -64,20 +64,19 @@ async function setup() {
   // writes to `writable` goes to the decoder.
   let network!: ReadableStreamDefaultController<RTCEncodedAudioFrame>;
   const decoder: RTCEncodedAudioFrame[] = [];
-  const receiver = {
-    createEncodedStreams: () => ({
-      readable: new ReadableStream({
-        start: (controller) => {
-          network = controller;
-        },
-      }),
-      writable: new WritableStream({
-        write: (frame) => {
-          decoder.push(frame);
-        },
-      }),
+  const encodedStreams = () => ({
+    readable: new ReadableStream({
+      start: (controller) => {
+        network = controller;
+      },
     }),
-  };
+    writable: new WritableStream({
+      write: (frame) => {
+        decoder.push(frame);
+      },
+    }),
+  });
+  const receiver = { createEncodedStreams: encodedStreams };
 
   const sendMedia = () => {
     const track = new MockMediaStreamTrack();
@@ -110,13 +109,24 @@ async function setup() {
   const alice = () => room.getParticipantByIdentity('alice')!;
   const publication = () => alice().trackPublications.get(trackSid)!;
 
-  return { room, sendTrackInfo, sendMedia, plaintextFramePlays, alice, publication };
+  return {
+    room,
+    trackSid,
+    sendTrackInfo,
+    sendMedia,
+    encodedStreams,
+    plaintextFramePlays,
+    alice,
+    publication,
+  };
 }
 
 describe('the encryption state of a remote track', () => {
   const originalPostMessage = globalThis.postMessage;
 
   beforeAll(async () => {
+    // makes the worker set `self.onrtctransform`, which a test calls in place of the browser
+    (self as any).RTCTransformEvent = class {};
     // sets `globalThis.onmessage`, like `self.onmessage` in a real worker
     await import('./worker/e2ee.worker');
   });
@@ -152,6 +162,35 @@ describe('the encryption state of a remote track', () => {
     expect(await plaintextFramePlays()).toBe(false);
     expect(publication().isEncrypted).toBe(true);
     expect(alice().isEncrypted).toBe(true);
+  });
+
+  it('keeps a state that reaches the worker before the script transform', async () => {
+    const { trackSid, encodedStreams, plaintextFramePlays } = await setup();
+    const setEncrypted = (encrypted: boolean) =>
+      (globalThis.onmessage as any)({
+        data: {
+          kind: 'setEncrypted',
+          data: { participantIdentity: 'alice', trackId: trackSid, encrypted },
+        },
+      });
+
+    setEncrypted(false);
+    setEncrypted(true);
+    // the transform options carry the older state from the time of the subscription
+    (self as any).onrtctransform({
+      transformer: {
+        ...encodedStreams(),
+        options: {
+          kind: 'decode',
+          participantIdentity: 'alice',
+          trackId: trackSid,
+          hasPacketTrailer: false,
+          encrypted: false,
+        },
+      },
+    });
+
+    expect(await plaintextFramePlays()).toBe(false);
   });
 
   it('emits ParticipantEncryptionStatusChanged when participant.isEncrypted changes', async () => {

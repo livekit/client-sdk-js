@@ -315,8 +315,10 @@ function getTrackCryptor(
     if (!keyProviderOptions) {
       throw Error('Missing keyProvider options');
     }
+    // Set the trackId now: a message before the transform (`setEncrypted`) must find this cryptor.
     cryptor = new FrameCryptor({
       participantIdentity,
+      trackId,
       keys: getParticipantKeyHandler(participantIdentity),
       keyProviderOptions,
       sifTrailer,
