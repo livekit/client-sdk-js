@@ -227,15 +227,18 @@ class TokenSourceEndpoint extends TokenSourceCached {
   protected async update(options: TokenSourceFetchOptions) {
     const request = this.createRequestFromOptions(options);
     const { headers: headersOption, ...fetchOptions } = this.endpointOptions;
-    const headers = typeof headersOption === 'function' ? await headersOption() : headersOption;
+    // `Headers` reads all three forms of `HeadersInit`: a record, a list of pairs, and a `Headers`.
+    const headers = new Headers(
+      typeof headersOption === 'function' ? await headersOption() : headersOption,
+    );
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
 
     const response = await fetch(this.url, {
       ...fetchOptions,
       method: fetchOptions.method ?? 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...headers,
-      },
+      headers,
       body: request.toJsonString({
         useProtoFieldName: true,
       }),

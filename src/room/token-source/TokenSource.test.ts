@@ -35,6 +35,12 @@ function mockGlobalFetchResponse(
   return mockGlobalFetchResponses([{ responseJson, responseOptions }]);
 }
 
+/** The headers of the last request, as a record with the names in lower case. */
+function sentHeaders(fetchMock: { lastCall?: Array<unknown> }) {
+  const headers = new Headers((fetchMock.lastCall![1] as RequestInit).headers);
+  return Object.fromEntries([...headers].map(([name, value]) => [name.toLowerCase(), value]));
+}
+
 function mockGlobalFetchResponses(
   responses: Array<{
     responseJson?: any;
@@ -50,7 +56,7 @@ function mockGlobalFetchResponses(
   } of responses) {
     const response = new Response(JSON.stringify(responseJson), {
       status: 200,
-      headers: { 'Content-Type': 'application/json' },
+      headers: new Headers({ 'Content-Type': 'application/json' }),
       ...responseOptions,
     });
     fetchMock.mockResolvedValueOnce(response);
@@ -89,7 +95,7 @@ describe('TokenSource.endpoint', () => {
               ],
             },
           }),
-          headers: { 'Content-Type': 'application/json' },
+          headers: new Headers({ 'Content-Type': 'application/json' }),
         },
       ]);
     } finally {
@@ -108,7 +114,7 @@ describe('TokenSource.endpoint', () => {
         {
           method: 'POST',
           body: JSON.stringify({}),
-          headers: { 'Content-Type': 'application/json' },
+          headers: new Headers({ 'Content-Type': 'application/json' }),
         },
       ]);
     } finally {
@@ -119,7 +125,7 @@ describe('TokenSource.endpoint', () => {
   it('throws on non-200 response', async () => {
     const { teardown } = mockGlobalFetchResponse(
       { error: 'forbidden' },
-      { status: 403, headers: { 'Content-Type': 'application/json' } },
+      { status: 403, headers: new Headers({ 'Content-Type': 'application/json' }) },
     );
 
     try {
@@ -138,10 +144,10 @@ describe('TokenSource.endpoint', () => {
         headers: { Authorization: 'Bearer my-token', 'X-Custom': 'value' },
       });
       await tokenSource.fetch(EXAMPLE_FETCH_OPTIONS);
-      expect((fetchMock.lastCall![1] as RequestInit).headers).toStrictEqual({
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer my-token',
-        'X-Custom': 'value',
+      expect(sentHeaders(fetchMock)).toStrictEqual({
+        'content-type': 'application/json',
+        authorization: 'Bearer my-token',
+        'x-custom': 'value',
       });
     } finally {
       teardown();
@@ -157,17 +163,43 @@ describe('TokenSource.endpoint', () => {
         headers: async () => ({ Authorization: `Bearer token-${++renewals}` }),
       });
       await tokenSource.fetch(EXAMPLE_FETCH_OPTIONS);
-      expect((fetchMock.lastCall![1] as RequestInit).headers).toStrictEqual({
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer token-1',
+      expect(sentHeaders(fetchMock)).toStrictEqual({
+        'content-type': 'application/json',
+        authorization: 'Bearer token-1',
       });
 
       // A forced fetch calls the endpoint again, so the function runs again.
       await tokenSource.fetch(EXAMPLE_FETCH_OPTIONS, true);
-      expect((fetchMock.lastCall![1] as RequestInit).headers).toStrictEqual({
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer token-2',
+      expect(sentHeaders(fetchMock)).toStrictEqual({
+        'content-type': 'application/json',
+        authorization: 'Bearer token-2',
       });
+    } finally {
+      teardown();
+    }
+  });
+
+  it('accepts every form of headers from a function, and lets them replace the content type', async () => {
+    const { teardown, fetchMock } = mockGlobalFetchResponses([{}, {}]);
+
+    try {
+      const forms: Array<HeadersInit> = [
+        new Headers({ Authorization: 'Bearer my-token', 'content-type': 'text/plain' }),
+        [
+          ['Authorization', 'Bearer my-token'],
+          ['content-type', 'text/plain'],
+        ],
+      ];
+      for (const form of forms) {
+        const tokenSource = TokenSource.endpoint('https://example.com/my/token/endpoint', {
+          headers: () => form,
+        });
+        await tokenSource.fetch(EXAMPLE_FETCH_OPTIONS);
+        expect(sentHeaders(fetchMock)).toStrictEqual({
+          'content-type': 'text/plain',
+          authorization: 'Bearer my-token',
+        });
+      }
     } finally {
       teardown();
     }
