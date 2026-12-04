@@ -638,7 +638,7 @@ export class E2EEManager
     if (!track.receiver) {
       return;
     }
-    // the worker detects the codec per frame, this is only a fallback
+    // without a codec, the worker falls back to detecting it from the frames
     const codec =
       track.kind === 'video' && trackInfo?.mimeType
         ? mimeTypeToVideoCodecString(trackInfo.mimeType)
