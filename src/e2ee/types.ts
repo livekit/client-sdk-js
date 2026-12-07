@@ -98,6 +98,19 @@ export interface UpdateCodecMessage extends BaseMessage {
   };
 }
 
+/**
+ * Sets whether a received track is encrypted, after its publication changed. The worker decrypts
+ * the track's frames exactly when the SDK reports it as encrypted.
+ */
+export interface SetEncryptedMessage extends BaseMessage {
+  kind: 'setEncrypted';
+  data: {
+    participantIdentity: string;
+    trackId: string;
+    encrypted: boolean;
+  };
+}
+
 export interface RatchetRequestMessage extends BaseMessage {
   kind: 'ratchetRequest';
   data: {
@@ -213,6 +226,7 @@ export type E2EEWorkerMessage =
   | RemoveTransformMessage
   | RTPVideoMapMessage
   | UpdateCodecMessage
+  | SetEncryptedMessage
   | RatchetRequestMessage
   | RatchetMessage
   | SifTrailerMessage

@@ -1,4 +1,4 @@
-import { Encryption_Type, TrackInfo } from '@livekit/protocol';
+import { Encryption_Type, type ParticipantInfo, TrackInfo } from '@livekit/protocol';
 import { EventEmitter } from 'events';
 import type TypedEventEmitter from 'typed-emitter';
 import type { FrameMetadata } from '../frameMetadata/types';
@@ -9,6 +9,7 @@ import { ConnectionState } from '../room/CoreRoom';
 import type RTCEngine from '../room/RTCEngine';
 import { DeviceUnsupportedError } from '../room/errors';
 import { EngineEvent, ParticipantEvent, RoomEvent } from '../room/events';
+import type Participant from '../room/participant/Participant';
 import type RemoteTrack from '../room/track/RemoteTrack';
 import RemoteVideoTrack from '../room/track/RemoteVideoTrack';
 import type { Track } from '../room/track/Track';
@@ -43,6 +44,7 @@ import type {
   RatchetRequestMessage,
   RemoveTransformMessage,
   ScriptTransformOptions,
+  SetEncryptedMessage,
   SetKeyMessage,
   SifTrailerMessage,
   UpdateCodecMessage,
@@ -68,6 +70,12 @@ export interface BaseE2EEManager {
   setLocalParticipantCryptorEnabled?(enabled: boolean): void;
   /** @internal */
   setSifTrailer(trailer: NonSharedUint8Array): void;
+  /**
+   * Runs after the room applied participant updates. Optional so that existing managers still
+   * satisfy the interface.
+   * @internal
+   */
+  handleParticipantUpdates?(infos: ParticipantInfo[]): void;
   encryptData(data: NonSharedUint8Array): Promise<EncryptDataResponseMessage['data']>;
   handleEncryptedData(
     payload: NonSharedUint8Array,
@@ -96,6 +104,9 @@ export class E2EEManager
   private keyProvider: BaseKeyProvider;
 
   private keysPostedToWorker = new WeakSet<KeyInfo>();
+
+  /** The `participant.isEncrypted` value last sent with `ParticipantEncryptionStatusChanged`. */
+  private reportedEncryption = new WeakMap<Participant, boolean>();
 
   private decryptDataRequests: Map<string, Future<DecryptDataResponseMessage['data'], Error>> =
     new Map();
@@ -328,7 +339,7 @@ export class E2EEManager
               `couldn't set encryption status, participant not found${data.participantIdentity}`,
             );
           }
-          this.emit(EncryptionEvent.ParticipantEncryptionStatusChanged, data.enabled, participant);
+          this.reportEncryptionStatus(participant);
         }
         break;
       case 'ratchetKey':
@@ -393,6 +404,55 @@ export class E2EEManager
         }
       }
     }
+  }
+
+  /** Emits `ParticipantEncryptionStatusChanged` if `participant.isEncrypted` changed. */
+  private reportEncryptionStatus(participant: Participant) {
+    const encrypted = participant.isEncrypted;
+    if (this.reportedEncryption.get(participant) === encrypted) {
+      return;
+    }
+    this.reportedEncryption.set(participant, encrypted);
+    this.emit(EncryptionEvent.ParticipantEncryptionStatusChanged, encrypted, participant);
+  }
+
+  /**
+   * A participant update can change the encryption of a publication. Tell the worker for each
+   * subscribed track, so it decrypts exactly the tracks the SDK reports as encrypted, and report
+   * the participant's new state.
+   * @internal
+   */
+  handleParticipantUpdates(infos: ParticipantInfo[]) {
+    for (const info of infos) {
+      const participant = this.room?.remoteParticipants.get(info.identity);
+      if (!participant) {
+        continue;
+      }
+      for (const pub of participant.trackPublications.values()) {
+        const track = pub.track;
+        // A reused receiver keeps the previous track's id until its `TrackSubscribed`, which a
+        // resume can delay, runs `handleReceiver`. That call also sends the current state.
+        if (
+          track?.receiver &&
+          E2EE_TRACK_ID in track.receiver &&
+          track.receiver[E2EE_TRACK_ID] === track.mediaStreamID
+        ) {
+          this.postSetEncrypted(participant.identity, track.mediaStreamID, pub.isEncrypted);
+        }
+      }
+      // the first report comes from the `enable` round trip, which keeps its timing
+      if (this.reportedEncryption.has(participant)) {
+        this.reportEncryptionStatus(participant);
+      }
+    }
+  }
+
+  private postSetEncrypted(participantIdentity: string, trackId: string, encrypted: boolean) {
+    const msg: SetEncryptedMessage = {
+      kind: 'setEncrypted',
+      data: { participantIdentity, trackId, encrypted },
+    };
+    this.worker.postMessage(msg);
   }
 
   public setupEngine(engine: RTCEngine) {
@@ -700,6 +760,9 @@ export class E2EEManager
         encrypted,
       };
       receiver.transform = new RTCRtpScriptTransform(this.worker, options);
+      // The transform event and later `setEncrypted` messages reach the worker in no fixed
+      // order. This message makes sure that the worker ends with the current state.
+      this.postSetEncrypted(participantIdentity, trackId, encrypted);
     } else {
       if (E2EE_FLAG in receiver && E2EE_TRACK_ID in receiver) {
         // The transceiver is being reused for a new track. We cannot set up a new

@@ -4,6 +4,7 @@ import { RoomEvent } from '../room/events';
 import {
   type Disposable,
   type ExtensionContext,
+  type ParticipantHooks,
   type RoomApiProvider,
   type SlotProvider,
   defineExtension,
@@ -35,6 +36,7 @@ export const e2ee = /* @__PURE__ */ defineExtension(
     options: E2EEOptions | undefined,
   ): RoomApiProvider<E2eeRoomApi> &
     Partial<SlotProvider<'e2eeManager'>> &
+    ParticipantHooks &
     Disposable & { manager: BaseE2EEManager | undefined } => {
     const dcEncryptionEnabled = !room.options.e2ee;
     const e2eeOptions: E2EEOptions | undefined =
@@ -107,6 +109,7 @@ export const e2ee = /* @__PURE__ */ defineExtension(
           }
         },
       },
+      onParticipantUpdates: (infos) => manager?.handleParticipantUpdates?.(infos),
       dispose,
     };
   },
