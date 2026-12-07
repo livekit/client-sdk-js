@@ -283,6 +283,7 @@ describe('E2EEManager receiver setup', () => {
 
     const track = { kind, receiver, mediaStreamID: 'ms1', stop: vi.fn() };
     const pub = {
+      track: track as unknown,
       trackSid: 'TR_alice',
       trackInfo: new TrackInfo({ sid: 'TR_alice', mimeType, encryption: Encryption_Type.GCM }),
       setTrack: vi.fn(),
@@ -329,6 +330,22 @@ describe('E2EEManager receiver setup', () => {
     const [error, identity] = onError.mock.calls[0];
     expect(error.message).toContain('TR_alice');
     expect(identity).toBe('alice');
+    manager.dispose();
+  });
+
+  it('keeps a replacement track when the failed setup settles after it', async () => {
+    const receiver = {
+      createEncodedStreams: () => {
+        throw new Error('streams already created');
+      },
+    } as unknown as RTCRtpReceiver;
+    const { manager, track, pub, onError } = subscribe(Track.Kind.Video, 'video/vp8', receiver);
+    pub.track = { kind: Track.Kind.Video };
+    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+
+    expect(track.stop).not.toHaveBeenCalled();
+    expect(pub.setTrack).not.toHaveBeenCalled();
+    expect(pub.setSubscribed).not.toHaveBeenCalled();
     manager.dispose();
   });
 });

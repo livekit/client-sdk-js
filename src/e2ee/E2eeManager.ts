@@ -428,14 +428,16 @@ export class E2EEManager
       .on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
         this.setupE2EEReceiver(track, participant.identity, pub.trackInfo).catch((e) => {
           const error = new CryptorError(
-            `failed to set up decryption for track ${pub.trackSid}, unsubscribing: ${e}`,
+            `failed to set up decryption for track ${pub.trackSid}: ${e}`,
             CryptorErrorReason.InternalError,
             participant.identity,
           );
           this.log.error(error.message);
-          track.stop();
-          pub.setTrack(undefined);
-          pub.setSubscribed(false);
+          if (pub.track === track) {
+            track.stop();
+            pub.setTrack(undefined);
+            pub.setSubscribed(false);
+          }
           this.emit(EncryptionEvent.EncryptionError, error, participant.identity);
         });
       })
@@ -640,7 +642,7 @@ export class E2EEManager
     }
     // without a codec, the worker falls back to detecting it from the frames
     const codec =
-      track.kind === 'video' && trackInfo?.mimeType
+      track.kind === 'video' && trackInfo?.mimeType.includes('/')
         ? mimeTypeToVideoCodecString(trackInfo.mimeType)
         : undefined;
     const hasPacketTrailer = track.kind === 'video' && !!trackInfo?.packetTrailerFeatures?.length;
