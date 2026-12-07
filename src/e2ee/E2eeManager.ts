@@ -486,7 +486,20 @@ export class E2EEManager
         this.worker?.postMessage(msg);
       })
       .on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
-        this.setupE2EEReceiver(track, participant.identity, pub.trackInfo);
+        this.setupE2EEReceiver(track, participant.identity, pub.trackInfo).catch((e) => {
+          const error = new CryptorError(
+            `failed to set up decryption for track ${pub.trackSid}: ${e}`,
+            CryptorErrorReason.InternalError,
+            participant.identity,
+          );
+          this.log.error(error.message);
+          if (pub.track === track) {
+            track.stop();
+            pub.setTrack(undefined);
+            pub.setSubscribed(false);
+          }
+          this.emit(EncryptionEvent.EncryptionError, error, participant.identity);
+        });
       })
       .on(RoomEvent.SignalConnected, () => {
         if (!this.room) {
@@ -683,24 +696,23 @@ export class E2EEManager
     this.postEnable(pub.trackInfo.encryption !== Encryption_Type.NONE, participantIdentity);
   }
 
-  private setupE2EEReceiver(track: RemoteTrack, remoteId: string, trackInfo?: TrackInfo) {
+  private async setupE2EEReceiver(track: RemoteTrack, remoteId: string, trackInfo?: TrackInfo) {
     if (!track.receiver) {
       return;
     }
-    if (!trackInfo?.mimeType || trackInfo.mimeType === '') {
-      throw new TypeError('MimeType missing from trackInfo, cannot set up E2EE cryptor');
-    }
-    const hasPacketTrailer =
-      track.kind === 'video' &&
-      !!trackInfo.packetTrailerFeatures &&
-      trackInfo.packetTrailerFeatures.length > 0;
-    this.handleReceiver(
+    // without a codec, the worker falls back to detecting it from the frames
+    const codec =
+      track.kind === 'video' && trackInfo?.mimeType.includes('/')
+        ? mimeTypeToVideoCodecString(trackInfo.mimeType)
+        : undefined;
+    const hasPacketTrailer = track.kind === 'video' && !!trackInfo?.packetTrailerFeatures?.length;
+    return this.handleReceiver(
       track.receiver,
       track.mediaStreamID,
       remoteId,
-      track.kind === 'video' ? mimeTypeToVideoCodecString(trackInfo.mimeType) : undefined,
+      codec,
       hasPacketTrailer,
-      trackInfo.encryption !== Encryption_Type.NONE,
+      trackInfo?.encryption !== Encryption_Type.NONE,
     );
   }
 

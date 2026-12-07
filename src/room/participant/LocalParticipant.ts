@@ -317,8 +317,14 @@ export class LocalParticipant extends Participant {
   };
 
   private handleSignalConnected = (joinResponse: JoinResponse) => {
-    if (joinResponse.participant) {
-      this.updateInfo(joinResponse.participant);
+    const { participant } = joinResponse;
+    if (participant && this.identity !== '' && participant.identity !== this.identity) {
+      // the room rejects a join that assigns another identity: apply nothing and release no
+      // publish that waits for the engine
+      return;
+    }
+    if (participant) {
+      this.updateInfo(participant);
     }
     if (!this.signalConnectedFuture) {
       this.signalConnectedFuture = new Future<void, Error>();
@@ -1055,8 +1061,11 @@ export class LocalParticipant extends Participant {
               ),
             );
           }, 15_000);
-          await this.waitUntilEngineConnected();
-          clearTimeout(timeout);
+          try {
+            await this.waitUntilEngineConnected();
+          } finally {
+            clearTimeout(timeout);
+          }
           if (publicationTimedOut) {
             return;
           }

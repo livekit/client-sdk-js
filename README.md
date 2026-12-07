@@ -549,6 +549,8 @@ You can have a look at the `"browerslist"` section of `package.json` for more de
 
 If you are targeting legacy browsers, but still want adaptiveStream functionality you'll likely need to use polyfills for [ResizeObserver](https://www.npmjs.com/package/resize-observer-polyfill) and [IntersectionObserver](https://www.npmjs.com/package/intersection-observer).
 
+If you need to support Safari < 14.1 or Firefox < 102, you'll also need a polyfill for the [WHATWG Streams API](https://developer.mozilla.org/en-US/docs/Web/API/Streams_API) (e.g. [web-streams-polyfill](https://www.npmjs.com/package/web-streams-polyfill)), which is used for data streams, E2EE, and the WebSocket signal transport.
+
 Also when targeting legacy browsers, older than the ones specified in our browserslist target, make sure to transpile the library code to your desired target and include required polyfills with babel and/or corejs.
 
 <!--BEGIN_REPO_NAV-->

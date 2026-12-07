@@ -1,3 +1,4 @@
+import { Encryption_Type, TrackInfo } from '@livekit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LogLevel, getWorkerLogLevelListenerCount, setLogLevel, workerLogger } from '../logger';
 import { Room } from '../room/Room';
@@ -261,6 +262,91 @@ describe('E2EEManager sender codec seeding', () => {
     const encode = publishVideo('vp8');
     expect(encode).toBeDefined();
     expect(encode.data.codec).toBeUndefined();
+  });
+});
+
+describe('E2EEManager receiver setup', () => {
+  function subscribe(
+    kind: Track.Kind,
+    mimeType: string,
+    receiver: Partial<RTCRtpReceiver> = {
+      createEncodedStreams: () => ({
+        readable: new ReadableStream(),
+        writable: new WritableStream(),
+      }),
+    } as unknown as RTCRtpReceiver,
+  ) {
+    const { room, worker, manager } = makeManager();
+    manager.setup(room);
+    const onError = vi.fn();
+    manager.on(EncryptionEvent.EncryptionError, onError);
+
+    const track = { kind, receiver, mediaStreamID: 'ms1', stop: vi.fn() };
+    const pub = {
+      track: track as unknown,
+      trackSid: 'TR_alice',
+      trackInfo: new TrackInfo({ sid: 'TR_alice', mimeType, encryption: Encryption_Type.GCM }),
+      setTrack: vi.fn(),
+      setSubscribed: vi.fn(),
+    };
+    room.emit(RoomEvent.TrackSubscribed, track as any, pub as any, { identity: 'alice' } as any);
+
+    const decode = worker.postMessage.mock.calls
+      .map(([m]) => m)
+      .find((m: any) => m?.kind === 'decode');
+    return { manager, track, pub, onError, decode };
+  }
+
+  it.each([
+    { kind: Track.Kind.Audio, mimeType: '' },
+    { kind: Track.Kind.Video, mimeType: '' },
+    { kind: Track.Kind.Video, mimeType: 'vp8' },
+  ])(
+    'decrypts $kind with mimeType "$mimeType" without a codec hint',
+    async ({ kind, mimeType }) => {
+      const { manager, pub, onError, decode } = subscribe(kind, mimeType);
+      await Promise.resolve();
+
+      expect(decode?.data).toMatchObject({ participantIdentity: 'alice', encrypted: true });
+      expect(decode.data.codec).toBeUndefined();
+      expect(pub.setTrack).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+      manager.dispose();
+    },
+  );
+
+  it('drops the track and reports an EncryptionError when the receiver cannot be set up', async () => {
+    const receiver = {
+      createEncodedStreams: () => {
+        throw new Error('streams already created');
+      },
+    } as unknown as RTCRtpReceiver;
+    const { manager, track, pub, onError } = subscribe(Track.Kind.Video, 'video/vp8', receiver);
+    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+
+    expect(track.stop).toHaveBeenCalled();
+    expect(pub.setTrack).toHaveBeenCalledWith(undefined);
+    expect(pub.setSubscribed).toHaveBeenCalledWith(false);
+    const [error, identity] = onError.mock.calls[0];
+    expect(error.message).toContain('TR_alice');
+    expect(identity).toBe('alice');
+    manager.dispose();
+  });
+
+  it('keeps a replacement track when the failed setup settles after it', async () => {
+    const receiver = {
+      createEncodedStreams: () => {
+        throw new Error('streams already created');
+      },
+    } as unknown as RTCRtpReceiver;
+    const { manager, track, pub, onError } = subscribe(Track.Kind.Video, 'video/vp8', receiver);
+    pub.track = { kind: Track.Kind.Video };
+    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+
+    expect(track.stop).not.toHaveBeenCalled();
+    expect(pub.setTrack).not.toHaveBeenCalled();
+    expect(pub.setSubscribed).not.toHaveBeenCalled();
+    manager.dispose();
   });
 });
 

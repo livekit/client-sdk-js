@@ -28,6 +28,7 @@ import {
   UserPacket,
 } from '@livekit/protocol';
 import { EventEmitter } from 'events';
+import { decodeJwt } from 'jose';
 import type TypedEmitter from 'typed-emitter';
 import { ensureTrailingSlash } from '../api/utils';
 import { isFrameMetadataSupported } from '../frameMetadata/utils';
@@ -966,8 +967,18 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     return joinResponse;
   };
 
+  /**
+   * Throws if the join response assigns an identity other than the local participant's: the one
+   * from the token on a join, the session's on a full reconnect.
+   */
   private applyJoinResponse = (joinResponse: JoinResponse) => {
     const pi = joinResponse.participant!;
+    const expectedIdentity = this.localParticipant.identity;
+    if (expectedIdentity !== '' && pi.identity !== expectedIdentity) {
+      throw ConnectionError.internal(
+        `server assigned identity "${pi.identity}", expected "${expectedIdentity}"`,
+      );
+    }
 
     this.localParticipant.sid = pi.sid;
     this.localParticipant.identity = pi.identity;
@@ -1011,6 +1022,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
     // a concurrent disconnect() or connect() can replace or clear `this.engine` while we await below
     const engine = this.engine;
+    // the join response must assign this identity; '' when the token does not tell
+    this.localParticipant.identity = getTokenIdentity(token) ?? '';
     if (this.regionUrlProvider?.isCloud()) {
       engine.setRegionStrategy(this.createRegionStrategy());
     }
@@ -1841,7 +1854,19 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     const initialConnection = this.connectFuture !== undefined;
     const restarted = this.engine.waitForRestarted(restartAttempt);
 
-    this.applyJoinResponse(joinResponse);
+    try {
+      this.applyJoinResponse(joinResponse);
+    } catch (error) {
+      this.log.error('leaving the room after a full reconnect', { ...this.logContext, error });
+      // cancels a connect() that is still waiting for this reconnect
+      this.abortController?.abort(error);
+      this.recreateEngine(true);
+      this.handleDisconnect(
+        this.options.stopLocalTrackOnUnpublish,
+        DisconnectReason.STATE_MISMATCH,
+      );
+      return;
+    }
 
     try {
       // unpublish & republish tracks
@@ -3075,3 +3100,13 @@ export type RoomEventCallbacks = {
   localDataTrackPublished: (track: LocalDataTrack) => void;
   localDataTrackUnpublished: (sid: DataTrackSid) => void;
 };
+
+/** The identity in the token, read like the server does: `sub`, or `jti` if `sub` is empty. */
+function getTokenIdentity(token: string): string | undefined {
+  try {
+    const { sub, jti } = decodeJwt(token);
+    return sub || jti || undefined;
+  } catch {
+    return undefined;
+  }
+}
