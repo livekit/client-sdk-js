@@ -43,7 +43,7 @@ async function setup() {
   const trackSid = `TR_${++trackCount}`;
   let version = 0;
 
-  const sendTrackInfo = (encryption: Encryption_Type) =>
+  const sendTrackInfo = (encryption: Encryption_Type, sid = trackSid) =>
     room.engine.emit(EngineEvent.ParticipantUpdate, [
       new ParticipantInfo({
         sid: 'PA_alice',
@@ -51,7 +51,7 @@ async function setup() {
         version: ++version,
         tracks: [
           new TrackInfo({
-            sid: trackSid,
+            sid,
             type: TrackType.AUDIO,
             mimeType: 'audio/opus',
             encryption,
@@ -78,12 +78,12 @@ async function setup() {
   });
   const receiver = { createEncodedStreams: encodedStreams };
 
-  const sendMedia = () => {
+  const sendMedia = (sid = trackSid) => {
     const track = new MockMediaStreamTrack();
-    track.id = trackSid;
+    track.id = sid;
     track.kind = 'audio';
     const stream = {
-      id: `PA_alice|${trackSid}`,
+      id: `PA_alice|${sid}`,
       getTracks: () => [track],
       addEventListener: () => {},
       removeEventListener: () => {},
@@ -189,6 +189,27 @@ describe('the encryption state of a remote track', () => {
         },
       },
     });
+
+    expect(await plaintextFramePlays()).toBe(false);
+  });
+
+  it('applies an update on a reused receiver whose subscription a resume delays', async () => {
+    const { room, sendTrackInfo, sendMedia, plaintextFramePlays } = await setup();
+    sendTrackInfo(Encryption_Type.NONE);
+    sendMedia();
+    expect(await plaintextFramePlays()).toBe(true);
+
+    // during a signal resume, a new track arrives on the same receiver. The room stays connected,
+    // so the track is added at once, but `TrackSubscribed` is buffered.
+    (room as any).isResuming = true;
+    const reusedSid = `TR_${++trackCount}`;
+    sendTrackInfo(Encryption_Type.NONE, reusedSid);
+    sendMedia(reusedSid);
+    sendTrackInfo(Encryption_Type.GCM, reusedSid);
+
+    (room as any).isResuming = false;
+    room.engine.emit(EngineEvent.SignalResumed);
+    await new Promise((resolve) => setTimeout(resolve));
 
     expect(await plaintextFramePlays()).toBe(false);
   });

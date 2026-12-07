@@ -430,7 +430,13 @@ export class E2EEManager
       }
       for (const pub of participant.trackPublications.values()) {
         const track = pub.track;
-        if (track?.receiver && E2EE_FLAG in track.receiver) {
+        // A reused receiver keeps the previous track's id until its `TrackSubscribed`, which a
+        // resume can delay, runs `handleReceiver`. That call also sends the current state.
+        if (
+          track?.receiver &&
+          E2EE_TRACK_ID in track.receiver &&
+          track.receiver[E2EE_TRACK_ID] === track.mediaStreamID
+        ) {
           this.postSetEncrypted(participant.identity, track.mediaStreamID, pub.isEncrypted);
         }
       }
