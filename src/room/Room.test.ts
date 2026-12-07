@@ -39,6 +39,7 @@ import { roomConnectOptionDefaults, roomOptionDefaults } from './defaults';
 import { ConnectionError, ConnectionErrorReason } from './errors';
 import { EngineEvent, ParticipantEvent, RoomEvent, TrackEvent } from './events';
 import RemoteParticipant from './participant/RemoteParticipant';
+import LocalAudioTrack from './track/LocalAudioTrack';
 import RemoteTrackPublication from './track/RemoteTrackPublication';
 import RemoteVideoTrack from './track/RemoteVideoTrack';
 import { Track } from './track/Track';
@@ -1238,6 +1239,7 @@ describe('participant updates for an earlier session (#2228)', () => {
 
 describe('identity assigned by the server', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     BackOffStrategy.getInstance().resetAll();
@@ -1304,6 +1306,44 @@ describe('identity assigned by the server', () => {
     expect(room.state).toBe(ConnectionState.Disconnected);
     // a failed connect() leaves the wait to the next attempt, as any other failed join does
     expect(await Promise.race([engineConnected, Promise.resolve('pending')])).toBe('pending');
+  });
+
+  it('does not stop a track whose publish waited for a rejected join', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTrack() {}
+      },
+    );
+    vi.spyOn(RTCEngine.prototype, 'join').mockImplementation(async function (this: RTCEngine) {
+      // as the real join, open the engine and emit the response before returning it
+      (this as unknown as { _isClosed: boolean })._isClosed = false;
+      this.emit(EngineEvent.SignalConnected, joinAs('alice'));
+      return { joinResponse: joinAs('alice'), serverInfo: { version: '1.0.0' } };
+    });
+    const room = new Room();
+    // a custom track: no microphone source, so the publish waits for the join instead of a reservation
+    const track = new LocalAudioTrack(
+      Object.assign(new EventTarget(), {
+        kind: 'audio',
+        id: 'custom',
+        enabled: true,
+        readyState: 'live',
+        stop: () => {},
+        getSettings: () => ({}),
+        getConstraints: () => ({}),
+      }) as unknown as MediaStreamTrack,
+    );
+    vi.spyOn(track, 'startMonitor').mockImplementation(() => {});
+    const stop = vi.spyOn(track, 'stop');
+
+    const publishing = room.localParticipant.publishTrack(track).catch((e) => e);
+    await room.connect('wss://example.test', tokenWith({ sub: 'bob' })).catch(() => {});
+
+    expect(await publishing).toBeInstanceOf(Error);
+    vi.advanceTimersByTime(15_000);
+    expect(stop).not.toHaveBeenCalled();
   });
 
   it('leaves the room when a full reconnect assigns another identity', async () => {

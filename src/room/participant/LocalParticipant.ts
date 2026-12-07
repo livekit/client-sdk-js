@@ -1061,8 +1061,11 @@ export class LocalParticipant extends Participant {
               ),
             );
           }, 15_000);
-          await this.waitUntilEngineConnected();
-          clearTimeout(timeout);
+          try {
+            await this.waitUntilEngineConnected();
+          } finally {
+            clearTimeout(timeout);
+          }
           if (publicationTimedOut) {
             return;
           }
