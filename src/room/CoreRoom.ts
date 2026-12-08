@@ -2289,8 +2289,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     const previousDevices = DeviceManager.getInstance().previousDevices;
     // check for available devices, but don't request permissions in order to avoid prompts for kinds that haven't been used before
     const availableDevices = await DeviceManager.getInstance().getDevices(undefined, false);
-    const browser = getBrowser();
-    if (browser?.name === 'Chrome' && browser.os !== 'iOS') {
+    // only a browser that lists a literal `default` device (Chromium) keeps its id when the OS
+    // default changes, so a changed label on the same id is the signal
+    if (availableDevices.some((device) => device.deviceId === 'default')) {
       for (let availableDevice of availableDevices) {
         const previousDevice = previousDevices.find(
           (info) => info.deviceId === availableDevice.deviceId,

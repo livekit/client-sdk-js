@@ -1,5 +1,4 @@
 import log from '../../logger';
-import { getBrowser } from '../../utils/browserParser';
 import { TrackInvalidError } from '../errors';
 import LocalAudioTrack from '../track/LocalAudioTrack';
 import LocalVideoTrack from '../track/LocalVideoTrack';
@@ -14,6 +13,7 @@ import { ScreenSharePresets, VideoPreset, VideoPresets, VideoPresets43 } from '.
 import type { LoggerOptions } from '../types';
 import {
   getReactNativeOs,
+  isFireFox,
   isReactNative,
   isSVCCodec,
   isSVCSimulcast,
@@ -392,8 +392,7 @@ function encodingsFromPresets(
     if (maxFramerate) {
       encoding.maxFramerate = maxFramerate;
     }
-    const browser = getBrowser();
-    const canSetPriority = (browser?.name === 'Firefox' && browser.os !== 'iOS') || idx === 0;
+    const canSetPriority = isFireFox() || idx === 0;
     if (preset.encoding.priority && canSetPriority) {
       encoding.priority = preset.encoding.priority;
       encoding.networkPriority = preset.encoding.priority;

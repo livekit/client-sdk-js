@@ -248,6 +248,8 @@ export function isStopTransceiverSupportedByServer(serverProtocol?: number): boo
 }
 
 export function supportsSetSinkId(elm?: HTMLMediaElement): boolean {
+  // WebKit has `setSinkId` from 18.4, but it does not route remote WebRTC audio, and a call without
+  // a user gesture slows the audio down. See #1527, #1568 and #1635.
   if (!document || isSafariBased()) {
     return false;
   }
@@ -283,13 +285,14 @@ export function isBrowserSupported() {
   return supportsTransceiver() || supportsAddTrack();
 }
 
-export function isFireFox(): boolean {
-  return getBrowser()?.name === 'Firefox';
+/** Firefox on Gecko. Firefox on iOS runs WebKit, see {@link isSafariBased}. */
+export function isFireFox(browser: BrowserDetails | undefined = getBrowser()): boolean {
+  return browser?.name === 'Firefox' && browser.os !== 'iOS';
 }
 
-export function isChromiumBased(): boolean {
-  const browser = getBrowser();
-  return !!browser && browser.name === 'Chrome' && browser.os !== 'iOS';
+/** Chrome on Chromium. Chrome on iOS runs WebKit, see {@link isSafariBased}. */
+export function isChromiumBased(browser: BrowserDetails | undefined = getBrowser()): boolean {
+  return browser?.name === 'Chrome' && browser.os !== 'iOS';
 }
 
 export function isScriptTransformSupportedForWorker(): boolean {
