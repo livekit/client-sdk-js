@@ -12,6 +12,7 @@ import {
   ParticipantInfo,
   RequestResponse,
   RequestResponse_Reason,
+  SimulcastCodec,
   SipDTMF,
   TrackInfo,
   TrackUnpublishedResponse,
@@ -57,6 +58,7 @@ import { Track } from '../track/Track';
 import { createLocalTracks, getVideoCapture } from '../track/create';
 import type {
   AudioCaptureOptions,
+  AudioCodecOptions,
   CreateLocalTracksOptions,
   ScreenShareCaptureOptions,
   TrackPublishOptions,
@@ -88,6 +90,41 @@ import Participant from './Participant';
 import type { ParticipantTrackPermission } from './ParticipantTrackPermission';
 import { trackPermissionToProto } from './ParticipantTrackPermission';
 import type RemoteParticipant from './RemoteParticipant';
+
+function isG711Codec(
+  selection: AudioCodecOptions | undefined,
+): selection is Extract<AudioCodecOptions, { codec: 'pcma' | 'pcmu' }> {
+  return selection?.codec === 'pcma' || selection?.codec === 'pcmu';
+}
+
+function applyAudioCodecOptions(opts: TrackPublishOptions): AudioCodecOptions | undefined {
+  const preference = opts.audioCodec;
+  const selection: AudioCodecOptions | undefined =
+    typeof preference === 'string' ? { codec: preference } : preference;
+  if (!selection) return;
+  opts.red = selection.codec === 'red';
+  if (isG711Codec(selection)) {
+    opts.dtx = false;
+    opts.forceStereo = false;
+  } else {
+    opts.dtx = selection.dtx ?? opts.dtx;
+    opts.forceStereo = selection.stereo ?? opts.forceStereo;
+  }
+  return selection;
+}
+
+function audioEncoding(
+  opts: TrackPublishOptions,
+  selection: AudioCodecOptions | undefined,
+): RTCRtpEncodingParameters {
+  const preset = opts.audioPreset;
+  const priority = preset?.priority ?? 'high';
+  return {
+    maxBitrate: isG711Codec(selection) ? undefined : (selection?.maxBitrate ?? preset?.maxBitrate),
+    priority,
+    networkPriority: priority,
+  };
+}
 
 /**
  * The video publish pipeline. The `video` extension sets it on the local participant; without it,
@@ -697,6 +734,7 @@ export class LocalParticipant extends Participant {
     ) {
       throw new TrackInvalidError('only microphone and camera publications can be prepared');
     }
+    let audioCodec: AudioCodecOptions | undefined;
     if (specification.source === Track.Source.Microphone) {
       if (
         specification.format &&
@@ -708,6 +746,7 @@ export class LocalParticipant extends Participant {
       opts.forceStereo = specification.format
         ? specification.format.channelCount === 2
         : (opts.forceStereo ?? false);
+      audioCodec = applyAudioCodecOptions(opts);
       if (opts.forceStereo) {
         opts.dtx ??= false;
         opts.red ??= false;
@@ -732,22 +771,16 @@ export class LocalParticipant extends Participant {
       specification.source === Track.Source.Camera
         ? this.slots.videoPublisher?.prepareInitial?.(specification.format, opts, req)
         : undefined;
-    const encodings = video
-      ? initialVideo?.encodings
-      : [
-          {
-            maxBitrate: opts.audioPreset?.maxBitrate,
-            priority: opts.audioPreset?.priority ?? 'high',
-            networkPriority: opts.audioPreset?.priority ?? 'high',
-          } as RTCRtpEncodingParameters,
-        ];
+    const encodings = video ? initialVideo?.encodings : [audioEncoding(opts, audioCodec)];
     const codec = video ? (opts.videoCodec ?? 'vp8') : 'opus';
     const available =
       typeof RTCRtpSender !== 'undefined' &&
       RTCRtpSender.getCapabilities?.(video ? 'video' : 'audio')?.codecs.some(
         (c) => c.mimeType.toLowerCase() === `${video ? 'video' : 'audio'}/${codec}`,
       );
+    // The initial sender pins a codec. Use ordinary publication for G.711 to retain SFU fallback.
     const eligible =
+      !isG711Codec(audioCodec) &&
       !!available &&
       !!encodings &&
       !isReactNative() &&
@@ -841,6 +874,7 @@ export class LocalParticipant extends Participant {
       ...this.roomOptions.publishDefaults,
       ...options,
     };
+    const audioCodec = track.kind === Track.Kind.Audio ? applyAudioCodecOptions(opts) : undefined;
     const isStereoInput =
       ('channelCount' in track.mediaStreamTrack.getSettings() &&
         // @ts-ignore `channelCount` on getSettings() is currently only available for Safari, but is generally the best way to determine a stereo track https://developer.mozilla.org/en-US/docs/Web/API/MediaTrackSettings/channelCount
@@ -868,7 +902,7 @@ export class LocalParticipant extends Participant {
     if (opts.source) {
       track.source = opts.source;
     }
-    return { opts, isStereo };
+    return { opts, isStereo, audioCodec };
   }
 
   /**
@@ -1040,7 +1074,7 @@ export class LocalParticipant extends Participant {
       return existingPublication;
     }
 
-    const { opts, isStereo } = this.publishOptionsFor(track, options);
+    const { opts, isStereo, audioCodec } = this.publishOptionsFor(track, options);
     const publishPromise = new Promise<LocalTrackPublication>(async (resolve, reject) => {
       try {
         if (this.engine.client.currentState !== SignalConnectionState.CONNECTED) {
@@ -1068,11 +1102,11 @@ export class LocalParticipant extends Participant {
           if (publicationTimedOut) {
             return;
           }
-          const publication = await this.publish(track, opts, isStereo, prepared);
+          const publication = await this.publish(track, opts, isStereo, prepared, audioCodec);
           resolve(publication);
         } else {
           try {
-            const publication = await this.publish(track, opts, isStereo, prepared);
+            const publication = await this.publish(track, opts, isStereo, prepared, audioCodec);
             resolve(publication);
           } catch (e) {
             reject(e);
@@ -1132,10 +1166,11 @@ export class LocalParticipant extends Participant {
     opts: TrackPublishOptions,
     isStereo: boolean,
     prepared?: PreparedPublicationState,
+    audioCodec?: AudioCodecOptions,
   ) {
     const engine = this.engine;
     try {
-      return await this.publishImpl(track, opts, isStereo, prepared);
+      return await this.publishImpl(track, opts, isStereo, prepared, audioCodec);
     } catch (error) {
       if (prepared && !prepared.isCommitted) {
         track.off(TrackEvent.Muted, this.onTrackMuted);
@@ -1166,6 +1201,7 @@ export class LocalParticipant extends Participant {
     opts: TrackPublishOptions,
     isStereo: boolean,
     prepared?: PreparedPublicationState,
+    audioCodec?: AudioCodecOptions,
   ) {
     const engine = this.engine;
     const reserved = prepared ? await prepared.senderFor(track, engine) : undefined;
@@ -1246,13 +1282,10 @@ export class LocalParticipant extends Participant {
     } else if (isLocalVideoTrack(track)) {
       encodings = await this.requireVideoPublisher().prepare(track, opts, req);
     } else if (track.kind === Track.Kind.Audio) {
-      encodings = [
-        {
-          maxBitrate: opts.audioPreset?.maxBitrate,
-          priority: opts.audioPreset?.priority ?? 'high',
-          networkPriority: opts.audioPreset?.priority ?? 'high',
-        },
-      ];
+      if (isG711Codec(audioCodec)) {
+        req.simulcastCodecs = [new SimulcastCodec({ codec: audioCodec.codec, cid: req.cid })];
+      }
+      encodings = [audioEncoding(opts, audioCodec)];
     }
 
     if (!engine || engine.isClosed) {
