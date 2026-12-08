@@ -89,6 +89,8 @@ interface ConnectOpts extends SignalOptions {
   /** internal */
   reconnectReason?: number;
   /** internal */
+  lastPongTimestamp?: string;
+  /** internal */
   sid?: string;
 }
 
@@ -315,6 +317,12 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
 
   private pingTimeoutDuration: number | undefined;
 
+  /**
+   * server `timestamp` of the last pong processed, the server replays missed updates from it on a resume.
+   * A string because protobuf-es decodes int64 as a string where `BigInt` is not supported.
+   */
+  private lastPongTimestamp: string | undefined;
+
   private pingIntervalDuration: number | undefined;
 
   private pingInterval: ReturnType<typeof setInterval> | undefined;
@@ -382,6 +390,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
       );
     }
     this.options = opts;
+    this.lastPongTimestamp = undefined;
     try {
       const res = await this.connect(
         url,
@@ -431,6 +440,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
           reconnect: true,
           sid,
           reconnectReason: reason,
+          lastPongTimestamp: this.lastPongTimestamp,
         },
         undefined,
         this.useV0SignalPath,
@@ -1077,7 +1087,9 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     } else if (msg.case === 'subscriptionResponse') {
       this.emit(SignalClientEvent.SubscriptionError, msg.value);
     } else if (msg.case === 'pong') {
+      this.recordPong(msg.value);
     } else if (msg.case === 'pongResp') {
+      this.recordPong(msg.value.timestamp);
       this.rtt = Date.now() - Number.parseInt(msg.value.lastPingTimestamp.toString());
       this.resetPingTimeout();
       pingHandled = true;
@@ -1155,6 +1167,14 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
 
   private handleWSError(error: unknown) {
     this.log.error('websocket error', { error });
+  }
+
+  private recordPong(timestamp: bigint) {
+    // only a pong from a live transport counts, the read loop can still deliver one after the
+    // transport was given up on
+    if (!this.isDisconnected) {
+      this.lastPongTimestamp = timestamp.toString();
+    }
   }
 
   /**
@@ -1435,6 +1455,10 @@ function createConnectionParams(
     params.set('reconnect_reason', opts.reconnectReason.toString());
   }
 
+  if (opts.lastPongTimestamp) {
+    params.set('last_pong_timestamp', opts.lastPongTimestamp);
+  }
+
   // @ts-ignore
   if (navigator.connection?.type) {
     // @ts-ignore
@@ -1469,6 +1493,9 @@ async function createJoinRequestConnectionParams(
   });
   if (opts.reconnectReason) {
     joinRequest.reconnectReason = opts.reconnectReason;
+  }
+  if (opts.lastPongTimestamp) {
+    joinRequest.lastPongTimestamp = protoInt64.parse(opts.lastPongTimestamp);
   }
   const joinRequestBytes = joinRequest.toBinary();
   let requestBytes: Uint8Array;
