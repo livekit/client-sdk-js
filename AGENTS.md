@@ -238,6 +238,11 @@ Managers (e.g. `RpcClientManager`, `RpcServerManager`, `OutgoingDataTrackManager
 
 ## Code style notes
 
+- `LocalTrack._constraints` are what a restart asks for. The constructor, `restart()` and
+  `replaceTrack()` set them. `setMediaStreamTrack` must not set them. The constructor queues it
+  under `trackChangeLock`, so it runs after the constructor. There it replaces the device that
+  `createLocalTracks` pins.
+
 - The codebase uses a `@throws-transformer` that converts `throw` statements into typed error
   return types. Panics (programmer errors) are annotated with `// @throws-transformer ignore`.
 - `Future<T, E>` is a local utility similar to a deferred promise — it exposes

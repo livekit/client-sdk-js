@@ -330,6 +330,29 @@ describe('restartTrack', () => {
 
     await expect(restart).rejects.toBeInstanceOf(TrackInvalidError);
   });
+
+  it('asks for the device that the constructor was given', async () => {
+    const getUserMedia = vi.fn(async () => ({
+      getTracks: () => [Object.assign(videoCapture({}), { applyConstraints: vi.fn() })],
+    }));
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    // what the browser reports as requested, before createLocalTracks pins the granted device
+    const capture = Object.assign(videoCapture({}), {
+      getConstraints: () => ({ deviceId: { ideal: 'default' } }),
+      stop: vi.fn(),
+    });
+    const track = new LocalVideoTrack(capture, { deviceId: 'granted' }, false);
+
+    await track.restartTrack();
+
+    expect(getUserMedia).toHaveBeenCalledWith({
+      audio: false,
+      video: { deviceId: 'granted', facingMode: undefined },
+    });
+  });
 });
 
 describe('setProcessor', () => {
