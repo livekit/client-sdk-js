@@ -1,5 +1,16 @@
 # Change Log
 
+## 2.26.3
+
+### Patch Changes
+
+- Check that the identity in a join response matches the token. `connect()` now sets the local participant identity from the token before the join response arrives. - [#2337](https://github.com/livekit/client-sdk-js/pull/2337) ([@lukasIO](https://github.com/lukasIO))
+- E2EE receiver setup no longer needs a mime type in the track info. Without one, the worker falls back to detecting the codec from the frames. If decryption cannot be set up for a remote track, the SDK unsubscribes from the track and emits an `EncryptionError`. - [#2338](https://github.com/livekit/client-sdk-js/pull/2338) ([@lukasIO](https://github.com/lukasIO))
+- Stop applying Firefox workarounds to Firefox on iOS, which runs WebKit, and detect the literal `default` audio device from the device list instead of the browser name - [#2312](https://github.com/livekit/client-sdk-js/pull/2312) ([@lukasIO](https://github.com/lukasIO))
+- Resume and full reconnect no longer wait a fixed 2 s before checking the peer connections. A resume waits until each transport is connected over a candidate pair of the new ICE generation. A resume without that evidence, for example in a browser whose stats carry no candidate `usernameFragment`, now waits 3 s instead of the previous 2 s. A full reconnect waits for its fresh transports to connect directly. - [#2320](https://github.com/livekit/client-sdk-js/pull/2320) ([@lukasIO](https://github.com/lukasIO))
+- When a participant update changes the encryption of a subscribed remote track, the e2ee worker now applies the new state, so the worker decrypts exactly the tracks that `isEncrypted` reports as encrypted. `ParticipantEncryptionStatusChanged` now fires whenever `participant.isEncrypted` changes, with that value, and no longer repeats an unchanged state. - [#2336](https://github.com/livekit/client-sdk-js/pull/2336) ([@lukasIO](https://github.com/lukasIO))
+- Send the server time of the last pong on a signal resume, so the server can replay the participant disconnects that the client missed while offline - [#2314](https://github.com/livekit/client-sdk-js/pull/2314) ([@boks1971](https://github.com/boks1971))
+
 ## 2.26.2
 
 ### Patch Changes
