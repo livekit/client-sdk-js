@@ -12,7 +12,7 @@ import log from '../../../logger';
 import { type RoomDataStreamOptions } from '../../../options';
 import { type NonSharedUint8Array } from '../../../type-polyfills/non-shared-typed-arrays';
 import { DataStreamError, DataStreamErrorReason } from '../../errors';
-import { type ByteStreamInfo, type StreamController, type TextStreamInfo } from '../../types';
+import { type ByteStreamInfo, type TextStreamInfo } from '../../types';
 import { bigIntToNumber, isDeflateRawCompressionSupported, numberToBigInt } from '../../utils';
 import { deflateRawDecompress, inflateRawTransform } from '../compression';
 import {
@@ -40,13 +40,26 @@ type TextStreamControllerGroup = {
   sendingParticipantIdentity: string;
   /** The controller of each underlying {@link ReadableStream} which is currently being fed by this text stream. */
   controllers: Array<ReadableStreamDefaultController<DataStream_Chunk>>;
+  /** Bytes received so far, counted on arrival - see {@link IncomingDataStreamManager.handleStreamChunk}. */
+  receivedBytes: number;
+};
+
+/** The receive state for one in-flight byte stream. */
+type ByteStreamControllerEntry = {
+  info: ByteStreamInfo;
+  sendingParticipantIdentity: string;
+  /** The controller of the underlying {@link ReadableStream} fed by this byte stream. */
+  controller: ReadableStreamDefaultController<DataStream_Chunk>;
+  /** Bytes received so far, counted on arrival - see {@link IncomingDataStreamManager.handleStreamChunk}. */
+  receivedBytes: number;
 };
 
 export default class IncomingDataStreamManager extends (EventEmitter as new () => TypedEmitter<IncomingDataStreamManagerCallbacks>) {
   private log = log;
 
-  /** Max number of decompressed bytes an incoming compressed stream may produce before it is
-   * errored (decompression-bomb guard). */
+  /** Max payload bytes an incoming stream may deliver before it is errored. Counted on arrival for
+   * every chunked stream (compressed bytes for compressed ones), and additionally on decompressed
+   * output for compressed streams (decompression-bomb guard). */
   private maxPayloadByteLength: number;
 
   /** Max number of incoming streams a single remote participant may have open at once. */
@@ -61,7 +74,7 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
     this.maxOpenStreamsPerParticipant = maxOpenStreamsPerParticipant;
   }
 
-  private byteStreamControllers = new Map<string, StreamController<DataStream_Chunk>>();
+  private byteStreamControllers = new Map<string, ByteStreamControllerEntry>();
 
   private textStreamControllers = new Map<string, TextStreamControllerGroup>();
 
@@ -296,8 +309,8 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
             this.byteStreamControllers.set(streamHeader.streamId, {
               info,
               controller: streamController,
-              startTime: Date.now(),
               sendingParticipantIdentity: participantIdentity,
+              receivedBytes: 0,
             });
           },
           cancel: () => {
@@ -424,6 +437,7 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
           info,
           sendingParticipantIdentity: participantIdentity,
           controllers: [],
+          receivedBytes: 0,
         };
         this.textStreamControllers.set(streamHeader.streamId, group);
 
@@ -469,14 +483,30 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
     }
   }
 
+  /**
+   * `maxPayloadByteLength` is enforced here, as each chunk arrives, rather than downstream in the
+   * reader's pipe chain: `controller.enqueue` ignores backpressure, so a check behind `pipeThrough`
+   * would never run while the reader is paused and the payload would buffer unbounded. This counts
+   * wire bytes, so for compressed streams it counts compressed bytes (their decompressed output is
+   * capped separately, as a decompression-bomb guard).
+   */
   private handleStreamChunk(chunk: DataStream_Chunk, encryptionType: Encryption_Type) {
     const fileBuffer = this.byteStreamControllers.get(chunk.streamId);
     if (fileBuffer) {
+      fileBuffer.receivedBytes += chunk.content.length;
       if (fileBuffer.info.encryptionType !== encryptionType) {
         fileBuffer.controller.error(
           new DataStreamError(
             `Encryption type mismatch for stream ${chunk.streamId}. Expected ${encryptionType}, got ${fileBuffer.info.encryptionType}`,
             DataStreamErrorReason.EncryptionTypeMismatch,
+          ),
+        );
+        this.byteStreamControllers.delete(chunk.streamId);
+      } else if (fileBuffer.receivedBytes > this.maxPayloadByteLength) {
+        fileBuffer.controller.error(
+          new DataStreamError(
+            `Data stream ${chunk.streamId} exceeds the maximum payload size of ${this.maxPayloadByteLength} bytes`,
+            DataStreamErrorReason.PayloadTooLarge,
           ),
         );
         this.byteStreamControllers.delete(chunk.streamId);
@@ -486,10 +516,20 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
     }
     const textGroup = this.textStreamControllers.get(chunk.streamId);
     if (textGroup) {
+      textGroup.receivedBytes += chunk.content.length;
       if (textGroup.info.encryptionType !== encryptionType) {
         const error = new DataStreamError(
           `Encryption type mismatch for stream ${chunk.streamId}. Expected ${encryptionType}, got ${textGroup.info.encryptionType}`,
           DataStreamErrorReason.EncryptionTypeMismatch,
+        );
+        for (const controller of textGroup.controllers) {
+          controller.error(error);
+        }
+        this.textStreamControllers.delete(chunk.streamId);
+      } else if (textGroup.receivedBytes > this.maxPayloadByteLength) {
+        const error = new DataStreamError(
+          `Data stream ${chunk.streamId} exceeds the maximum payload size of ${this.maxPayloadByteLength} bytes`,
+          DataStreamErrorReason.PayloadTooLarge,
         );
         for (const controller of textGroup.controllers) {
           controller.error(error);

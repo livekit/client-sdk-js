@@ -43,6 +43,24 @@ function randomBytes(length: number): Uint8Array {
   return out;
 }
 
+/**
+ * Reads a stream until it errors, returning how much payload it delivered first and the error.
+ * Text is counted in characters, so callers should use single-byte (ASCII) text.
+ */
+async function readUntilError(
+  reader: AsyncIterable<Uint8Array | string>,
+): Promise<{ deliveredBytes: number; error: Error }> {
+  let deliveredBytes = 0;
+  try {
+    for await (const value of reader) {
+      deliveredBytes += typeof value === 'string' ? value.length : value.byteLength;
+    }
+  } catch (error) {
+    return { deliveredBytes, error: error as Error };
+  }
+  throw new Error('stream completed instead of erroring');
+}
+
 type HeaderFields = NonNullable<ConstructorParameters<typeof DataStream_Header>[0]>;
 
 /** Wraps a `DataStream_Header` (from `alice`, topic `my-topic`) in a `DataPacket`. */
@@ -1880,6 +1898,126 @@ describe('IncomingDataStreamManager', () => {
 
       const reader = await readerPromise;
       await expect(reader.readAll()).rejects.toThrow('maximum payload size');
+    });
+
+    it('should error an uncompressed chunked stream that exceeds the max payload size', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      const readerPromise = new Promise<ByteStreamReader>((resolve) => {
+        manager.registerByteStreamHandler('my-topic', (reader) => resolve(reader));
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'byteHeader'), Encryption_Type.NONE);
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, new Uint8Array(15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      const reader = await readerPromise;
+      await expect(reader.readAll()).rejects.toThrow('maximum payload size');
+    });
+
+    it('should reject an uncompressed byte stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: ByteStreamReader | undefined;
+      manager.registerByteStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'byteHeader'), Encryption_Type.NONE);
+      // The reader isn't reading while these arrive.
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, new Uint8Array(15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+
+      expect(reader).toBeDefined();
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(error.message).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
+
+      // Later packets for the stream are dropped rather than buffered.
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 4, new Uint8Array(15_000)),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+    });
+
+    it('should reject an uncompressed text stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: TextStreamReader | undefined;
+      manager.registerTextStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'textHeader'), Encryption_Type.NONE);
+      const chunkText = new TextEncoder().encode('a'.repeat(15_000));
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, chunkText),
+          Encryption_Type.NONE,
+        );
+      }
+
+      expect(reader).toBeDefined();
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(error.message).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
+    });
+
+    it('should reject a compressed stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: ByteStreamReader | undefined;
+      manager.registerByteStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      // Random bytes don't compress, so the compressed stream itself is past the 50k cap.
+      const payload = randomBytes(60_000);
+      const compressed = await deflateRawCompress(payload);
+      expect(compressed.length).toBeGreaterThan(50_000);
+
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'byteHeader', {
+          totalLength: BigInt(payload.length),
+          compression: DataStream_CompressionType.DEFLATE_RAW,
+        }),
+        Encryption_Type.NONE,
+      );
+      for (let offset = 0, index = 0; offset < compressed.length; offset += 15_000, index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, compressed.slice(offset, offset + 15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+
+      expect(reader).toBeDefined();
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(error.message).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
     });
 
     it('should error the reader when the trailer has a mismatched encryption type', async () => {
