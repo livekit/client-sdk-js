@@ -1904,6 +1904,94 @@ describe('IncomingDataStreamManager', () => {
       await expect(reader.readAll()).rejects.toThrow('maximum payload size');
     });
 
+    it('should reject an uncompressed byte stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: ByteStreamReader | undefined;
+      manager.registerByteStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'byteHeader'), Encryption_Type.NONE);
+      // The reader never pulls while these arrive, so nothing downstream of the source runs.
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, new Uint8Array(15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+
+      // The stream was errored and unregistered as the 4th chunk arrived, so its queued chunks were
+      // discarded: the very first read fails instead of yielding buffered data.
+      expect(reader).toBeDefined();
+      await expect(reader![Symbol.asyncIterator]().next()).rejects.toThrow('maximum payload size');
+
+      // Later packets for the stream are dropped rather than buffered.
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 4, new Uint8Array(15_000)),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+    });
+
+    it('should reject an uncompressed text stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: TextStreamReader | undefined;
+      manager.registerTextStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'textHeader'), Encryption_Type.NONE);
+      const chunkText = new TextEncoder().encode('a'.repeat(15_000));
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, chunkText),
+          Encryption_Type.NONE,
+        );
+      }
+
+      expect(reader).toBeDefined();
+      await expect(reader![Symbol.asyncIterator]().next()).rejects.toThrow('maximum payload size');
+    });
+
+    it('should reject a compressed stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: ByteStreamReader | undefined;
+      manager.registerByteStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      // Random bytes don't compress, so the compressed stream itself is past the 50k cap.
+      const payload = randomBytes(60_000);
+      const compressed = await deflateRawCompress(payload);
+      expect(compressed.length).toBeGreaterThan(50_000);
+
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'byteHeader', {
+          totalLength: BigInt(payload.length),
+          compression: DataStream_CompressionType.DEFLATE_RAW,
+        }),
+        Encryption_Type.NONE,
+      );
+      for (let offset = 0, index = 0; offset < compressed.length; offset += 15_000, index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, compressed.slice(offset, offset + 15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+
+      expect(reader).toBeDefined();
+      await expect(reader![Symbol.asyncIterator]().next()).rejects.toThrow('maximum payload size');
+    });
+
     it('should error the reader when the trailer has a mismatched encryption type', async () => {
       const manager = new IncomingDataStreamManager();
       manager.setConnected(true);
