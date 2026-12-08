@@ -43,6 +43,24 @@ function randomBytes(length: number): Uint8Array {
   return out;
 }
 
+/**
+ * Reads a stream until it errors, returning how much payload it delivered first and the error.
+ * Text is counted in characters, so callers should use single-byte (ASCII) text.
+ */
+async function readUntilError(
+  reader: AsyncIterable<Uint8Array | string>,
+): Promise<{ deliveredBytes: number; error: unknown }> {
+  let deliveredBytes = 0;
+  try {
+    for await (const value of reader) {
+      deliveredBytes += typeof value === 'string' ? value.length : value.byteLength;
+    }
+  } catch (error) {
+    return { deliveredBytes, error };
+  }
+  throw new Error('stream completed instead of erroring');
+}
+
 type HeaderFields = NonNullable<ConstructorParameters<typeof DataStream_Header>[0]>;
 
 /** Wraps a `DataStream_Header` (from `alice`, topic `my-topic`) in a `DataPacket`. */
@@ -1915,7 +1933,7 @@ describe('IncomingDataStreamManager', () => {
 
       const streamId = crypto.randomUUID();
       manager.handleDataStreamPacket(headerPacket(streamId, 'byteHeader'), Encryption_Type.NONE);
-      // The reader never pulls while these arrive, so nothing downstream of the source runs.
+      // The reader isn't reading while these arrive.
       for (let index = 0; index < 4; index += 1) {
         manager.handleDataStreamPacket(
           chunkPacket(streamId, index, new Uint8Array(15_000)),
@@ -1923,10 +1941,12 @@ describe('IncomingDataStreamManager', () => {
         );
       }
 
-      // The stream was errored and unregistered as the 4th chunk arrived, so its queued chunks were
-      // discarded: the very first read fails instead of yielding buffered data.
       expect(reader).toBeDefined();
-      await expect(reader![Symbol.asyncIterator]().next()).rejects.toThrow('maximum payload size');
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(String(error)).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
 
       // Later packets for the stream are dropped rather than buffered.
       manager.handleDataStreamPacket(
@@ -1956,7 +1976,11 @@ describe('IncomingDataStreamManager', () => {
       }
 
       expect(reader).toBeDefined();
-      await expect(reader![Symbol.asyncIterator]().next()).rejects.toThrow('maximum payload size');
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(String(error)).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
     });
 
     it('should reject a compressed stream past the cap on arrival, before the reader pulls', async () => {
@@ -1989,7 +2013,11 @@ describe('IncomingDataStreamManager', () => {
       }
 
       expect(reader).toBeDefined();
-      await expect(reader![Symbol.asyncIterator]().next()).rejects.toThrow('maximum payload size');
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(String(error)).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
     });
 
     it('should error the reader when the trailer has a mismatched encryption type', async () => {
