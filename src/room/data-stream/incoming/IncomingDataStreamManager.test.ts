@@ -49,14 +49,14 @@ function randomBytes(length: number): Uint8Array {
  */
 async function readUntilError(
   reader: AsyncIterable<Uint8Array | string>,
-): Promise<{ deliveredBytes: number; error: unknown }> {
+): Promise<{ deliveredBytes: number; error: Error }> {
   let deliveredBytes = 0;
   try {
     for await (const value of reader) {
       deliveredBytes += typeof value === 'string' ? value.length : value.byteLength;
     }
   } catch (error) {
-    return { deliveredBytes, error };
+    return { deliveredBytes, error: error as Error };
   }
   throw new Error('stream completed instead of erroring');
 }
@@ -1945,7 +1945,7 @@ describe('IncomingDataStreamManager', () => {
       // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
       // the one chunk the reader's pipe had already taken off the queue can get through first.
       const { deliveredBytes, error } = await readUntilError(reader!);
-      expect(String(error)).toContain('maximum payload size');
+      expect(error.message).toContain('maximum payload size');
       expect(deliveredBytes).toBeLessThanOrEqual(15_000);
 
       // Later packets for the stream are dropped rather than buffered.
@@ -1979,7 +1979,7 @@ describe('IncomingDataStreamManager', () => {
       // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
       // the one chunk the reader's pipe had already taken off the queue can get through first.
       const { deliveredBytes, error } = await readUntilError(reader!);
-      expect(String(error)).toContain('maximum payload size');
+      expect(error.message).toContain('maximum payload size');
       expect(deliveredBytes).toBeLessThanOrEqual(15_000);
     });
 
@@ -2016,7 +2016,7 @@ describe('IncomingDataStreamManager', () => {
       // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
       // the one chunk the reader's pipe had already taken off the queue can get through first.
       const { deliveredBytes, error } = await readUntilError(reader!);
-      expect(String(error)).toContain('maximum payload size');
+      expect(error.message).toContain('maximum payload size');
       expect(deliveredBytes).toBeLessThanOrEqual(15_000);
     });
 
