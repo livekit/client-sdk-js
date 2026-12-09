@@ -120,6 +120,19 @@ export interface InternalRoomOptions {
   singlePeerConnection: boolean;
 
   /**
+   * When to refresh the list of LiveKit Cloud regions that a failed connection attempt fails
+   * over to.
+   *
+   * - `background`: refetch the list every few seconds while the room is connected, so that a
+   *   failover has a current list also when the request for a new one fails.
+   * - `on-demand`: send no requests while connected. A failover fetches the list if the cached
+   *   one expired, and uses the cached one if that request fails.
+   *
+   * @default 'background'
+   */
+  regionRefresh: 'background' | 'on-demand';
+
+  /**
    * Options controlling data stream behavior for this room.
    */
   dataStream?: RoomDataStreamOptions;

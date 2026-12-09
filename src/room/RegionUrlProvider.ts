@@ -83,7 +83,7 @@ export class RegionUrlProvider {
       setTimeout(async () => {
         try {
           const newSettings = await RegionUrlProvider.fetchRegionSettings(url, token);
-          RegionUrlProvider.updateCachedRegionSettings(url, token, newSettings);
+          RegionUrlProvider.updateCachedRegionSettings(url, token, newSettings, true);
         } catch (error: unknown) {
           if (
             error instanceof ConnectionError &&
@@ -104,9 +104,12 @@ export class RegionUrlProvider {
     url: URL,
     token: string,
     settings: CachedRegionSettings,
+    scheduleRefetch: boolean,
   ) {
     RegionUrlProvider.cache.set(url.hostname, settings);
-    RegionUrlProvider.scheduleRefetch(url, token, settings.maxAgeInMs);
+    if (scheduleRefetch) {
+      RegionUrlProvider.scheduleRefetch(url, token, settings.maxAgeInMs);
+    }
   }
 
   private static stopRefetch(hostname: string) {
@@ -184,13 +187,24 @@ export class RegionUrlProvider {
 
   private attemptedRegions: RegionInfo[] = [];
 
-  constructor(url: string, token: string) {
+  /**
+   * @param backgroundRefresh - `false` starts no refetch timer: `getNextBestRegionUrl` alone
+   * refetches a list older than its max age.
+   */
+  constructor(
+    url: string,
+    token: string,
+    private backgroundRefresh = true,
+  ) {
     this.serverUrl = new URL(url);
     this.token = token;
   }
 
   updateToken(token: string) {
     this.token = token;
+    if (!this.backgroundRefresh) {
+      return;
+    }
     const url = this.getServerUrl();
     const settings = RegionUrlProvider.cache.get(url.hostname);
     RegionUrlProvider.scheduleRefetch(
@@ -223,7 +237,12 @@ export class RegionUrlProvider {
     if (!cachedSettings || Date.now() - cachedSettings.updatedAtInMs > cachedSettings.maxAgeInMs) {
       try {
         const freshSettings = await this.fetchRegionSettings(abortSignal);
-        RegionUrlProvider.updateCachedRegionSettings(this.serverUrl, this.token, freshSettings);
+        RegionUrlProvider.updateCachedRegionSettings(
+          this.serverUrl,
+          this.token,
+          freshSettings,
+          this.backgroundRefresh,
+        );
         cachedSettings = freshSettings;
       } catch (error: unknown) {
         // A stale region list beats no region list, but a cancel or a rejected token is final.
@@ -257,7 +276,12 @@ export class RegionUrlProvider {
   }
 
   setServerReportedRegions(settings: CachedRegionSettings) {
-    RegionUrlProvider.updateCachedRegionSettings(this.serverUrl, this.token, settings);
+    RegionUrlProvider.updateCachedRegionSettings(
+      this.serverUrl,
+      this.token,
+      settings,
+      this.backgroundRefresh,
+    );
   }
 }
 

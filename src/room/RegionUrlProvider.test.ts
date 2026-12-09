@@ -680,6 +680,34 @@ describe('RegionUrlProvider', () => {
     });
   });
 
+  describe('without background refresh', () => {
+    it('starts no refetch timer and refetches an expired list on demand', async () => {
+      const provider = new RegionUrlProvider('wss://test.livekit.cloud', 'token', false);
+      const settings = createMockRegionSettings([
+        { region: 'us-west', url: 'wss://us-west.livekit.cloud' },
+      ]);
+      fetchMock.mockResolvedValue(createMockResponse(200, settings));
+
+      await provider.getNextBestRegionUrl();
+      provider.updateToken('new-token');
+      provider.setServerReportedRegions({
+        regionSettings: settings,
+        updatedAtInMs: Date.now(),
+        maxAgeInMs: 5000,
+      });
+
+      expect(vi.getTimerCount()).toBe(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(Date.now() + 5001);
+      provider.resetAttempts();
+      await provider.getNextBestRegionUrl();
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
   describe('edge cases', () => {
     it('handles empty regions list', async () => {
       const provider = new RegionUrlProvider('wss://test.livekit.cloud', 'token');
