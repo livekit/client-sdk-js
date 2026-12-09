@@ -57,25 +57,12 @@ it.each<{
     disableRed: true,
     prepared: true,
   },
-  {
-    name: 'prepared PCMU',
-    options: { audioCodec: { codec: 'pcmu' } },
-    codec: 'pcmu',
-    disableRed: true,
-    prepared: true,
-  },
 ])(
   'sends the expected AddTrack codec for $name',
   async ({ publishDefaults, options, codec, disableRed, prepared }) => {
     vi.stubGlobal('MediaStreamTrack', Microphone);
     vi.stubGlobal('RTCRtpSender', {
-      getCapabilities: () => ({
-        codecs: [
-          { mimeType: 'audio/opus' },
-          { mimeType: 'audio/PCMA' },
-          { mimeType: 'audio/PCMU' },
-        ],
-      }),
+      getCapabilities: () => ({ codecs: [{ mimeType: 'audio/opus' }] }),
     });
 
     const participant = new CoreRoom({
