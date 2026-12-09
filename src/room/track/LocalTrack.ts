@@ -195,7 +195,6 @@ export default abstract class LocalTrack<
       // touch MediaStreamTrack.enabled
       newTrack.addEventListener('mute', this.handleTrackMuteEvent);
       newTrack.addEventListener('unmute', this.handleTrackUnmuteEvent);
-      this._constraints = newTrack.getConstraints();
     }
     let processedTrack: MediaStreamTrack | undefined;
     if (this.processor && newTrack) {
@@ -372,6 +371,7 @@ export default abstract class LocalTrack<
       this.providedByUser = userProvidedTrack ?? true;
 
       this.log.debug('replace MediaStreamTrack', this.logContext);
+      this._constraints = track.getConstraints();
       await this.setMediaStreamTrack(track);
       // this must be synced *after* setting mediaStreamTrack above, since it relies
       // on the previous state in order to cleanup
