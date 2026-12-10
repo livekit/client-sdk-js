@@ -250,7 +250,7 @@ describe('DataTrackIncomingManager', () => {
       const handleAllocator = new DataTrackHandleAllocator();
 
       // 1. Make sure the data track publication is registered
-      const pubHandle = handleAllocator.get()!;
+      const pubHandle = handleAllocator.get(() => false)!;
       await manager.receiveSfuPublicationUpdates(
         new Map([[senderIdentity, [{ sid, pubHandle, name: 'test', usesE2ee: false }]]]),
       );
