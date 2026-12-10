@@ -2,6 +2,7 @@
 import { type CoreRoom, createRoom, rpc } from '../../src/core';
 import {
   type ConnectionState,
+  type FecProtection,
   type LocalTrackPublication,
   type Participant,
   type RemoteParticipant,
@@ -32,6 +33,10 @@ room.on(
     if (track.kind === Track.Kind.Video) {
       const element: HTMLMediaElement = track.attach();
       element.remove();
+      const protection: FecProtection = { mode: 'fixed', level: 'medium' };
+      publication.setFecProtection(protection);
+      publication.setFecProtection({ mode: 'adaptive' });
+      publication.fecProtection.mode.toUpperCase();
     }
     publication.setSubscribed(false);
     remote.identity.toUpperCase();
