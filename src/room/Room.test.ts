@@ -1622,3 +1622,27 @@ describe('transcription back-conversion', () => {
     expect(appTexts).toEqual(['Hello world']);
   });
 });
+
+describe('regionRefresh option', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    [undefined, true],
+    ['background', true],
+    ['on-demand', false],
+  ] as const)('%s: background refresh %s', (regionRefresh, expected) => {
+    const getNextBestRegionUrl = vi
+      .spyOn(RegionUrlProvider.prototype, 'getNextBestRegionUrl')
+      .mockResolvedValue(null);
+    const room = new Room({ regionRefresh });
+
+    room.prepareConnection('wss://test-project.livekit.cloud', 'token');
+
+    const provider = getNextBestRegionUrl.mock.contexts[0] as unknown as {
+      backgroundRefresh: boolean;
+    };
+    expect(provider.backgroundRefresh).toBe(expected);
+  });
+});

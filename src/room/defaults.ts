@@ -30,6 +30,7 @@ export const roomOptionDefaults: InternalRoomOptions = {
   disconnectOnPageLeave: true,
   webAudioMix: false,
   singlePeerConnection: true,
+  regionRefresh: 'background',
 } as const;
 
 export const roomConnectOptionDefaults: InternalRoomConnectOptions = {
