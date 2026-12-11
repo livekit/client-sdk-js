@@ -1,5 +1,17 @@
 # Change Log
 
+## 2.27.0
+
+### Minor Changes
+
+- Support publishing PCMA and PCMU via `audioCodec`. An explicit audio codec preference is stored in `publication.options.audioCodec` in object form, including when the caller passes a codec name like `'pcma'`. - [#2287](https://github.com/livekit/client-sdk-js/pull/2287) ([@huangyouyi](https://github.com/huangyouyi))
+
+### Patch Changes
+
+- Enforce `maxPayloadByteLength` on uncompressed incoming data streams, not just compressed ones - [#2334](https://github.com/livekit/client-sdk-js/pull/2334) ([@1egoman](https://github.com/1egoman))
+- Keep the device that `createLocalTracks` pins on a new local track. Unmute and other restarts now get the same camera or microphone again, not the default device. - [#2342](https://github.com/livekit/client-sdk-js/pull/2342) ([@lukasIO](https://github.com/lukasIO))
+- Treat a signal WebSocket close with code 1001 (going away) as a normal close on React Native, which never sets `wasClean`. The server closes the socket this way after a leave, so every `disconnect()` there logged `error reading from signal stream` at error level. - [#2359](https://github.com/livekit/client-sdk-js/pull/2359) ([@aamikus](https://github.com/aamikus))
+
 ## 2.26.3
 
 ### Patch Changes
