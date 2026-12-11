@@ -1,6 +1,7 @@
 import type LocalAudioTrack from './LocalAudioTrack';
 import type LocalVideoTrack from './LocalVideoTrack';
 import type RemoteAudioTrack from './RemoteAudioTrack';
+import type RemoteTrackPublication from './RemoteTrackPublication';
 import type RemoteVideoTrack from './RemoteVideoTrack';
 
 export type AudioTrack = RemoteAudioTrack | LocalAudioTrack;
@@ -28,3 +29,24 @@ export interface ReplaceTrackOptions {
   userProvidedTrack?: boolean;
   stopProcessor?: boolean;
 }
+
+/**
+ * Amount of FlexFEC repair packets relative to media packets, about 15% for `low`,
+ * 25% for `medium` and 35% for `high`.
+ *
+ * These are requests rather than caps: repair packets are rounded up to whole packets per frame,
+ * so frames that span only a few packets get proportionally more overhead.
+ */
+export type FecProtectionLevel = 'low' | 'medium' | 'high';
+
+/**
+ * FlexFEC protection for a subscribed video track, see
+ * {@link RemoteTrackPublication.setFecProtection}.
+ *
+ * - `disabled`: no repair packets. This is the default.
+ * - `adaptive`: repair packets follow the observed packet loss.
+ * - `fixed`: a constant amount of repair packets at `level`, regardless of packet loss.
+ * - `minimum`: repair packets rise with packet loss but never drop below `level`.
+ */
+export type FecProtection =
+  { mode: 'disabled' | 'adaptive' } | { mode: 'fixed' | 'minimum'; level: FecProtectionLevel };
