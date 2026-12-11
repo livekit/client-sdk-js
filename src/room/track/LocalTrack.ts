@@ -564,6 +564,13 @@ export default abstract class LocalTrack<
 
       this._isUpstreamPaused = true;
       this.emit(TrackEvent.UpstreamPaused, this);
+      if (!this.sender) {
+        // an event listener may have unpublished the track: `unpublishTrack`
+        // clears the sender synchronously, before its first await, so the
+        // clear takes effect inside the emit above
+        this.log.warn('the track was unpublished from an UpstreamPaused listener', this.logContext);
+        return;
+      }
       if (!supportsPauseUpstream()) {
         throw new DeviceUnsupportedError('pauseUpstream is not supported on Safari < 12.');
       }
@@ -588,6 +595,16 @@ export default abstract class LocalTrack<
       this._isUpstreamPaused = false;
       this.emit(TrackEvent.UpstreamResumed, this);
 
+      if (!this.sender) {
+        // an event listener may have unpublished the track: `unpublishTrack`
+        // clears the sender synchronously, before its first await, so the
+        // clear takes effect inside the emit above
+        this.log.warn(
+          'the track was unpublished from an UpstreamResumed listener',
+          this.logContext,
+        );
+        return;
+      }
       if (this.sender.transport?.state !== 'closed') {
         // this operation is noop if mediastreamtrack is already being sent
         await this.sender.replaceTrack(this.mediaStreamTrack);
