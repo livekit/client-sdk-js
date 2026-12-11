@@ -166,6 +166,14 @@ export const dataTracks = {
           incoming.resendSubscriptionUpdates();
         })
         .on(EngineEvent.SignalRequestResponse, (response) => {
+          if (
+            response.request.case === 'unpublishDataTrack' &&
+            response.reason === RequestResponse_Reason.NOT_FOUND
+          ) {
+            // The SFU confirms that the handle is already absent, which also counts as torn down.
+            outgoing.receivedSfuUnpublishResponse(response.request.value.pubHandle);
+            return;
+          }
           if (response.request.case !== 'publishDataTrack') {
             return;
           }

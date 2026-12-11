@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DataTrackHandle } from './handle';
+import { DataTrackHandle, DataTrackHandleAllocator } from './handle';
 
 describe('DataTrackHandle', () => {
   it('should parse handle raw inputs', () => {
@@ -9,5 +9,25 @@ describe('DataTrackHandle', () => {
     expect(() => DataTrackHandle.fromNumber(9999999)).toThrow(
       'Value too large to be a valid track handle',
     );
+  });
+});
+
+describe('DataTrackHandleAllocator', () => {
+  it('should wrap around, skipping zero', () => {
+    const allocator = new DataTrackHandleAllocator();
+    allocator.value = 0xfffe;
+    expect(allocator.get(() => false)).toEqual(0xffff);
+    expect(allocator.get(() => false)).toEqual(1);
+  });
+
+  it('should skip handles in use', () => {
+    const inUse = new Set([0xffff, 1]);
+    const allocator = new DataTrackHandleAllocator();
+    allocator.value = 0xfffe;
+    expect(allocator.get((h) => inUse.has(h))).toEqual(2);
+  });
+
+  it('should be exhausted when all handles are in use', () => {
+    expect(new DataTrackHandleAllocator().get(() => true)).toBeNull();
   });
 });

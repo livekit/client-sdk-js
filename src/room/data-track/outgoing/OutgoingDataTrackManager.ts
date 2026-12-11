@@ -44,7 +44,10 @@ export type ActiveDescriptor = {
   /** Resolves when the descriptor is unpublished. */
   unpublishingFuture: Future<void, never>;
 };
-export type Descriptor = PendingDescriptor | ActiveDescriptor;
+/** Locally unpublished, with SFU teardown still outstanding. Holds the handle so that it is not
+ * reused before the SFU confirms the publication is gone. */
+export type RetiringDescriptor = { type: 'retiring' };
+export type Descriptor = PendingDescriptor | ActiveDescriptor | RetiringDescriptor;
 
 export const Descriptor = {
   pending(): PendingDescriptor {
@@ -215,7 +218,7 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
     options: DataTrackOptions,
     signal?: AbortSignal,
   ): Promise<Throws<DataTrackHandle, DataTrackPublishError>> {
-    const handle = this.handleAllocator.get();
+    const handle = this.handleAllocator.get((h) => this.descriptors.has(h));
     if (!handle) {
       throw DataTrackPublishError.limitReached();
     }
@@ -223,40 +226,34 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
     const timeoutSignal = abortSignalTimeout(PUBLISH_TIMEOUT_MILLISECONDS);
     const combinedSignal = signal ? abortSignalAny([signal, timeoutSignal]) : timeoutSignal;
 
-    if (this.descriptors.has(handle)) {
-      // @throws-transformer ignore - this should be treated as a "panic" and not be caught
-      throw new Error('Descriptor for handle already exists');
-    }
-
     const descriptor = Descriptor.pending();
-    this.descriptors.set(handle, descriptor);
+    const rejectAborted = () =>
+      descriptor.completionFuture.reject?.(
+        timeoutSignal.aborted
+          ? DataTrackPublishError.timeout()
+          : // NOTE: the below cancelled case was introduced by web / there isn't a corresponding case in the rust version.
+            DataTrackPublishError.cancelled(),
+      );
 
-    const onAbort = () => {
-      const existingDescriptor = this.descriptors.get(handle);
-      if (!existingDescriptor) {
-        log.warn(`No descriptor for ${handle}`);
-        return;
-      }
-      this.descriptors.delete(handle);
-
-      // Let the SFU know that the publish has been cancelled
-      this.emit('sfuUnpublishRequest', { handle });
-
-      if (existingDescriptor.type === 'pending') {
-        existingDescriptor.completionFuture.reject?.(
-          timeoutSignal.aborted
-            ? DataTrackPublishError.timeout()
-            : // NOTE: the below cancelled case was introduced by web / there isn't a corresponding case in the rust version.
-              DataTrackPublishError.cancelled(),
-        );
-      }
-    };
     if (combinedSignal.aborted) {
-      onAbort(); // NOTE: this rejects `completionFuture`; the next line just returns the rejection
+      // Nothing was sent to the SFU, so the handle never needs to be reserved.
+      rejectAborted();
       return descriptor.completionFuture.promise.then(
         () => handle /* no-op, makes typescript happy */,
       );
     }
+
+    this.descriptors.set(handle, descriptor);
+
+    const onAbort = () => {
+      if (this.descriptors.get(handle) !== descriptor) {
+        // The publish already settled.
+        return;
+      }
+      // Let the SFU know that the publish has been cancelled, and hold the handle until it confirms.
+      this.retireHandle(handle);
+      rejectAborted();
+    };
     combinedSignal.addEventListener('abort', onAbort);
 
     this.emit('sfuPublishRequest', {
@@ -265,8 +262,11 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
       usesE2ee: this.e2eeManager !== null,
     });
 
-    await descriptor.completionFuture.promise;
-    combinedSignal.removeEventListener('abort', onAbort);
+    try {
+      await descriptor.completionFuture.promise;
+    } finally {
+      combinedSignal.removeEventListener('abort', onAbort);
+    }
 
     this.emit('trackPublished', {
       track: LocalDataTrack.withExplicitHandle(options, this, handle),
@@ -320,6 +320,14 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
       log.warn(`No descriptor for ${handle}`);
       return;
     }
+    if (descriptor.type === 'retiring') {
+      // The unpublish request sent when retiring the handle will tear this publication down.
+      return;
+    }
+    if (descriptor.type === 'active' && descriptor.publishState !== 'republishing') {
+      log.warn(`Track ${handle} already active`);
+      return;
+    }
     this.descriptors.delete(handle);
 
     switch (descriptor.type) {
@@ -338,13 +346,11 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
         return;
       }
       case 'active': {
-        if (descriptor.publishState !== 'republishing') {
-          log.warn(`Track ${handle} already active`);
-          return;
-        }
         if (result.type === 'error') {
           log.warn(`Republish failed for track ${handle}: ${result.error}`);
           descriptor.publishState = 'unpublished';
+          descriptor.unpublishingFuture.resolve?.();
+          this.retireHandle(handle);
           return;
         }
 
@@ -366,10 +372,13 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
       log.warn(`No descriptor for ${handle}`);
       return;
     }
-    this.descriptors.delete(handle);
-
-    if (descriptor.type !== 'active') {
+    if (descriptor.type === 'pending') {
       log.warn(`Track ${handle} not active`);
+      return;
+    }
+    // The SFU confirmed the publication is gone, so the handle can be reused.
+    this.descriptors.delete(handle);
+    if (descriptor.type === 'retiring') {
       return;
     }
 
@@ -389,8 +398,13 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
       switch (descriptor.type) {
         case 'pending':
           // TODO: support republish for pending publications
-          this.descriptors.delete(handle);
+          this.retireHandle(handle);
           descriptor.completionFuture.reject?.(DataTrackPublishError.disconnected());
+          break;
+        case 'retiring':
+          // An earlier request can still be queued in the transport. Confirm absence on the new
+          // session as well before handing the handle out again.
+          this.retireHandle(handle);
           break;
         case 'active':
           descriptor.publishState = 'republishing';
@@ -402,6 +416,12 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
           });
       }
     }
+  }
+
+  /** Reserves a handle until the SFU confirms that the publication is gone. */
+  private retireHandle(handle: DataTrackHandle) {
+    this.descriptors.set(handle, { type: 'retiring' });
+    this.emit('sfuUnpublishRequest', { handle });
   }
 
   /**
