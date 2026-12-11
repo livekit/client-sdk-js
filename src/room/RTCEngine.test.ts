@@ -2,7 +2,6 @@ import {
   DataPacket,
   DataPacket_Kind,
   EncryptedPacket,
-  EncryptedPacketPayload,
   Encryption_Type,
   JoinResponse,
   ConnectionQuality as ProtoConnectionQuality,
@@ -521,11 +520,6 @@ describe('RTCEngine', () => {
   });
 
   describe('data channel encryption type', () => {
-    const userPayload = () =>
-      new EncryptedPacketPayload({
-        value: { case: 'user', value: new UserPacket({ payload: new Uint8Array([1, 2, 3]) }) },
-      });
-
     it('marks outgoing encrypted packets as GCM', async () => {
       const engine = new RTCEngine(roomOptionDefaults);
       const dc = new FakeDataChannel();
@@ -544,44 +538,16 @@ describe('RTCEngine', () => {
       attachFakeChannel(engine, 'reliableChannel', dc);
 
       await engine.sendDataPacket(
-        new DataPacket({ kind: DataPacket_Kind.RELIABLE, value: userPayload().value }),
+        new DataPacket({
+          kind: DataPacket_Kind.RELIABLE,
+          value: { case: 'user', value: new UserPacket({ payload: new Uint8Array([1, 2, 3]) }) },
+        }),
         DataChannelKind.RELIABLE,
       );
 
       const sent = DataPacket.fromBinary(dc.send.mock.calls[0][0]);
       expect(sent.value.case).toBe('encryptedPacket');
       expect((sent.value.value as EncryptedPacket).encryptionType).toBe(Encryption_Type.GCM);
-    });
-
-    it('reports GCM for a decrypted packet even when the sender left the field unset', async () => {
-      const engine = new RTCEngine(roomOptionDefaults);
-      Object.assign(engine as unknown as Record<string, unknown>, {
-        e2eeManager: {
-          handleEncryptedData: vi.fn(async () => ({ payload: userPayload().toBinary() })),
-        },
-      });
-      const received = vi.fn();
-      engine.on(EngineEvent.DataPacketReceived, received);
-
-      // Older JS senders leave `encryptionType` at its default (NONE).
-      const packet = new DataPacket({
-        participantIdentity: 'alice',
-        value: {
-          case: 'encryptedPacket',
-          value: new EncryptedPacket({
-            encryptedValue: new Uint8Array([9]),
-            iv: new Uint8Array(12),
-          }),
-        },
-      });
-      await (
-        engine as unknown as { handleDataMessage: (e: MessageEvent) => Promise<void> }
-      ).handleDataMessage(new MessageEvent('message', { data: packet.toBinary().buffer }));
-
-      expect(received).toHaveBeenCalledTimes(1);
-      const [dp, encryptionType] = received.mock.calls[0];
-      expect(dp.value.case).toBe('user');
-      expect(encryptionType).toBe(Encryption_Type.GCM);
     });
   });
 
