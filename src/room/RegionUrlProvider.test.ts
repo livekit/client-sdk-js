@@ -708,6 +708,32 @@ describe('RegionUrlProvider', () => {
     });
   });
 
+  describe('without background refresh, next to a room with it', () => {
+    it('does not keep the shared refetch timer running', async () => {
+      // @ts-ignore - accessing private static field for testing
+      RegionUrlProvider.connectionTrackers = new Map();
+      const background = new RegionUrlProvider('wss://test.livekit.cloud', 'token');
+      const onDemand = new RegionUrlProvider('wss://test.livekit.cloud', 'token', false);
+      fetchMock.mockResolvedValue(
+        createMockResponse(
+          200,
+          createMockRegionSettings([{ region: 'us-west', url: 'wss://us-west.livekit.cloud' }]),
+        ),
+      );
+
+      await background.getNextBestRegionUrl();
+      background.notifyConnected();
+      onDemand.notifyConnected();
+      background.notifyDisconnected();
+      await vi.advanceTimersByTimeAsync(30_000);
+      const fetchesAtCleanup = fetchMock.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect(fetchMock).toHaveBeenCalledTimes(fetchesAtCleanup);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
   describe('edge cases', () => {
     it('handles empty regions list', async () => {
       const provider = new RegionUrlProvider('wss://test.livekit.cloud', 'token');

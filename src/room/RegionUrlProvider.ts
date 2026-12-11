@@ -153,6 +153,10 @@ export class RegionUrlProvider {
   }
 
   notifyConnected() {
+    // only a provider that uses the shared refetch timer keeps it running
+    if (!this.backgroundRefresh) {
+      return;
+    }
     const hostname = this.serverUrl.hostname;
     let tracker = RegionUrlProvider.connectionTrackers.get(hostname);
     if (!tracker) {
@@ -167,6 +171,9 @@ export class RegionUrlProvider {
   }
 
   notifyDisconnected() {
+    if (!this.backgroundRefresh) {
+      return;
+    }
     const hostname = this.serverUrl.hostname;
     const tracker = RegionUrlProvider.connectionTrackers.get(hostname);
     if (!tracker) {
@@ -187,17 +194,16 @@ export class RegionUrlProvider {
 
   private attemptedRegions: RegionInfo[] = [];
 
+  private backgroundRefresh: boolean;
+
   /**
    * @param backgroundRefresh - `false` starts no refetch timer: `getNextBestRegionUrl` alone
    * refetches a list older than its max age.
    */
-  constructor(
-    url: string,
-    token: string,
-    private backgroundRefresh = true,
-  ) {
+  constructor(url: string, token: string, backgroundRefresh = true) {
     this.serverUrl = new URL(url);
     this.token = token;
+    this.backgroundRefresh = backgroundRefresh;
   }
 
   updateToken(token: string) {

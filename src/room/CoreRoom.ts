@@ -717,7 +717,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         this.regionUrlProvider = new RegionUrlProvider(
           url,
           token,
-          this.options.regionRefresh === 'background',
+          this.options.regionRefresh !== 'on-demand',
         );
         const regionUrl = await this.regionUrlProvider.getNextBestRegionUrl();
         // we will not replace the regionUrl if an attempt had already started
@@ -820,7 +820,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         this.regionUrlProvider = new RegionUrlProvider(
           url,
           token,
-          this.options.regionRefresh === 'background',
+          this.options.regionRefresh !== 'on-demand',
         );
       } else {
         this.regionUrlProvider.updateToken(token);
