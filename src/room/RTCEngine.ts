@@ -1349,7 +1349,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
           // compatibility
           applyUserDataCompat(newDp, newDp.value.value);
         }
-        this.emit(EngineEvent.DataPacketReceived, newDp, dp.value.value.encryptionType);
+        // Report GCM because the packet decrypted, not from the sender-set (unauthenticated) field.
+        this.emit(EngineEvent.DataPacketReceived, newDp, Encryption_Type.GCM);
       } else {
         if (dp.value?.case === 'user') {
           // compatibility
@@ -2106,6 +2107,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         packet.value = {
           case: 'encryptedPacket',
           value: new EncryptedPacket({
+            encryptionType: Encryption_Type.GCM,
             encryptedValue: encryptedData.payload,
             iv: encryptedData.iv,
             keyIndex: encryptedData.keyIndex,
