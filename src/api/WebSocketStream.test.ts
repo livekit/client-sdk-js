@@ -366,6 +366,30 @@ describe('WebSocketStream', () => {
       ]);
     });
 
+    it.each([
+      [1000, true],
+      [1001, true],
+      [1006, false],
+    ])(
+      'should treat close code %i as clean=%s when wasClean is not set (React Native)',
+      async (code, clean) => {
+        const wsStream = new WebSocketStream('wss://test.example.com');
+
+        mockWebSocket.triggerOpen();
+        const connection = await wsStream.opened;
+        const reader = connection.readable.getReader();
+
+        mockWebSocket.readyState = MockWebSocket.CLOSED;
+        mockWebSocket.dispatchEvent(Object.assign(new Event('close'), { code, reason: '' }));
+
+        if (clean) {
+          await expect(reader.read()).resolves.toEqual({ done: true, value: undefined });
+        } else {
+          await expect(reader.read()).rejects.toThrow(`code ${code}`);
+        }
+      },
+    );
+
     it('should close WebSocket with custom close info when cancelled', async () => {
       const wsStream = new WebSocketStream('wss://test.example.com');
 
