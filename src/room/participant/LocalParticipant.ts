@@ -102,6 +102,7 @@ function applyAudioCodecOptions(opts: TrackPublishOptions): AudioCodecOptions | 
   const selection: AudioCodecOptions | undefined =
     typeof preference === 'string' ? { codec: preference } : preference;
   if (!selection) return;
+  opts.audioCodec = selection;
   opts.red = selection.codec === 'red';
   if (isG711Codec(selection)) {
     opts.dtx = false;
@@ -874,7 +875,7 @@ export class LocalParticipant extends Participant {
       ...this.roomOptions.publishDefaults,
       ...options,
     };
-    const audioCodec = track.kind === Track.Kind.Audio ? applyAudioCodecOptions(opts) : undefined;
+    if (track.kind === Track.Kind.Audio) applyAudioCodecOptions(opts);
     const isStereoInput =
       ('channelCount' in track.mediaStreamTrack.getSettings() &&
         // @ts-ignore `channelCount` on getSettings() is currently only available for Safari, but is generally the best way to determine a stereo track https://developer.mozilla.org/en-US/docs/Web/API/MediaTrackSettings/channelCount
@@ -902,7 +903,7 @@ export class LocalParticipant extends Participant {
     if (opts.source) {
       track.source = opts.source;
     }
-    return { opts, isStereo, audioCodec };
+    return { opts, isStereo };
   }
 
   /**
@@ -1074,7 +1075,7 @@ export class LocalParticipant extends Participant {
       return existingPublication;
     }
 
-    const { opts, isStereo, audioCodec } = this.publishOptionsFor(track, options);
+    const { opts, isStereo } = this.publishOptionsFor(track, options);
     const publishPromise = new Promise<LocalTrackPublication>(async (resolve, reject) => {
       try {
         if (this.engine.client.currentState !== SignalConnectionState.CONNECTED) {
@@ -1102,11 +1103,11 @@ export class LocalParticipant extends Participant {
           if (publicationTimedOut) {
             return;
           }
-          const publication = await this.publish(track, opts, isStereo, prepared, audioCodec);
+          const publication = await this.publish(track, opts, isStereo, prepared);
           resolve(publication);
         } else {
           try {
-            const publication = await this.publish(track, opts, isStereo, prepared, audioCodec);
+            const publication = await this.publish(track, opts, isStereo, prepared);
             resolve(publication);
           } catch (e) {
             reject(e);
@@ -1166,11 +1167,10 @@ export class LocalParticipant extends Participant {
     opts: TrackPublishOptions,
     isStereo: boolean,
     prepared?: PreparedPublicationState,
-    audioCodec?: AudioCodecOptions,
   ) {
     const engine = this.engine;
     try {
-      return await this.publishImpl(track, opts, isStereo, prepared, audioCodec);
+      return await this.publishImpl(track, opts, isStereo, prepared);
     } catch (error) {
       if (prepared && !prepared.isCommitted) {
         track.off(TrackEvent.Muted, this.onTrackMuted);
@@ -1201,7 +1201,6 @@ export class LocalParticipant extends Participant {
     opts: TrackPublishOptions,
     isStereo: boolean,
     prepared?: PreparedPublicationState,
-    audioCodec?: AudioCodecOptions,
   ) {
     const engine = this.engine;
     const reserved = prepared ? await prepared.senderFor(track, engine) : undefined;
@@ -1282,6 +1281,7 @@ export class LocalParticipant extends Participant {
     } else if (isLocalVideoTrack(track)) {
       encodings = await this.requireVideoPublisher().prepare(track, opts, req);
     } else if (track.kind === Track.Kind.Audio) {
+      const audioCodec = typeof opts.audioCodec === 'object' ? opts.audioCodec : undefined;
       if (isG711Codec(audioCodec)) {
         req.simulcastCodecs = [new SimulcastCodec({ codec: audioCodec.codec, cid: req.cid })];
       }
