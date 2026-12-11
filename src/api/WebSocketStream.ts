@@ -107,7 +107,8 @@ export class WebSocketStream<T extends ArrayBuffer | string = ArrayBuffer | stri
               ws.onerror = (e) =>
                 controller.error(ConnectionError.websocket(getErrorDescription(e, 'websocket')));
               ws.onclose = (ev) => {
-                if (ev.wasClean || ev.code === 1000) {
+                // React Native never sets `wasClean`, so the normal close codes count as clean too.
+                if (ev.wasClean || ev.code === 1000 || ev.code === 1001) {
                   controller.close();
                 } else {
                   controller.error(
