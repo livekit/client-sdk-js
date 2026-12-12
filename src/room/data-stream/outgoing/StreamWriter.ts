@@ -20,10 +20,20 @@ class BaseStreamWriter<T, InfoType extends BaseStreamInfo> {
     return this.defaultWriter.write(chunk);
   }
 
-  async close() {
-    await this.defaultWriter.close();
-    this.defaultWriter.releaseLock();
-    this.onClose?.();
+  private closePromise?: Promise<void>;
+
+  /** Safe to call more than once: later calls return the first call's promise. */
+  close(): Promise<void> {
+    this.closePromise ??= (async () => {
+      try {
+        await this.defaultWriter.close();
+      } finally {
+        // the lock is released and onClose runs even when the close fails
+        this.defaultWriter.releaseLock();
+        this.onClose?.();
+      }
+    })();
+    return this.closePromise;
   }
 }
 
