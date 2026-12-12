@@ -427,8 +427,11 @@ export default class OutgoingDataStreamManager {
       },
     });
 
-    let onEngineClose = async () => {
-      await writer.close();
+    const onEngineClose = () => {
+      // nothing awaits this listener, and the trailer is best-effort once the engine is closing
+      writer.close().catch((error: unknown) => {
+        this.log.warn('failed to close stream on engine close', { streamId, error });
+      });
     };
 
     // FIXME: make this a global event to ensure "max listener" warning won't get logged for lots of
