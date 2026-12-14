@@ -13,6 +13,7 @@ import type {
   RoomApiProvider,
   RoomExtension,
 } from '../extensions';
+import type { EventSendDataPacket } from './client/events';
 import {
   type PerformRpcParams,
   RPC_REQUEST_DATA_STREAM_TOPIC,
@@ -98,24 +99,38 @@ export const rpc = {
       clientProtocol,
       () => room.engine?.serverVersion,
     );
-    client.on('sendDataPacket', ({ packet }) => {
-      room.engine?.sendDataPacket(packet, DataChannelKind.RELIABLE);
-    });
+    // nothing awaits these sends or the request handling below, and sending fails once the room
+    // disconnects (for example when a handler returns after the call ended), so failures are
+    // logged rather than left as unhandled rejections
+    const sendRpcPacket = ({ packet }: EventSendDataPacket) => {
+      room.engine?.sendDataPacket(packet, DataChannelKind.RELIABLE).catch((error: unknown) => {
+        ctx.log.warn('could not send rpc packet', { error });
+      });
+    };
+    const logRequestFailure = (error: unknown) => {
+      ctx.log.warn('could not handle rpc request', { error });
+    };
+    const logResponseFailure = (error: unknown) => {
+      ctx.log.warn('could not handle rpc response', { error });
+    };
+    client.on('sendDataPacket', sendRpcPacket);
     const server = new RpcServerManager(ctx.log, outgoing, clientProtocol);
-    server.on('sendDataPacket', ({ packet }) => {
-      room.engine?.sendDataPacket(packet, DataChannelKind.RELIABLE);
-    });
+    server.on('sendDataPacket', sendRpcPacket);
 
     incoming.registerTextStreamHandler(
       RPC_REQUEST_DATA_STREAM_TOPIC,
       async (reader, { identity }) => {
-        await server.handleIncomingDataStream(reader, identity, reader.info.attributes ?? {});
+        await server
+          .handleIncomingDataStream(reader, identity, reader.info.attributes ?? {})
+          .catch(logRequestFailure);
       },
     );
     incoming.registerTextStreamHandler(
       RPC_RESPONSE_DATA_STREAM_TOPIC,
       async (reader, { identity }) => {
-        await client.handleIncomingDataStream(reader, identity, reader.info.attributes ?? {});
+        await client
+          .handleIncomingDataStream(reader, identity, reader.info.attributes ?? {})
+          .catch(logResponseFailure);
       },
     );
 
@@ -131,7 +146,9 @@ export const rpc = {
     return {
       dataPackets: {
         rpcRequest: (request, packet) => {
-          server.handleIncomingRpcRequest(packet.participantIdentity, request);
+          server
+            .handleIncomingRpcRequest(packet.participantIdentity, request)
+            .catch(logRequestFailure);
         },
         rpcResponse: (response) => {
           switch (response.value.case) {
