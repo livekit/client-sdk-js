@@ -13,6 +13,7 @@ import {
   ParticipantInfo,
   ParticipantInfo_State,
   StreamState as ProtoStreamState,
+  RpcRequest,
   StreamStateUpdate,
   SubscriptionError,
   SubscriptionResponse,
@@ -24,12 +25,13 @@ import {
 } from '@livekit/protocol';
 import v8 from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignalConnectionState, type SignalOptions } from '../api/SignalClient';
 import MockMediaStream from '../test/MockMediaStream';
 import MockMediaStreamTrack from '../test/MockMediaStreamTrack';
 import { stubMissingDeflateRawSupport } from '../test/compressionStreamStubs';
 import { subscribeToEvents } from '../utils/subscribeToEvents';
+import { CLIENT_PROTOCOL_DATA_STREAM_RPC, CLIENT_PROTOCOL_DEFAULT } from '../version';
 import { BackOffStrategy } from './BackOffStrategy';
 import DeviceManager from './DeviceManager';
 import RTCEngine from './RTCEngine';
@@ -37,9 +39,10 @@ import { RegionUrlProvider } from './RegionUrlProvider';
 import { ConnectionState, Room, type RoomEventCallbacks } from './Room';
 import { dataStreams } from './data-stream/extension';
 import { roomConnectOptionDefaults, roomOptionDefaults } from './defaults';
-import { ConnectionError, ConnectionErrorReason } from './errors';
+import { ConnectionError, ConnectionErrorReason, UnexpectedConnectionState } from './errors';
 import { EngineEvent, ParticipantEvent, RoomEvent, TrackEvent } from './events';
 import RemoteParticipant from './participant/RemoteParticipant';
+import { RPC_REQUEST_DATA_STREAM_TOPIC, RPC_VERSION_V2, RpcRequestAttrs } from './rpc/utils';
 import LocalAudioTrack from './track/LocalAudioTrack';
 import RemoteTrackPublication from './track/RemoteTrackPublication';
 import RemoteVideoTrack from './track/RemoteVideoTrack';
@@ -1446,6 +1449,164 @@ describe('rpc', () => {
     await room.disconnect();
 
     expect(await settled).toBe('Connection closed');
+  });
+
+  describe('when a send fails after the room disconnected', () => {
+    let unhandled: unknown[];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+
+    beforeEach(() => {
+      unhandled = [];
+      process.on('unhandledRejection', onUnhandled);
+    });
+
+    afterEach(() => {
+      process.off('unhandledRejection', onUnhandled);
+      vi.restoreAllMocks();
+    });
+
+    /** A connected room whose sends all fail, with the method `m` and the remote caller `remote`. */
+    function setupRoom(callerClientProtocol: number) {
+      const room = new Room();
+      room.state = ConnectionState.Connected;
+      (
+        room as unknown as {
+          installedExtensions: Map<symbol, { incoming: { setConnected: (c: boolean) => void } }>;
+        }
+      ).installedExtensions
+        .get(dataStreams.key)!
+        .incoming.setConnected(true);
+      const caller = new RemoteParticipant(room.engine.client, 'PA_remote', 'remote');
+      caller.clientProtocol = callerClientProtocol;
+      (
+        room as unknown as { remoteParticipants: Map<string, RemoteParticipant> }
+      ).remoteParticipants.set('remote', caller);
+      const sends: Array<string | undefined> = [];
+      room.engine.sendDataPacket = (packet) => {
+        sends.push(packet.value.case);
+        return Promise.reject(new UnexpectedConnectionState('PC manager is closed'));
+      };
+      const warn = vi
+        .spyOn((room as unknown as { log: { warn: (...args: unknown[]) => void } }).log, 'warn')
+        .mockImplementation(() => {});
+      room.registerRpcMethod('m', async () => 'response');
+      return { room, sends, warn };
+    }
+
+    function push(room: Room, value: DataPacket['value']) {
+      room.engine.emit(
+        EngineEvent.DataPacketReceived,
+        new DataPacket({ participantIdentity: 'remote', value }),
+        Encryption_Type.NONE,
+      );
+    }
+
+    /** A version 1 request: a single `rpcRequest` packet. */
+    function pushPacketRequest(room: Room) {
+      push(room, {
+        case: 'rpcRequest',
+        value: new RpcRequest({
+          id: 'request-1',
+          method: 'm',
+          payload: 'p',
+          responseTimeoutMs: 10_000,
+          version: 1,
+        }),
+      });
+    }
+
+    /** A version 2 request: a text stream on the request topic. */
+    function pushStreamRequest(room: Room) {
+      const streamId = 'stream-1';
+      push(room, {
+        case: 'streamHeader',
+        value: new DataStream_Header({
+          streamId,
+          topic: RPC_REQUEST_DATA_STREAM_TOPIC,
+          mimeType: 'text/plain',
+          timestamp: 0n,
+          attributes: {
+            [RpcRequestAttrs.RPC_REQUEST_ID]: 'request-1',
+            [RpcRequestAttrs.RPC_REQUEST_METHOD]: 'm',
+            [RpcRequestAttrs.RPC_REQUEST_RESPONSE_TIMEOUT_MS]: '10000',
+            [RpcRequestAttrs.RPC_REQUEST_VERSION]: `${RPC_VERSION_V2}`,
+          },
+          contentHeader: { case: 'textHeader', value: new DataStream_TextHeader({}) },
+        }),
+      });
+      push(room, {
+        case: 'streamChunk',
+        value: new DataStream_Chunk({
+          streamId,
+          chunkIndex: 0n,
+          content: new TextEncoder().encode('p'),
+        }),
+      });
+      push(room, { case: 'streamTrailer', value: new DataStream_Trailer({ streamId }) });
+    }
+
+    it.each([
+      {
+        name: 'a packet request whose response goes out as a packet',
+        callerClientProtocol: CLIENT_PROTOCOL_DEFAULT,
+        pushRequest: pushPacketRequest,
+        expectedSends: ['rpcAck', 'rpcResponse'],
+        expectedWarnings: ['could not send rpc packet', 'could not send rpc packet'],
+      },
+      {
+        name: 'a packet request whose response goes out as a data stream',
+        callerClientProtocol: CLIENT_PROTOCOL_DATA_STREAM_RPC,
+        pushRequest: pushPacketRequest,
+        expectedSends: ['rpcAck', 'streamHeader'],
+        expectedWarnings: ['could not send rpc packet', 'could not handle rpc request'],
+      },
+      {
+        name: 'a data stream request',
+        callerClientProtocol: CLIENT_PROTOCOL_DATA_STREAM_RPC,
+        pushRequest: pushStreamRequest,
+        expectedSends: ['rpcAck', 'streamHeader'],
+        expectedWarnings: ['could not send rpc packet', 'could not handle rpc request'],
+      },
+    ])(
+      'logs a warning and leaves no unhandled rejection for $name',
+      async ({ callerClientProtocol, pushRequest, expectedSends, expectedWarnings }) => {
+        const { room, sends, warn } = setupRoom(callerClientProtocol);
+
+        pushRequest(room);
+        await vi.waitFor(() => expect(sends).toHaveLength(2));
+        // Drain microtasks so any unhandledRejection has a chance to fire.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(sends).toEqual(expectedSends);
+        expect(unhandled).toEqual([]);
+        expect(warn.mock.calls.map(([message]) => message)).toEqual(expectedWarnings);
+      },
+    );
+
+    it('logs a warning and leaves no unhandled rejection for an outgoing packet request', async () => {
+      const { room, sends, warn } = setupRoom(CLIENT_PROTOCOL_DEFAULT);
+
+      const settled = room.localParticipant
+        .performRpc({ destinationIdentity: 'remote', method: 'm', payload: 'p' })
+        .then(
+          () => 'resolved',
+          (e: Error) => e.message,
+        );
+      await vi.waitFor(() => expect(sends).toHaveLength(1));
+      // Drain microtasks so any unhandledRejection has a chance to fire.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(sends).toEqual(['rpcRequest']);
+      expect(unhandled).toEqual([]);
+      expect(warn.mock.calls.map(([message]) => message)).toEqual(['could not send rpc packet']);
+
+      await room.disconnect();
+      expect(await settled).toBe('Connection closed');
+    });
   });
 });
 

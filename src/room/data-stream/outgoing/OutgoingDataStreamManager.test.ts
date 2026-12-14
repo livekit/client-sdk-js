@@ -1310,4 +1310,97 @@ describe('OutgoingDataStreamManager', () => {
       expect(chunkOf(sentPackets[1]).content).toHaveLength(10_000);
     });
   });
+
+  describe('streamText when the engine closes', () => {
+    let unhandled: unknown[];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+
+    beforeEach(() => {
+      unhandled = [];
+      process.on('unhandledRejection', onUnhandled);
+    });
+
+    afterEach(() => {
+      process.off('unhandledRejection', onUnhandled);
+      vi.restoreAllMocks();
+    });
+
+    /** Drains microtasks so any unhandledRejection has a chance to fire. */
+    async function drainMicrotasks() {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    /** An engine whose trailer sends wait for `releaseTrailer` and whose `Closing` the test fires. */
+    function createClosingEngine(trailerResult: 'resolve' | 'reject') {
+      const sentPackets: DataPacket[] = [];
+      let releaseTrailer!: () => void;
+      const trailerSent = new Promise<void>((resolve, reject) => {
+        releaseTrailer = () =>
+          trailerResult === 'resolve' ? resolve() : reject(new Error('engine closed'));
+      });
+      let onClosing: (() => void) | undefined;
+      const engine = {
+        sendDataPacket: vi.fn(async (packet: DataPacket) => {
+          sentPackets.push(packet);
+          if (packet.value.case === 'streamTrailer') {
+            await trailerSent;
+          }
+        }),
+        e2eeManager: undefined,
+        once: vi.fn((_event: string, listener: () => void) => {
+          onClosing = listener;
+        }),
+        off: vi.fn(),
+      } as unknown as RTCEngine;
+      const manager = new OutgoingDataStreamManager(
+        engine,
+        log,
+        () => CLIENT_PROTOCOL_DATA_STREAM_V2,
+        () => [ClientInfo_Capability.CAP_COMPRESSION_DEFLATE_RAW],
+        () => ['bob'],
+      );
+      return { manager, engine, sentPackets, releaseTrailer, fireClosing: () => onClosing!() };
+    }
+
+    it('should send exactly one trailer when close() is called again while closing', async () => {
+      const { manager, sentPackets, releaseTrailer, fireClosing } = createClosingEngine('resolve');
+      const writer = await manager.streamText({ topic: 'my-topic' });
+      await writer.write('hello');
+
+      const firstClose = writer.close();
+      // the engine closing calls close() too
+      fireClosing();
+      const secondClose = writer.close();
+      releaseTrailer();
+
+      await expect(firstClose).resolves.toBeUndefined();
+      await expect(secondClose).resolves.toBeUndefined();
+      await drainMicrotasks();
+      expect(unhandled).toEqual([]);
+      expect(sentPackets.filter((p) => p.value.case === 'streamTrailer')).toHaveLength(1);
+    });
+
+    it('should leave no unhandled rejection when the trailer cannot be sent during Closing', async () => {
+      const { manager, engine, releaseTrailer, fireClosing } = createClosingEngine('reject');
+      const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+      const writer = await manager.streamText({ topic: 'my-topic' });
+
+      fireClosing();
+      releaseTrailer();
+      await drainMicrotasks();
+
+      expect(unhandled).toEqual([]);
+      expect(warn).toHaveBeenCalledWith(
+        'failed to close stream on engine close',
+        expect.objectContaining({ error: expect.any(Error) }),
+      );
+      // the failed close still removed the Closing listener
+      expect(engine.off).toHaveBeenCalledOnce();
+      // a close() of your own still gets the failure
+      await expect(writer.close()).rejects.toThrow('engine closed');
+    });
+  });
 });
