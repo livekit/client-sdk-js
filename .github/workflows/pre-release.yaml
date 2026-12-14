@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0 # the tags number the rc
-      - uses: livekit/verwalter@3f40b4e107e10a378283c7399ca72323b2e78e1f # v0.33.1
+      - uses: livekit/verwalter@c27cdf33dd964fcbc16c348a6ba0f351fb82ad13 # v0.34.0
         with:
           command: pre-release
           args: --target ${{ github.ref_name }}
