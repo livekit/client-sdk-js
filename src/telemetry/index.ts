@@ -5,7 +5,7 @@
  * `disableTelemetry()`, `Room.emitTelemetryEvent()`, `Room.setTelemetryAttribute()`;
  * `configureTelemetryHost()` is the one internal seam React Native wires.
  */
-import { LogLevel, LoggerNames, setLogCapture } from '../logger';
+import { LogLevel, setLogCapture } from '../logger';
 import { getBrowser } from '../utils/browserParser';
 import { version } from '../version';
 import { type DeviceState, observeBrowser } from './device';
@@ -43,7 +43,6 @@ let host: TelemetryHost = {};
 let installed = false;
 let stopDevice: (() => void) | undefined;
 
-const SDK_LOGGERS = new Set<string>(Object.values(LoggerNames));
 const MAX_LOG_BODY_BYTES = 1024;
 
 function onLog(
@@ -54,9 +53,11 @@ function onLog(
   carried?: unknown,
 ) {
   if (pipeline.disabled || level < LogLevel.warn) return;
-  // Only the SDK's own lines: a logger of the SDK's named set, or one that a Room made (it
-  // carries the Room). The public `getLogger()` gives an app loggers too, and those stay local.
-  if (carried === undefined && !SDK_LOGGERS.has(logger ?? LoggerNames.Default)) return;
+  // Only a line that a Room with telemetry wrote through its own loggers is exported: it carries
+  // the Room. A line without that stays local, whatever its logger's name. The public
+  // `getLogger()` hands an app the SDK's named loggers too, and a room without telemetry uses them,
+  // so the name does not say that the SDK wrote the text or which Room it is about.
+  if (carried === undefined) return;
   // The body is the message when it is text: the SDK's messages are fixed templates
   // (`log-messages.test.ts` keeps them so). Anything else, an error object for example, exports
   // its type name only. The local log keeps the full line.
@@ -64,17 +65,11 @@ function onLog(
     typeof message === 'string' ? clip(mask(message), MAX_LOG_BODY_BYTES) : errorType(message);
   const severity = level === LogLevel.error ? 'error' : 'warn';
   // A line is its Room's by identity only: the Room's loggers carry its scope's trace id, and
-  // only a Room in a call has a scope to find. A line from a Room that is not in a call, or with a
-  // Room-shaped context and no owner, is nobody's: dropped and counted. A line that names no
-  // Room at all is the process's.
-  const owner =
-    carried === undefined
-      ? undefined
-      : Array.from(pipeline.scopes).find((scope) => scope.traceId === carried);
-  const roomShaped = context !== undefined && ('roomID' in context || 'room' in context);
+  // only a Room in a call has a scope to find. A line from a Room that is not in a call is
+  // nobody's: dropped and counted.
+  const owner = Array.from(pipeline.scopes).find((scope) => scope.traceId === carried);
   if (owner) owner.log(severity, body, logger ?? 'livekit');
-  else if (carried !== undefined || roomShaped) pipeline.count('dropped.unattributed');
-  else pipeline.log(severity, body, logger ?? 'livekit');
+  else pipeline.count('dropped.unattributed');
 }
 
 function applyHost() {

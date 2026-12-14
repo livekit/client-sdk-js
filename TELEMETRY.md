@@ -62,10 +62,8 @@ name the ingest host in the join response.
 
 Each record goes to the project of the Room that made it, or nowhere. A capture failure is its
 Room's record, under the connection that was open at the start of the capture. The SDK drops and
-counts a failure of a capture that began before the previous connection of the Room ended. An SDK warning that names no Room is exported only while every Room in a call
-sends to one and the same project. In all other cases the SDK drops it and counts it as
-`dropped.unattributed`. Device state events and the self-report go to the project of the Room
-that connected last.
+counts a failure of a capture that began before the previous connection of the Room ended.
+Device state events and the self-report go to the project of the Room that connected last.
 
 A disconnect ends the connection for telemetry too. The Room keeps no destination, grant,
 identity or correlation attribute of it. A token refresh that arrives late changes nothing, and
@@ -78,10 +76,17 @@ A collector override (`configureTelemetryHost({ endpoint })`) is for
 local test runs. Records captured under the override go only to the override, without a token.
 Batches that were cached for a Cloud project are never sent to the override.
 
-Exported log records are the SDK's own warn and error lines. A line from a logger that is not
-the SDK's stays local, and so does every line below warn. The SDK exports only the message text,
-cut to 1024 bytes, with credentials masked: a JWT, a bearer value, the user and password of a
-URL, and a secret in a query string. The SDK never exports the structured log context.
+Exported log records are warn and error lines that a Room with telemetry wrote through its own
+loggers. Such a line carries its Room, and it goes to the project of that Room. Every other line
+stays local, and so does every line below warn. That includes a line from a module logger that
+names no Room (the data track and device manager modules, for example). It also includes a line
+from a room without telemetry. The name of a logger proves nothing: the public `getLogger()`
+gives an app the named loggers of the SDK too. The SDK drops and counts
+(`dropped.unattributed`) a line of a Room that is not in a call.
+
+The SDK exports only the message text, cut to 1024 bytes, with credentials masked: a JWT, a
+bearer value, the user and password of a URL, and a secret in a query string. The SDK never
+exports the structured log context.
 
 So a message must be a fixed template. It can fill in an SDK enum, a counter or an id that the
 server assigned. Put everything else in the context. That includes the text of an exception and

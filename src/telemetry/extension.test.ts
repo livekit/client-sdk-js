@@ -179,7 +179,7 @@ describe('telemetry extension', () => {
     expect(events).toHaveLength(4);
   });
 
-  test("a warning about the app's own data exports a fixed message; the local log keeps the detail", async () => {
+  test('a warning of a module that names no Room stays local, with its detail', async () => {
     const room = new Room(); // installs the log capture
     const marker = 'PRIVATE-marker-7f3a';
     const local: string[] = [];
@@ -190,9 +190,10 @@ describe('telemetry extension', () => {
       unpublished = new LocalDataTrack({ name: marker }, { on() {} } as never).unpublish();
     });
     await unpublished;
+    expect(local.join()).toContain('Data track is not published');
     expect(local.join()).toContain(marker);
-    const bodies = records.filter((r): r is LogRecord => r.kind === 'log').map((r) => r.body);
-    expect(bodies).toContain('Data track is not published, so unpublishing has no effect.');
+    // The line carries no Room, so nothing says whose project it is about: it is not exported.
+    expect(records.filter((r) => r.kind === 'log' && !r.eventName)).toEqual([]);
     expect(JSON.stringify(records)).not.toContain(marker);
   });
 });

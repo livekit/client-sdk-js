@@ -4,8 +4,6 @@
  * when captured and never re-routed; each project keeps its own token, pause and silence.
  */
 import {
-  ATTR_LK_LOG_LOGGER,
-  ATTR_LK_LOG_SOURCE,
   ATTR_LK_TELEMETRY_CACHE_BATCHES,
   ATTR_LK_TELEMETRY_CACHE_DELETE_ERRORS,
   ATTR_LK_TELEMETRY_CACHE_LIST_ERRORS,
@@ -28,7 +26,6 @@ import {
   ATTR_LK_TELEMETRY_UPLOADS_TIMEOUTS,
   ATTR_LK_TELEMETRY_UPLOADS_UNAUTHORIZED,
   EVENT_LK_TELEMETRY_REPORT,
-  LkLogSource,
 } from '@livekit/protocol/semconv';
 import log from '../logger';
 import { type DeviceState, cadenceFactor, changes, softHold } from './device';
@@ -263,22 +260,6 @@ export class Pipeline {
   emit(eventName: string, attributes: Attributes = {}, severity: SeverityName = 'info') {
     const withName = { ...attributes, 'otel.event.name': eventName };
     this.processRecord({ severity, eventName, body: eventName, attributes: withName });
-  }
-
-  /**
-   * An SDK warning that names no Room. It may still be about one (a module logger inside a Room's
-   * call), so it is exported only when it cannot be another project's: every Room in a call sends
-   * to one and the same project. Otherwise it is dropped and counted.
-   */
-  log(severity: 'warn' | 'error', body: string, logger: string) {
-    const hosts = new Set(Array.from(this.scopes, (scope) => scope.host));
-    const [host] = hosts;
-    if (hosts.size !== 1 || host === undefined) {
-      this.count('dropped.unattributed');
-      return;
-    }
-    const attributes = { [ATTR_LK_LOG_SOURCE]: LkLogSource.SDK, [ATTR_LK_LOG_LOGGER]: logger };
-    this.processRecord({ severity, body, attributes, host });
   }
 
   /**

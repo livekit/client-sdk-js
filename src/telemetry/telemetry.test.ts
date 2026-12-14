@@ -2,7 +2,14 @@ import { DisconnectReason, ReconnectReason } from '@livekit/protocol';
 import * as semconv from '@livekit/protocol/semconv';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { configureTelemetryHost, disableTelemetry, runtime as telemetry } from '.';
-import log, { LOG_OWNER, LogLevel, getLogger, setLogCapture, setLogLevel } from '../logger';
+import log, {
+  LOG_OWNER,
+  LogLevel,
+  LoggerNames,
+  getLogger,
+  setLogCapture,
+  setLogLevel,
+} from '../logger';
 import { setWrapperSdkInfo } from '../room/utils';
 import { version } from '../version';
 import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';
@@ -1145,7 +1152,7 @@ describe('pipeline', () => {
     installed.endpoint = undefined;
   });
 
-  test('a warning goes to the Room whose logger carried it, by identity; a Room-shaped context with no scope is dropped and counted', async () => {
+  test('a warning is exported only for the Room whose logger carried it; a line without an owner stays local, whatever its logger’s name', async () => {
     telemetry.pipeline.endpoint = undefined;
     const seen: TelemetryRecord[] = [];
     telemetry.pipeline.onBatch = (batch) => seen.push(...batch);
@@ -1183,11 +1190,18 @@ describe('pipeline', () => {
     ownedBy(cloud).warn('for the cloud room');
     ownedBy(selfHosted).warn('from the self-hosted room'); // its Room's, which has no ingest
     plain.warn('room-shaped, nobody’s', { room: '', roomID: undefined });
-    // No Room is named, and the two Rooms in a call do not share one project: nobody's.
-    plain.warn('for the process, two destinations');
     selfHosted.disconnected();
     ownedBy(selfHosted).warn('from a Room that left'); // no connection to file it under
-    plain.warn('for the process'); // every Room in a call sends to the one project
+    // One Room is in a call now, on one project. A line without an owner is still not its line:
+    // an app can take the SDK's named loggers from the public `getLogger()` …
+    getLogger(LoggerNames.Room).warn('app text for alice');
+    getLogger(LoggerNames.Default).error('app text for bob');
+    // … and a room without telemetry writes through them with a Room context and no owner.
+    getLogger(LoggerNames.Room, () => ({
+      room: 'other-room',
+      roomID: 'RM_other',
+      [LOG_OWNER]: undefined,
+    })).warn('from a room without telemetry');
     await telemetry.pipeline.flush();
     const bodies = seen.filter((r): r is LogRecord => r.kind === 'log' && !r.eventName);
     expect(bodies.find((r) => r.body === 'for the cloud room')?.attributes['session.id']).toBe(
@@ -1195,17 +1209,15 @@ describe('pipeline', () => {
     );
     expect(bodies.find((r) => r.body === 'from the self-hosted room')).toBeUndefined();
     expect(telemetry.pipeline.stats()['policy.no_ingest']).toBeGreaterThan(policy);
-    expect(bodies.find((r) => r.body?.startsWith('room-shaped'))).toBeUndefined();
-    expect(bodies.find((r) => r.body === 'for the process, two destinations')).toBeUndefined();
     expect(bodies.find((r) => r.body === 'from a Room that left')).toBeUndefined();
-    expect(telemetry.pipeline.stats()['dropped.unattributed']).toBe(before + 3);
-    expect(bodies.find((r) => r.body === 'for the process')?.attributes['session.id']).toBe(
-      telemetry.pipeline.processTraceId,
-    );
+    expect(telemetry.pipeline.stats()['dropped.unattributed']).toBe(before + 1);
+    // the only exported lines are the two that carried the Cloud Room
+    expect(bodies.map((r) => r.body)).toEqual(['visible context unchanged', 'for the cloud room']);
+    expect(JSON.stringify(seen)).not.toMatch(/alice|bob|other-room|room-shaped/);
     telemetry.pipeline.onBatch = undefined;
   });
 
-  test('a Room’s capture failure and a warning that names no Room never reach another Room’s project', async () => {
+  test('a Room’s capture failure never reaches another Room’s project', async () => {
     const calls = mockFetch([]);
     const denied = new DOMException('denied', 'NotAllowedError');
     const cloud = connectedScope(pipeline);
@@ -1217,7 +1229,6 @@ describe('pipeline', () => {
     const selfHosted = connectedScope(pipeline, 'no-token', 'ws://localhost:7880');
     grantless.captureFailed(denied, 'microphone');
     selfHosted.captureFailed(denied, 'camera');
-    pipeline.log('warn', 'a warning with no owner', 'livekit'); // three Rooms, three destinations
     cloud.captureFailed(new DOMException('gone', 'NotFoundError'), 'screen_share');
     await flushed(pipeline);
     expect(calls.length).toBeGreaterThan(0);
@@ -1226,17 +1237,10 @@ describe('pipeline', () => {
     );
     const text = (await Promise.all(calls.map(textOf))).join();
     expect(text).toContain('screen_share');
-    for (const leaked of ['microphone', 'camera', 'a warning with no owner']) {
+    for (const leaked of ['microphone', 'camera']) {
       expect(text, leaked).not.toContain(leaked);
     }
-    expect(pipeline.stats()['dropped.unattributed']).toBe(1);
     expect(pipeline.stats()['policy.no_ingest']).toBe(2);
-    // Alone in a call, the Cloud Room's project is the only one such a warning can be about.
-    grantless.disconnected();
-    selfHosted.disconnected();
-    pipeline.log('warn', 'alone in a call', 'livekit');
-    await flushed(pipeline);
-    expect(await textOf(calls[calls.length - 1])).toContain('alone in a call');
   });
 
   test('an expired or refused token opts no Room in beside a valid bearer; the longer-lived bearer stays', async () => {

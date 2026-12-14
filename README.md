@@ -356,8 +356,8 @@ setLogExtension((level: LogLevel, msg: string, context: object) => {
 
 On LiveKit Cloud, a room reports how its call went to its own project. The report has the time
 that connect, reconnect, publish and subscribe took. It also has WebRTC statistics for each
-track, the warnings and errors of the SDK, and device state such as page visibility and network
-type.
+track, the warnings and errors that the room itself logs, and device state such as page
+visibility and network type.
 
 A room collects telemetry only under these conditions:
 
