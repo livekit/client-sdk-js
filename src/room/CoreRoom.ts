@@ -1582,7 +1582,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       .on(ParticipantEvent.LocalTrackUnpublished, this.onLocalTrackUnpublished)
       .on(ParticipantEvent.ConnectionQualityChanged, this.onLocalConnectionQualityChanged)
       .on(ParticipantEvent.MediaDevicesError, this.onMediaDevicesError)
-      .on(ParticipantEvent.AudioStreamAcquired, this.startAudio)
+      .on(ParticipantEvent.AudioStreamAcquired, this.onAudioStreamAcquired)
       .on(
         ParticipantEvent.ParticipantPermissionsChanged,
         this.onLocalParticipantPermissionsChanged,
@@ -1951,7 +1951,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         .off(ParticipantEvent.LocalTrackUnpublished, this.onLocalTrackUnpublished)
         .off(ParticipantEvent.ConnectionQualityChanged, this.onLocalConnectionQualityChanged)
         .off(ParticipantEvent.MediaDevicesError, this.onMediaDevicesError)
-        .off(ParticipantEvent.AudioStreamAcquired, this.startAudio)
+        .off(ParticipantEvent.AudioStreamAcquired, this.onAudioStreamAcquired)
         .off(
           ParticipantEvent.ParticipantPermissionsChanged,
           this.onLocalParticipantPermissionsChanged,
@@ -2916,6 +2916,17 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
   private onMediaDevicesError = (e: Error, kind?: MediaDeviceKind) => {
     this.emit(RoomEvent.MediaDevicesError, e, kind);
+  };
+
+  // Playback can be refused (e.g. no user activation left on mobile); that is already reported
+  // through `AudioPlaybackStatusChanged`, so do not leak it as an unhandled rejection.
+  private onAudioStreamAcquired = () => {
+    this.startAudio().catch((error) =>
+      this.log.debug('Could not start audio after an audio stream was acquired', {
+        ...this.logContext,
+        error,
+      }),
+    );
   };
 
   private onLocalParticipantPermissionsChanged = (prevPermissions?: ParticipantPermission) => {
