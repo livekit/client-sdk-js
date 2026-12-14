@@ -180,7 +180,10 @@ export const telemetry = {
           break;
         case 'subscribed':
           subscribedOnce.add(event.publication);
-          scope.subscribed(spanTrack(event.publication, event.participant));
+          scope.subscribed(
+            spanTrack(event.publication, event.participant),
+            event.publication.track?.mediaStreamTrack.id,
+          );
           break;
         case 'subscriptionStatus':
           // A manual `setSubscribed(true)` is an intent; `setSubscribed(false)` before media ends it.

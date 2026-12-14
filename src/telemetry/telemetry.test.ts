@@ -1551,105 +1551,194 @@ describe('pipeline', () => {
     expect(second.events[1].timeMs - second.startMs).toBe(50);
   });
 
-  test('after an earlier attachment of a track, only growth past the first reading of the new attachment is first media', async () => {
+  test.each([
+    ['with no media track id', undefined],
+    ['with the same media track id again', 'media'],
+  ])(
+    'after an earlier attachment %s, only growth past the first reading of the new attachment is first media',
+    async (_, media) => {
+      const records: TelemetryRecord[] = [];
+      pipeline.onBatch = (batch) => records.push(...batch);
+      mockFetch([]);
+      const scope = connectedScope(pipeline);
+      const track = { sid: 'TR_1', kind: 'video' as const };
+      const tracks = new Map([['media', { ...track, direction: 'inbound' as const }]]);
+      const state = scope as unknown as {
+        windows: Map<string, unknown>;
+        layers: Map<string, Map<string, unknown>>;
+        seen: Set<string>;
+      };
+      /** One stats read. Answers how many subscribes got their first media so far. */
+      const read = async (...streams: Array<[ssrc: number, bytes: number]>) => {
+        const report = new Map(
+          streams.map(([ssrc, bytesReceived]) => [
+            `in${ssrc}`,
+            { id: `in${ssrc}`, type: 'inbound-rtp', trackIdentifier: 'media', ssrc, bytesReceived },
+          ]),
+        ) as unknown as RTCStatsReport;
+        scope.recordPeerStats(report, tracks);
+        await pipeline.flush();
+        const spans = records.filter(
+          (r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe',
+        );
+        expect(spans.every((span) => span.events.at(-1)?.name === 'first_media')).toBe(true);
+        return spans.length;
+      };
+      const history = () => Array.from(state.layers.get('TR_1:inbound')?.keys() ?? []);
+      scope.subscribed(track, media);
+      expect(await read([1, 900])).toBe(1); // a track's first attachment: its first bytes count at once
+
+      // 1. The old receiver got more bytes after the last read, then the track was attached again
+      // with no read in between. Its final total is the baseline, not media.
+      scope.trackEnded('TR_1');
+      scope.subscribed(track, media);
+      expect(state.windows.size).toBe(0);
+      expect(await read([1, 1500])).toBe(1);
+      expect(await read([1, 1500])).toBe(1);
+      expect(history()).toEqual([]); // no history
+      expect(state.windows.size).toBe(0); // and no stats window
+      expect(await read([1, 1500], [2, 0])).toBe(1); // the new receiver appears, without media
+      expect(await read([1, 1500], [2, 400])).toBe(2); // its first media
+      expect(history()).toEqual(['2']); // only its own layer
+
+      // 2. The next receiver has the same layer key and a new counter. The old total of 400 does
+      // not hide its media.
+      scope.trackEnded('TR_1');
+      scope.subscribed(track, media);
+      expect(await read([2, 50])).toBe(2);
+      expect(await read([2, 120])).toBe(3);
+
+      // 3. Two attachments under one intent. The removal of the first lands with the intent still
+      // open, and its receiver got bytes after the read. The second attachment starts again.
+      scope.subscribeStarted(track);
+      scope.trackEnded('TR_1', true);
+      scope.subscribed(track, media);
+      expect(await read([2, 300])).toBe(3);
+      scope.trackEnded('TR_1', true);
+      scope.subscribed(track, media);
+      expect(await read([2, 700])).toBe(3); // above the baseline of the first attachment, still not media
+      expect(await read([2, 700], [3, 10])).toBe(3);
+      expect(await read([2, 700], [3, 90])).toBe(4);
+
+      // 4. A read that began before the attachment says nothing about it, baseline included.
+      scope.trackEnded('TR_1');
+      const before = scope.readStarted();
+      scope.subscribed(track, media);
+      scope.recordPeerStats(
+        new Map([
+          [
+            'in3',
+            { id: 'in3', type: 'inbound-rtp', trackIdentifier: 'media', ssrc: 3, bytesReceived: 5 },
+          ],
+        ]) as unknown as RTCStatsReport,
+        tracks,
+        before,
+      );
+      expect(await read([3, 200])).toBe(4); // the baseline is this reading, not the stale 5
+      expect(await read([3, 260])).toBe(5);
+
+      // 5. The report lists the old receiver once more, then the new receiver has the same layer
+      // key with a new counter. The baseline follows the counter down, so the old total hides no media.
+      scope.trackEnded('TR_1');
+      scope.subscribed(track, media);
+      expect(await read([3, 900])).toBe(5);
+      expect(await read([3, 20])).toBe(5);
+      expect(await read([3, 80])).toBe(6);
+
+      // 6. A new connection has new receivers: nothing of the old ones is remembered.
+      expect(Array.from(state.seen)).toEqual(['TR_1', `TR_1${media ?? '?'}`]);
+      scope.disconnected();
+      expect(state.seen.size).toBe(0);
+      scope.setServer(CLOUD, granted());
+      scope.subscribed(track, media);
+      expect(await read([3, 80])).toBe(7);
+      // 7. The same for a connect that starts with no disconnect before it.
+      scope.connectStarted(CLOUD, granted());
+      expect(state.seen.size).toBe(0);
+      scope.disconnected();
+      await pipeline.flush(); // the upload that the disconnect started ends inside this test
+    },
+  );
+
+  test('a new media track of a publication counts its first bytes at once; a reused or unknown one takes a baseline', async () => {
     const records: TelemetryRecord[] = [];
     pipeline.onBatch = (batch) => records.push(...batch);
     mockFetch([]);
     const scope = connectedScope(pipeline);
     const track = { sid: 'TR_1', kind: 'video' as const };
-    const tracks = new Map([['media', { ...track, direction: 'inbound' as const }]]);
-    const state = scope as unknown as {
-      windows: Map<string, unknown>;
-      layers: Map<string, Map<string, unknown>>;
-      seen: Set<string>;
-    };
-    /** One stats read. Answers how many subscribes got their first media so far. */
-    const read = async (...streams: Array<[ssrc: number, bytes: number]>) => {
-      const report = new Map(
-        streams.map(([ssrc, bytesReceived]) => [
+    type Stream = [media: string | undefined, ssrc: number, bytes: number];
+    const report = (streams: Stream[]) =>
+      new Map(
+        streams.map(([trackIdentifier, ssrc, bytesReceived]) => [
           `in${ssrc}`,
-          { id: `in${ssrc}`, type: 'inbound-rtp', trackIdentifier: 'media', ssrc, bytesReceived },
+          { id: `in${ssrc}`, type: 'inbound-rtp', trackIdentifier, ssrc, bytesReceived },
         ]),
       ) as unknown as RTCStatsReport;
-      scope.recordPeerStats(report, tracks);
+    /** The Room's tracks at the start of a read: the publication under its current media track id. */
+    const tracksOf = (media?: string) =>
+      new Map([[media as string, { ...track, direction: 'inbound' as const }]]);
+    const ended = () =>
+      records.filter((r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe');
+    /** One stats read. Answers how many subscribes got their first media so far. */
+    const read = async (media: string | undefined, ...streams: Stream[]) => {
+      scope.recordPeerStats(report(streams), tracksOf(media));
       await pipeline.flush();
-      const spans = records.filter(
-        (r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe',
-      );
-      expect(spans.every((span) => span.events.at(-1)?.name === 'first_media')).toBe(true);
-      return spans.length;
+      expect(ended().every((span) => span.attributes['lk.outcome'] === 'ok')).toBe(true);
+      return ended().length;
     };
-    const history = () => Array.from(state.layers.get('TR_1:inbound')?.keys() ?? []);
-    scope.subscribed(track);
-    expect(await read([1, 900])).toBe(1); // a track's first attachment: its first bytes count at once
+    scope.subscribed(track, 'A');
+    expect(await read('A', ['A', 1, 900])).toBe(1);
 
-    // 1. The old receiver got more bytes after the last read, then the track was attached again
-    // with no read in between. Its final total is the baseline, not media.
+    // 1. Same publication, a new media track. It got bytes before its first read and is silent
+    // after that. The old receiver is still in the report, with more bytes than at its last read.
     scope.trackEnded('TR_1');
-    scope.subscribed(track);
-    expect(state.windows.size).toBe(0);
-    expect(await read([1, 1500])).toBe(1);
-    expect(await read([1, 1500])).toBe(1);
-    expect(history()).toEqual([]); // no history
-    expect(state.windows.size).toBe(0); // and no stats window
-    expect(await read([1, 1500], [2, 0])).toBe(1); // the new receiver appears, without media
-    expect(await read([1, 1500], [2, 400])).toBe(2); // its first media
-    expect(history()).toEqual(['2']); // only its own layer
+    scope.subscribed(track, 'B');
+    expect(await read('B', ['A', 1, 5000], ['B', 2, 400])).toBe(2); // at once, with no second reading
+    expect(await read('B', ['A', 1, 5000], ['B', 2, 400])).toBe(2);
+    vi.advanceTimersByTime(31_000); // past the subscribe timeout: nothing is left to time out
+    await pipeline.flush();
+    expect(ended()).toHaveLength(2);
 
-    // 2. The next receiver has the same layer key and a new counter. The old total of 400 does
-    // not hide its media.
-    scope.trackEnded('TR_1');
-    scope.subscribed(track);
-    expect(await read([2, 50])).toBe(2);
-    expect(await read([2, 120])).toBe(3);
-
-    // 3. Two attachments under one intent. The removal of the first lands with the intent still
-    // open, and its receiver got bytes after the read. The second attachment starts again.
-    scope.subscribeStarted(track);
-    scope.trackEnded('TR_1', true);
-    scope.subscribed(track);
-    expect(await read([2, 300])).toBe(3);
-    scope.trackEnded('TR_1', true);
-    scope.subscribed(track);
-    expect(await read([2, 700])).toBe(3); // above the baseline of the first attachment, still not media
-    expect(await read([2, 700], [3, 10])).toBe(3);
-    expect(await read([2, 700], [3, 90])).toBe(4);
-
-    // 4. A read that began before the attachment says nothing about it, baseline included.
+    // 2. A read that began before the attachment still says nothing, new media track or not. It
+    // matched the publication under the media track of its own time.
     scope.trackEnded('TR_1');
     const before = scope.readStarted();
-    scope.subscribed(track);
-    scope.recordPeerStats(
-      new Map([
-        [
-          'in3',
-          { id: 'in3', type: 'inbound-rtp', trackIdentifier: 'media', ssrc: 3, bytesReceived: 5 },
-        ],
-      ]) as unknown as RTCStatsReport,
-      tracks,
-      before,
-    );
-    expect(await read([3, 200])).toBe(4); // the baseline is this reading, not the stale 5
-    expect(await read([3, 260])).toBe(5);
+    scope.subscribed(track, 'C');
+    scope.recordPeerStats(report([['B', 2, 400]]), tracksOf('B'), before);
+    await pipeline.flush();
+    expect(ended()).toHaveLength(2);
+    expect(await read('C', ['B', 2, 400], ['C', 3, 0])).toBe(2); // the new receiver, without media
+    expect(await read('C', ['B', 2, 400], ['C', 3, 70])).toBe(3);
 
-    // 5. The report lists the old receiver once more, then the new receiver has the same layer
-    // key with a new counter. The baseline follows the counter down, so the old total hides no media.
+    // 3. A media track id that this publication had before: its earlier receiver can be in the
+    // report under the same id. The first reading is the baseline.
+    scope.trackEnded('TR_1');
+    scope.subscribed(track, 'B');
+    expect(await read('B', ['B', 2, 700])).toBe(3);
+    expect(await read('B', ['B', 2, 700])).toBe(3);
+    expect(await read('B', ['B', 2, 800])).toBe(4);
+
+    // 4. An attachment with no media track id, after attachments with one: a baseline.
     scope.trackEnded('TR_1');
     scope.subscribed(track);
-    expect(await read([3, 900])).toBe(5);
-    expect(await read([3, 20])).toBe(5);
-    expect(await read([3, 80])).toBe(6);
+    expect(await read(undefined, [undefined, 4, 10])).toBe(4);
+    expect(await read(undefined, [undefined, 4, 20])).toBe(5);
 
-    // 6. A new connection has new receivers: nothing of the old ones is remembered.
-    expect(Array.from(state.seen)).toEqual(['TR_1']);
-    scope.disconnected();
-    expect(state.seen.size).toBe(0);
-    scope.setServer(CLOUD, granted());
-    scope.subscribed(track);
-    expect(await read([3, 80])).toBe(7);
-    // 7. The same for a connect that starts with no disconnect before it.
-    scope.connectStarted(CLOUD, granted());
-    expect(state.seen.size).toBe(0);
+    // 5. A new id after an attachment with no id: the unknown one can be the same track. A baseline.
+    scope.trackEnded('TR_1');
+    scope.subscribed(track, 'D');
+    expect(await read('D', ['D', 5, 300])).toBe(5);
+    expect(await read('D', ['D', 5, 301])).toBe(6);
+
+    // 6. Another publication with a media track id that TR_1 had: its own first attachment.
+    const other = { sid: 'TR_2', kind: 'video' as const };
+    scope.subscribed(other, 'B');
+    scope.recordPeerStats(
+      report([['B', 6, 40]]),
+      new Map([['B', { ...other, direction: 'inbound' as const }]]),
+    );
+    await pipeline.flush();
+    expect(ended()).toHaveLength(7);
     scope.disconnected();
     await pipeline.flush(); // the upload that the disconnect started ends inside this test
   });
@@ -1904,8 +1993,9 @@ describe('pipeline', () => {
     for (let i = 0; i < 4; i += 1) failed.emit(`custom.e${i}`);
     failed.connectEnded('error', 'ConnectionError');
     const own = () => calls.filter((_, i) => texts[i].includes('custom.e'));
+    const ticks = uploadTimer();
     for (const expected of [1, 2]) {
-      await pipeline.flush(true);
+      await ticks();
       // The split failed: the parent is whole, still pinned, and nothing was dropped.
       expect(attempts).toBe(expected);
       expect(own()).toHaveLength(expected);
@@ -1915,10 +2005,9 @@ describe('pipeline', () => {
       ).toEqual([[4, true]]);
       expect(pipeline.stats()['dropped.oversized']).toBeUndefined();
       await pipeline.flush(true);
-      expect(own()).toHaveLength(expected); // not sent again before its wait ends
-      vi.advanceTimersByTime(60_000); // past the wait, inside the life of the token
+      expect(own()).toHaveLength(expected); // not sent again before the next pass of the upload timer
     }
-    for (let i = 0; i < 3; i += 1) await pipeline.flush(true);
+    await ticks();
     expect(own()).toHaveLength(5); // the whole batch three times, then its two halves
     expect(own().every((call) => call.headers.Authorization === `Bearer ${token}`)).toBe(true);
     const halves = texts.filter((text) => text.includes('custom.e')).slice(3);
@@ -1928,7 +2017,7 @@ describe('pipeline', () => {
   });
 
   /** A collector that answers 413 to the batch with all of `custom.e0` … `custom.e3`, and 200 to the rest. */
-  const tooLargeWhole = () => {
+  const tooLargeWhole = (answerMs = 0) => {
     const calls: Call[] = [];
     const texts: string[] = [];
     vi.stubGlobal(
@@ -1940,6 +2029,7 @@ describe('pipeline', () => {
         calls.push(call);
         texts.push(text);
         const whole = text.includes('custom.e0') && text.includes('custom.e3');
+        vi.advanceTimersByTime(answerMs); // the time that the collector takes for its answer
         return new Response('', { status: whole ? 413 : 200 });
       }),
     );
@@ -1952,13 +2042,22 @@ describe('pipeline', () => {
       .pending()
       .map(parseBatchId)
       .map((meta) => [meta?.kind, meta?.records, meta?.pinned]);
-  const scarce = () => (pipeline as unknown as { scarce: Map<string, unknown> }).scarce;
-  /** The upload timer fires `times` times, and each pass that it began ends. */
-  const ticks = async (times = 1) => {
-    for (let i = 0; i < times; i += 1) {
-      vi.advanceTimersByTime(FLUSH_INTERVAL_MS);
-      await pipeline.flush();
-    }
+  const scarce = () => (pipeline as unknown as { scarce: Set<string> }).scarce;
+  /**
+   * Starts the upload timer. The answer runs the next `times` passes of that timer, each at the
+   * exact time of the timer, and waits for them.
+   */
+  const uploadTimer = () => {
+    pipeline.start();
+    const from = Date.now();
+    let pass = 0;
+    return async (times = 1) => {
+      for (let i = 0; i < times; i += 1) {
+        pass += 1;
+        vi.advanceTimersByTime(Math.max(0, from + pass * FLUSH_INTERVAL_MS - Date.now()));
+        await pipeline.flush();
+      }
+    };
   };
 
   test.each([
@@ -1984,7 +2083,7 @@ describe('pipeline', () => {
         (pipeline as unknown as { projects: Map<string, { pausedUntil: number }> }).projects
           .values()
           .next().value!;
-      pipeline.start();
+      const ticks = uploadTimer();
       await ticks();
       // The parent got its 413 and stays whole. The batch behind it went out in the same pass,
       // because the project is not paused: the shortage is local.
@@ -1998,9 +2097,9 @@ describe('pipeline', () => {
       await pipeline.flush();
       vi.advanceTimersByTime(59_000);
       await pipeline.flush(true);
-      expect(own()).toHaveLength(1); // the parent waits 60 s, also in a forced pass
+      expect(own()).toHaveLength(1); // the parent waits for the upload timer, also in a forced pass
       // Now there is room: the parent is asked once more, splits, and both halves go out.
-      await ticks(2);
+      await ticks();
       expect(own()).toHaveLength(4);
       expect(own().every((call) => call.headers.Authorization === `Bearer ${token}`)).toBe(true);
       const halves = texts.filter((text) => text.includes('custom.e')).slice(2);
@@ -2021,14 +2120,14 @@ describe('pipeline', () => {
     scope.connectStarted(CLOUD, granted({ jti: 'alone' })); // the token lives 600 s
     for (let i = 0; i < 4; i += 1) scope.emit(`custom.e${i}`);
     scope.connectEnded('error', 'ConnectionError');
-    pipeline.start();
+    const ticks = uploadTimer();
     await ticks();
     expect(own()).toHaveLength(1);
     expect(stored()).toEqual([['logs', 4, true]]); // the parent is alone in the store now
     const timers = vi.getTimerCount();
     expect(timers).toBe(1); // the upload timer
-    // Passes that something else asks for, forced or not, do not ask again inside the wait, and
-    // nothing arms a timer for the parent.
+    // Passes that something else asks for, forced or not, do not ask again before the next pass
+    // of the upload timer, and nothing arms a timer for the parent.
     for (let i = 0; i < 3; i += 1) await pipeline.flush(i > 0);
     vi.advanceTimersByTime(59_000);
     await pipeline.flush(true);
@@ -2047,6 +2146,28 @@ describe('pipeline', () => {
     expect(own()).toHaveLength(last);
     expect(scarce().size).toBe(0);
     expect(vi.getTimerCount()).toBe(timers);
+    pipeline.stop();
+  });
+
+  test('a failed join’s batch whose 413 took its time is asked again at the next upload pass, before its token ends', async () => {
+    const { own } = tooLargeWhole(5_000); // every answer of the collector takes 5 s
+    pipeline.storage = new MemoryStorage(1 << 20, 2); // full, as in the test above
+    // The token ends 150 s from now: after the second pass of the upload timer, before the third.
+    const exp = Math.floor(Date.now() / 1000) + 150;
+    const token = jwt({ exp, observability: { write: true }, jti: 'short' });
+    const scope = new TelemetryScope(pipeline);
+    scope.connectStarted(CLOUD, token);
+    for (let i = 0; i < 4; i += 1) scope.emit(`custom.e${i}`);
+    scope.connectEnded('error', 'ConnectionError');
+    const ticks = uploadTimer();
+    await ticks(); // at 60 s: the 413 lands at 65 s, and the batch behind the parent frees a slot
+    expect(own()).toHaveLength(1);
+    expect(stored()).toEqual([['logs', 4, true]]);
+    await ticks(); // at 120 s: a wait of 60 s from the answer would skip this pass
+    expect(own()).toHaveLength(4); // the parent once more, then both halves
+    expect(own().every((call) => call.headers.Authorization === `Bearer ${token}`)).toBe(true);
+    expect(stored()).toEqual([]);
+    expect(pipeline.stats()['dropped.unattributed']).toBeUndefined();
     pipeline.stop();
   });
 

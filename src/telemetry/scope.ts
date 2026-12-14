@@ -87,7 +87,7 @@ export interface SpanTrack {
 const SUBSCRIBE_TIMEOUT_MS = 30_000;
 /** A layer with no reading for this long is retired, so the per-track state follows what is active. */
 const LAYER_IDLE_MS = 180_000;
-/** The tracks of one connection that a Room remembers as attached before. */
+/** The attachments of one connection that a Room remembers: an entry per track and per media track of it. */
 const MAX_SEEN = 1024;
 /** A published track is polled every second for its first reading, for this long at most (the core's bound). */
 const UNREAD_TIMEOUT_MS = 30_000;
@@ -289,7 +289,10 @@ export class TelemetryScope {
   /** Counts the stats reads that began: the logical clock that orders a read and a track's attachment. */
   private reads = 0;
 
-  /** The sids of the tracks that were attached in this connection. Each can still show an earlier receiver. */
+  /**
+   * What was attached in this connection: each track sid, and each sid with the id of a media
+   * track of it (`?` for an attachment with no id).
+   */
   private seen = new Set<string>();
 
   /** When the previous connection of this Room ended (`performance.now()`): what began before that is not this connection's. */
@@ -322,8 +325,8 @@ export class TelemetryScope {
   /**
    * `attached`: the count of stats reads that began before the track was attached. Only a later
    * read can show this subscription's receiver.
-   * `base`: only after an earlier attachment of the track. The bytes of each layer at its first
-   * reading after this attachment.
+   * `base`: only when an earlier receiver of the track can be in a report. The bytes of each
+   * layer at its first reading after this attachment.
    */
   private pending = new Map<
     string,
@@ -713,16 +716,24 @@ export class TelemetryScope {
     this.onWake?.();
   }
 
-  subscribed(track: SpanTrack) {
+  /** `media`: the id of the attached `MediaStreamTrack`, the key that matches a stats entry to the track. */
+  subscribed(track: SpanTrack, media?: string) {
     this.subscribeStarted(track);
-    const pending = this.pending.get(track.sid);
+    const { sid } = track;
+    const pending = this.pending.get(sid);
     if (!pending) return;
     pending.span.step(CHECKPOINT_SUBSCRIBED);
     pending.attached = this.reads;
-    pending.base = this.seen.has(track.sid) ? new Map() : undefined;
-    this.seen.add(track.sid);
-    // ponytail: a fixed bound, the first track goes first. It is then a new track again.
-    if (this.seen.size > MAX_SEEN) this.seen.delete(this.seen.values().next().value!);
+    // A media track that is new for the publication cannot show an earlier receiver, because a
+    // stats entry names its media track. Its first bytes count at once. The same id again, an
+    // attachment with no id, and any attachment after one with no id can show the earlier
+    // receiver: each takes a baseline.
+    const again =
+      this.seen.has(sid) && (!media || this.seen.has(sid + media) || this.seen.has(`${sid}?`));
+    pending.base = again ? new Map() : undefined;
+    this.seen.add(sid).add(sid + (media || '?'));
+    // ponytail: a fixed bound, the first entry goes first. Its track is then a new track again.
+    while (this.seen.size > MAX_SEEN) this.seen.delete(this.seen.values().next().value!);
   }
 
   subscribeFailed(sid: string, error: string) {
@@ -793,11 +804,11 @@ export class TelemetryScope {
         // read, not at its answer. Anything else shows the earlier subscription's receiver, and
         // it changes nothing: no history, no window, no first media.
         if (pending.attached === undefined || read <= pending.attached) continue;
-        // After an earlier attachment of the track, a report can still list the earlier receiver,
-        // with every byte that it got up to its end. No total tells the two receivers apart. So
-        // each layer gets a baseline at its first reading after the attachment, and only growth
-        // past that baseline is this subscription's media. A total below the baseline is a new
-        // counter, and it becomes the baseline.
+        // After an earlier attachment with the same media track id, a report can still list the
+        // earlier receiver, with every byte that it got up to its end. No total tells the two
+        // receivers apart. So each layer gets a baseline at its first reading after the
+        // attachment, and only growth past that baseline is this subscription's media. A total
+        // below the baseline is a new counter, and it becomes the baseline.
         for (const [layer, { counters }] of pending.base ? Array.from(layers) : []) {
           const bytes = counters[ATTR_LK_RTC_BYTES] ?? 0;
           if (bytes > (pending.base!.get(layer) ?? Infinity)) continue;
