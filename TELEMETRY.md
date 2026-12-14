@@ -52,7 +52,7 @@ more. The answer to one join attempt releases the records of that attempt only. 
 that presents the same token, to the same host or to another one, keeps its own records. A cached
 batch of this kind has an upper-case kind letter in its id. A process that does not hold the
 token of such a batch deletes it. A batch that is too large splits, and both halves keep the
-token. If the store has no room for the halves right now, the batch stays whole with its token. Only that batch waits, until the next pass of the upload timer. The batches behind it still go out, and that makes room.
+token. If the store has no room for the halves right now, the batch stays whole with its token. Only that batch waits, until the next pass of the upload timer starts. The batches behind it still go out, and that makes room.
 The project is not paused, because the shortage is local. A 401 for such a batch deletes that batch only. It does not refuse the token at another
 host.
 
@@ -114,8 +114,8 @@ checked value is the exported value. A unit test reads
 
 A subscribe ends with its first media only on a reading of its own subscription. The read began
 after the track was attached, and the bytes grew past the totals of an earlier receiver. The SDK
-numbers each `getStats()` call at its start. A call that began before the attachment changes
-nothing, however late its answer lands. A track can be attached more than once in one connection. A stats entry names its media track, so a new `MediaStreamTrack` id cannot show the earlier receiver. Its first bytes count at once, like the bytes of a first attachment. An attachment with a media track id that the publication had before is different, and so is an attachment with no id. A report can then still show the earlier receiver, with every byte that it got up to its end. So such an attachment takes a baseline for each layer at its first reading. Only growth past that baseline is its first media. That costs one stats read, about one second. Room name
+numbers each `getStats()` call at its start, and takes the list of the Room's tracks at the same moment. A call that began before the attachment changes
+nothing, however late its answer lands. A stats entry that names no media track is counted for no track. A track can be attached more than once in one connection. A stats entry names its media track, so a new `MediaStreamTrack` id cannot show the earlier receiver. Its first bytes count at once, like the bytes of a first attachment. An attachment with a media track id that the publication had before is different, and so is an attachment with no id. A report can then still show the earlier receiver, with every byte that it got up to its end. So such an attachment takes a baseline for each layer at its first reading. Only growth past that baseline is its first media. That costs one stats read, about one second. Room name
 and participant identity travel in `lk.pii.*` attributes, so that a backend can drop or redact
 them as a group.
 

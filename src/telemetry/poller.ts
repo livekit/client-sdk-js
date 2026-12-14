@@ -72,9 +72,9 @@ export class StatsPoller {
     this.deadline = Number.POSITIVE_INFINITY;
     if (!this.running || this.pipeline.disabled) return;
     this.reading = true;
-    // One poll belongs to one connection: its peers, its track map, its generation. The gate runs
-    // before every read and after every answer, so neither an old answer nor an old peer's next
-    // read lands under a later connection, and no `getStats()` follows `disableTelemetry()`.
+    // One poll belongs to one connection: its peers, its generation. The gate runs before every
+    // read and after every answer, so neither an old answer nor an old peer's next read lands
+    // under a later connection, and no `getStats()` follows `disableTelemetry()`.
     const { generation } = this;
     const { connection } = this.scope; // a connect accepted meanwhile ends this poll too
     const current = () =>
@@ -83,11 +83,14 @@ export class StatsPoller {
       this.running &&
       !this.pipeline.disabled;
     try {
-      const tracks = this.source.tracks();
       for (const peer of this.source.peers()) {
         if (!current()) break;
         let report: RTCStatsReport | undefined;
         let timeout: ReturnType<typeof setTimeout> | undefined;
+        // The track map and the number of the read are of one moment, the start of this peer's
+        // read. A track that is attached while an earlier peer answers is read under its new
+        // media track, and a track that is attached during this read is not read at all.
+        const tracks = this.source.tracks();
         const read = this.scope.readStarted();
         try {
           const pending = peer?.getStats();

@@ -103,7 +103,8 @@ export function peerSamples(
     const trackId = outbound
       ? (stats.get(stat.mediaSourceId)?.trackIdentifier ?? stat.trackIdentifier)
       : stat.trackIdentifier;
-    const ref = tracks.get(trackId);
+    // An entry that names no media track belongs to no publication, whatever the map holds.
+    const ref = trackId && tracks.get(trackId);
     if (!ref || (ref.direction === 'outbound') !== outbound) continue;
     let entry = out.get(ref.sid);
     if (!entry) {

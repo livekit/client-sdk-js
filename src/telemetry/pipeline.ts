@@ -186,6 +186,9 @@ export class Pipeline {
    */
   private scarce = new Set<string>();
 
+  /** Set by the upload timer: the next pass that starts asks the batches of `scarce` again. */
+  private due = false;
+
   /** The upload pass that `wake()` asked for and that did not run yet. */
   private waking?: ReturnType<typeof setTimeout>;
 
@@ -245,7 +248,7 @@ export class Pipeline {
   }
 
   private tick() {
-    this.scarce.clear();
+    this.due = true;
     this.allowance = MAX_BATCHES_PER_UPLOAD;
     this.applyCadence();
     this.flush().catch(() => {});
@@ -568,6 +571,10 @@ export class Pipeline {
   }
 
   private async pass(force: boolean): Promise<void> {
+    // At the start of the pass and not in the timer callback. A 413 that is still out when the
+    // timer fires puts its batch in the set after the callback, and this pass runs after it.
+    if (this.due) this.scarce.clear();
+    this.due = false;
     if (force) this.reportDue = true;
     this.persist(force);
     let budget = force || !this.inCall() ? Number.POSITIVE_INFINITY : this.allowance;
