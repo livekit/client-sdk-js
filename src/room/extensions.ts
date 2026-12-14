@@ -100,7 +100,7 @@ export type RoomDiagnostic =
   | { type: 'trackPublished'; trackSid: string }
   | { type: 'publishStarted'; publish: object; kind: string; source?: Track.Source }
   | { type: 'publishEnded'; publish: object; publication?: TrackPublication; error?: unknown }
-  /** `startedAt`: when the capture began (`Date.now()`). A permission prompt can outlive a connection. */
+  /** `startedAt`: when the capture began (`performance.now()`). A permission prompt can outlive a connection. */
   | { type: 'captureFailed'; source: Track.Source; error: unknown; startedAt?: number }
   /** The room left connected for good; `reason` is absent when the engine gave up reconnecting. */
   | { type: 'disconnected'; reason?: DisconnectReason };

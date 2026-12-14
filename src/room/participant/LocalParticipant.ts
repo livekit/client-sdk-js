@@ -554,7 +554,7 @@ export class LocalParticipant extends Participant {
         this.pendingPublishing.add(source);
         let prepared: PreparedPublicationState | undefined;
         let settleReservation: ((error: unknown) => unknown) | undefined;
-        const startedAt = Date.now();
+        const startedAt = performance.now();
         try {
           switch (source) {
             case Track.Source.Camera:

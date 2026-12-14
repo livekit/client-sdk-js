@@ -39,7 +39,7 @@ import {
   rejectedRecords,
   unref,
 } from './otlp';
-import { type Owner, type TelemetryScope, scheduled } from './scope';
+import { type Owner, type Pin, type TelemetryScope, scheduled } from './scope';
 import {
   type BatchMeta,
   MemoryStorage,
@@ -159,10 +159,11 @@ export class Pipeline {
 
   /**
    * `owner` is the trace id of the record's Room, never the Room: a queued record retains nothing.
-   * `pin`: the join token of a connection that the server did not accept yet. The record waits
-   * for that answer, and goes out under that token only when the join never gets one.
+   * `pin`: the join attempt that made the record, while the server did not accept that join yet.
+   * The record waits for the answer, and goes out under the token of that join only when the
+   * join never gets one.
    */
-  private queue: Array<{ record: TelemetryRecord; owner?: string; pin?: string }> = [];
+  private queue: Array<{ record: TelemetryRecord; owner?: string; pin?: Pin }> = [];
 
   /** Cached batch → the only token it may go out under (a join that the server never accepted). */
   private pinned = new Map<string, string>();
@@ -271,15 +272,14 @@ export class Pipeline {
    */
   record(record: TelemetryRecord, scope?: TelemetryScope, exempt = false, owner?: Owner) {
     if (this.disabled) return;
-    if (owner?.collects === false) {
+    // A Room without ingest, or a join that ended without the server's answer, collects nothing.
+    if (owner?.collects === false || owner?.pin?.accepted === false) {
       this.count('policy.no_ingest');
       return;
     }
     if (!exempt && !this.floodOk()) return;
     record.host ??= owner ? owner.host : this.latestHost;
-    // The collector override takes no token, so nothing is pinned under it.
-    const pin = this.endpoint === undefined ? owner?.pin : undefined;
-    this.queue.push({ record, owner: scope?.traceId, pin });
+    this.queue.push({ record, owner: scope?.traceId, pin: owner?.pin });
     const overflow = this.queue.length - MAX_QUEUE;
     if (overflow > 0) {
       this.queue.splice(0, overflow);
@@ -334,16 +334,16 @@ export class Pipeline {
    * ingest: a server that is not LiveKit Cloud, or a Room without a usable grant of its own.
    * `eligible`: this connection of the Room already had one. A token opts a Room in only when it
    * carries the grant, is not expired and was not refused; another Room's token on the same
-   * project never does. `confirmed`: the server accepted the token (the join answered) or issued
-   * it (a refresh). A token's claims are unverified text until then: it opts its own Room in, so
-   * that a failed join is reported, but it never becomes the project's bearer.
+   * project never does. `pin`: the join attempt that presents the token, while the server did not
+   * accept it. A token's claims are unverified text until then: it opts its own Room in, so that
+   * a failed join is reported, but it never becomes the project's bearer.
    */
   setServer(
     serverUrl: string,
     token: string,
     scope?: TelemetryScope,
     eligible = false,
-    confirmed = true,
+    pin?: Pin,
   ): string | undefined {
     if (this.disabled) return undefined; // no credential is taken after the opt-out
     if (this.endpoint !== undefined) {
@@ -367,7 +367,7 @@ export class Pipeline {
     const claims = readToken(token);
     const usable = claims.granted && !claims.expired && !this.refused(token);
     project.granted = project.granted || usable;
-    if (usable && confirmed) {
+    if (usable && !pin) {
       // One bearer per project. A token that would only end sooner than the one in use does not
       // replace it: a second Room's short-lived token must not cut the first Room's uploads off.
       // A 404 silences the project until a different usable token: the engine re-emits its
@@ -388,7 +388,7 @@ export class Pipeline {
       this.adopt(scope, undefined);
       return undefined;
     }
-    this.adopt(scope, host, confirmed ? undefined : token);
+    this.adopt(scope, host, pin);
     this.wake();
     return host;
   }
@@ -397,10 +397,10 @@ export class Pipeline {
    * A Room's records captured before it had a server are resolved by its first one (SPEC): a Cloud
    * project takes them, a self-hosted server has no ingest so they are dropped and counted now —
    * nothing unassigned outlives the first resolution. Process records take the latest project.
-   * `pin`: the join token while the server did not accept it. The Room's records take it with the
-   * project, and such a join names no project for the process.
+   * `pin`: the join attempt while the server did not accept it. The Room's records take it with
+   * the project, and such a join names no project for the process.
    */
-  private adopt(scope: TelemetryScope | undefined, host: string | undefined, pin?: string) {
+  private adopt(scope: TelemetryScope | undefined, host: string | undefined, pin?: Pin) {
     if (host !== undefined && !pin) this.latestHost = host;
     this.queue = this.queue.filter((entry) => {
       if (entry.record.host !== undefined) return true;
@@ -418,23 +418,18 @@ export class Pipeline {
     });
   }
 
-  /** @internal The server accepted the join that presented `token`: its records are the project's now. */
-  confirm(token: string) {
-    for (const entry of this.queue) if (entry.pin === token) entry.pin = undefined;
-  }
-
   /**
-   * @internal The join that presented `token` ended before the server accepted it. Its records
-   * are cached apart and go out under that token only, so the collector judges the token itself.
-   * They never travel under another Room's bearer.
+   * @internal This join attempt ended before the server accepted it. Its records, and only its
+   * records, are cached apart and go out under its own token, so the collector judges that token
+   * itself. They never travel under another Room's bearer. Another attempt with the same token
+   * keeps its own records.
    */
-  abandon(token: string) {
-    const own = this.queue.filter((entry) => entry.pin === token);
-    if (own.length === 0) return;
-    this.queue = this.queue.filter((entry) => entry.pin !== token);
+  abandon(pin: Pin) {
+    const own = this.queue.filter((entry) => entry.pin === pin);
+    this.queue = this.queue.filter((entry) => entry.pin !== pin);
     this.write(
       own.map((entry) => entry.record).filter((record) => this.allows(record.host)),
-      token,
+      pin.token,
     );
   }
 
@@ -598,9 +593,9 @@ export class Pipeline {
       if ((this.endpoint !== undefined) !== (meta.host === '')) continue;
       const project = this.project(meta.host);
       // A pinned batch has one token. Without it (another launch wrote the batch), or once that
-      // token is refused or expired, the batch can never go out: it is dropped and counted.
+      // token is expired, the batch can never go out: it is dropped and counted.
       const own = this.pinned.get(id);
-      if (meta.pinned && (!own || this.refused(own) || readToken(own).expired)) {
+      if (meta.pinned && (!own || readToken(own).expired)) {
         this.discard(id);
         this.count('dropped.unattributed', meta.records);
         continue;
@@ -631,7 +626,9 @@ export class Pipeline {
       const answer = await this.send(url, encoded, token);
       // An answer that lands after the opt-out is dropped: the purge already ran.
       if (this.disabled) break;
-      const halves = this.settle(id, meta, records, project, token, answer);
+      // The answer is applied to the host's entry of now: the one from before the request can be
+      // evicted by then, and the owner's opt-out answer must not land on a forgotten object.
+      const halves = this.settle(id, meta, records, this.project(meta.host), token, answer);
       if (halves) pending.splice(i + 1, 0, ...halves);
     }
   }
@@ -644,7 +641,7 @@ export class Pipeline {
       // project, a non-Cloud Room's are dropped at the door.
       // A record of a join that the server did not answer yet waits for that answer.
       const { host } = entry.record;
-      if (host === undefined || entry.pin !== undefined) waiting.push(entry);
+      if (host === undefined || (entry.pin && !entry.pin.accepted)) waiting.push(entry);
       else if (this.allows(host)) ready.push(entry.record); // else: never opted in, or opted out
     }
     this.queue = waiting;
@@ -756,7 +753,7 @@ export class Pipeline {
         this.count('dropped.rejected', records.length);
         break;
       case 'oversized': {
-        if (records.length === 1 || meta.pinned) {
+        if (records.length === 1) {
           this.discard(id);
           this.count('dropped.oversized', records.length);
           break;
@@ -777,10 +774,15 @@ export class Pipeline {
         } catch {
           replaced = false;
         }
-        if (replaced) return parts.map(([partId]) => partId);
-        if (this.cache instanceof WriteAheadCache && !this.cache.splits(id)) {
+        if (replaced) {
+          // The halves of a pinned batch keep its token: their ids say "pinned" like the parent's.
+          if (token && meta.pinned) parts.forEach(([partId]) => this.pinned.set(partId, token));
+          return parts.map(([partId]) => partId);
+        }
+        if (meta.pinned || (this.cache instanceof WriteAheadCache && !this.cache.splits(id))) {
           // The host's store cannot split at all, so the same body would get the same 413 on
-          // every retry until it expires: dropped now, and counted.
+          // every retry until it expires: dropped now, and counted. A pinned batch never waits
+          // on the project's backoff either: it does not speak for the project.
           this.discard(id);
           this.count('dropped.oversized', records.length);
           break;
@@ -805,7 +807,10 @@ export class Pipeline {
         project.silentToken = token;
         break;
       case 'unauthorized':
-        if (token) this.refuse(token);
+        // A pinned batch is a failed join's: the answer ends that batch and says nothing about the
+        // token at another host, where the same token can be the right one.
+        if (meta.pinned) this.discard(id);
+        else if (token) this.refuse(token);
         this.count('uploads.unauthorized');
         break;
       default:

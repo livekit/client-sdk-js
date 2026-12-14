@@ -829,6 +829,18 @@ describe('pipeline', () => {
     expect(Object.keys(pipeline.stats()).filter((k) => k.startsWith('dropped.'))).toEqual([]);
   });
 
+  test('under the collector override nothing waits for a join answer: a span from before connect goes out', async () => {
+    const calls = mockFetch([]);
+    pipeline.endpoint = 'http://collector.test';
+    const scope = new TelemetryScope(pipeline);
+    const early = scope.start('lk.publish'); // the app publishes before it connects
+    scope.connectStarted(CLOUD, granted());
+    early.end('ok'); // the server did not answer the join yet
+    await pipeline.flush(true); // forced: an upload waits while a connect is in progress
+    expect((await Promise.all(calls.map(textOf))).join()).toContain('lk.publish');
+    pipeline.endpoint = undefined;
+  });
+
   test('the collector override and Cloud never mix: no bearer, no cached Cloud batch, and nothing of the override goes to Cloud', async () => {
     const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '60' } }]);
     const scope = connectedScope(pipeline);
@@ -1389,29 +1401,35 @@ describe('pipeline', () => {
         .filter((r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe')
         .map((span) => span.events.map((event) => event.name));
     scope.subscribed(track);
-    vi.advanceTimersByTime(1);
-    const readAt = Date.now(); // a `getStats()` call starts here, and answers late
     scope.recordPeerStats(report([1, 900]), tracks); // the first subscription's media
     scope.trackEnded('TR_1'); // unsubscribed
     vi.advanceTimersByTime(50);
     scope.subscribeStarted(track); // the app asks again
-    scope.recordPeerStats(report([1, 900]), tracks); // a read from the intent's own millisecond is not after it
-    scope.recordPeerStats(report([1, 900]), tracks, readAt); // the old read lands: the old receiver's bytes
+    scope.recordPeerStats(report([1, 900]), tracks); // no track is attached yet: the old receiver's bytes
+    // A `getStats()` call starts now, still on the old receiver, and answers late.
+    const spanning = scope.readStarted();
     vi.advanceTimersByTime(10);
-    scope.recordPeerStats(report([1, 950]), tracks); // a fresh read, but no track is attached yet
-    scope.subscribed(track);
+    scope.subscribed(track); // the new receiver is attached while that read is in flight
     vi.advanceTimersByTime(10);
-    // The new receiver has no media yet, and the old one is still in the report with its total.
-    scope.recordPeerStats(report([1, 950], [2, 0]), tracks);
+    // The read answers. The old receiver got more bytes meanwhile, and the new one has none.
+    scope.recordPeerStats(report([1, 990], [2, 0]), tracks, spanning);
     await pipeline.flush();
-    expect(steps()).toEqual([['subscribed', 'first_media']]); // the stale positive completed nothing
+    expect(steps()).toEqual([['subscribed', 'first_media']]); // a read from before the attachment completes nothing
     const windows = (scope as unknown as { windows: Map<string, unknown> }).windows;
     const layers = (scope as unknown as { layers: Map<string, Map<string, unknown>> }).layers;
+    expect(layers.has('TR_1:inbound')).toBe(false); // and it left no history and no window
+    expect(windows.size).toBe(0);
+    // A read that began after the attachment: the old receiver is still in the report with its
+    // total, and the new one has no media yet.
+    scope.recordPeerStats(report([1, 990], [2, 0]), tracks);
+    await pipeline.flush();
+    expect(steps()).toEqual([['subscribed', 'first_media']]); // the stale positive completed nothing
+    expect(layers.has('TR_1:inbound')).toBe(false); // neither receiver grew: still no history
+    vi.advanceTimersByTime(30);
+    scope.recordPeerStats(report([1, 990], [2, 400]), tracks); // the new receiver's first media
+    await pipeline.flush();
     expect(Array.from(layers.get('TR_1:inbound')!.keys())).toEqual(['2']); // no history of the old receiver
     expect(windows.size).toBe(1);
-    vi.advanceTimersByTime(30);
-    scope.recordPeerStats(report([1, 950], [2, 400]), tracks); // the new receiver's first media
-    await pipeline.flush();
     expect(steps()).toEqual([
       ['subscribed', 'first_media'],
       ['subscribed', 'first_media'],
@@ -1427,7 +1445,7 @@ describe('pipeline', () => {
     const scope = new TelemetryScope(pipeline);
     scope.connectStarted(CLOUD, granted());
     scope.connectEnded('ok');
-    const startedAt = Date.now(); // the permission prompt opens under the first connection
+    const startedAt = performance.now(); // the permission prompt opens under the first connection
     vi.advanceTimersByTime(10);
     scope.disconnected();
     await flushed(pipeline);
@@ -1442,7 +1460,7 @@ describe('pipeline', () => {
     expect(await textOf(calls[sent])).not.toContain('lk.device.capture.failed');
     expect(pipeline.stats()['dropped.unattributed']).toBe(1);
     vi.advanceTimersByTime(10);
-    scope.captureFailed(denied, semconv.LkDeviceCaptureDevice.CAMERA, Date.now() - 5); // a capture of this connection
+    scope.captureFailed(denied, semconv.LkDeviceCaptureDevice.CAMERA, performance.now() - 5); // a capture of this connection
     await flushed(pipeline);
     expect(await textOf(calls[sent + 1])).toContain('lk.device.capture.failed');
     expect(calls[sent + 1].url).toContain('proj-b.livekit.cloud');
@@ -1479,11 +1497,11 @@ describe('pipeline', () => {
     expect(sentUnderOwn).toContain('custom.before-join');
     expect(sentUnderOwn).toContain('custom.before-connect');
     expect(sentUnderOwn).not.toContain('custom.after-refusal');
-    // The collector refused the token (the mock answered 401 to its first request): what is left of the
-    // join is dropped, and the sibling goes on under its own bearer.
+    // The collector refused the token for one of the batches (the mock answered 401): that batch is
+    // dropped, and the sibling goes on under its own bearer.
     const before = calls.length;
     sibling.emit('custom.sibling-3');
-    await flushed(pipeline);
+    await pipeline.flush(true); // forced: the in-call upload allowance is spent by now
     const later = calls.slice(before);
     expect(later.every((call) => call.headers.Authorization === `Bearer ${valid}`)).toBe(true);
     const underSibling = (await Promise.all(later.map(textOf))).join();
@@ -1511,6 +1529,169 @@ describe('pipeline', () => {
     expect(calls.slice(sent).every((c) => c.headers.Authorization === `Bearer ${valid}`)).toBe(
       true,
     );
+  });
+
+  test('the answer to one join releases only that join: another attempt with the same token keeps waiting', async () => {
+    const calls = mockFetch([]);
+    const shared = granted({ jti: 'shared' });
+    const OTHER = 'wss://proj-b.livekit.cloud';
+    connectedScope(pipeline, granted({ jti: 'b-bearer' }), OTHER); // project B has a bearer of a Room in a call
+    const a = new TelemetryScope(pipeline);
+    const b = new TelemetryScope(pipeline);
+    b.emit('custom.b-before-connect');
+    a.connectStarted(CLOUD, shared);
+    b.connectStarted(OTHER, shared); // the same token, presented to another project
+    b.emit('custom.b-before-join');
+    a.connectStep('join_recv'); // project A accepted its join
+    a.connectEnded('ok');
+    await pipeline.flush(true);
+    await pipeline.flush(true);
+    expect(calls.some((call) => call.url.includes('proj-abc'))).toBe(true); // A's join went out
+    expect((await Promise.all(calls.map(textOf))).join()).not.toContain('custom.b-before');
+    b.connectEnded('error', 'ConnectionError'); // project B never accepted the token
+    const before = calls.length;
+    await pipeline.flush(true);
+    await pipeline.flush(true);
+    const later = calls.slice(before);
+    const texts = await Promise.all(later.map(textOf));
+    const ofB = later.filter((_, i) => texts[i].includes('custom.b-before'));
+    expect(texts.join()).toContain('custom.b-before-connect');
+    expect(texts.join()).toContain('custom.b-before-join');
+    expect(
+      ofB.every(
+        (call) => call.url.includes('proj-b') && call.headers.Authorization === `Bearer ${shared}`,
+      ),
+    ).toBe(true);
+  });
+
+  test('a cancelled join does not take the records of another join that presents the same token', async () => {
+    const calls = mockFetch([]);
+    const put = vi.spyOn(pipeline.storage, 'put');
+    const token = granted({ jti: 'same' });
+    const original = new TelemetryScope(pipeline);
+    const replacement = new TelemetryScope(pipeline);
+    original.connectStarted(CLOUD, token);
+    replacement.connectStarted(CLOUD, token);
+    replacement.emit('custom.replacement-startup');
+    original.connectEnded('cancelled'); // the app gave the first Room up
+    replacement.connectStep('join_recv');
+    replacement.connectEnded('ok');
+    await pipeline.flush(true);
+    await pipeline.flush(true);
+    expect((await Promise.all(calls.map(textOf))).join()).toContain('custom.replacement-startup');
+    // It was cached as an ordinary record of the project, not as a failed join's.
+    const cached = put.mock.calls.filter(([, body]) =>
+      JSON.stringify(decodeBatch(body)).includes('custom.replacement-startup'),
+    );
+    expect(cached.map(([id]) => parseBatchId(id)?.pinned)).toEqual([false]);
+  });
+
+  test('a 401 for a failed join at one host does not refuse the token at another host', async () => {
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({
+          url,
+          headers: init.headers as Record<string, string>,
+          body: new Uint8Array(),
+        });
+        return new Response('', { status: url.includes('proj-beta') ? 401 : 200 });
+      }),
+    );
+    const token = granted({ jti: 'alpha' });
+    const wrong = new TelemetryScope(pipeline);
+    wrong.connectStarted('wss://proj-beta.livekit.cloud', token); // the app's URL names another project
+    wrong.connectEnded('error', 'ConnectionError');
+    await pipeline.flush(true);
+    await pipeline.flush(true);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((call) => call.url.includes('proj-beta'))).toBe(true);
+    expect(pipeline.stats().cached).toBe(0); // refused there: that batch is dropped
+    const right = new TelemetryScope(pipeline);
+    right.connectStarted(CLOUD, token); // the corrected URL, the same token
+    right.connectStep('join_recv');
+    right.connectEnded('ok');
+    const sent = calls.length;
+    await pipeline.flush(true);
+    await pipeline.flush(true);
+    const later = calls.slice(sent);
+    expect(later.length).toBeGreaterThan(0);
+    expect(
+      later.every(
+        (call) => call.url.includes('proj-abc') && call.headers.Authorization === `Bearer ${token}`,
+      ),
+    ).toBe(true);
+  });
+
+  test('an oversized batch of a failed join splits, and both halves keep its token', async () => {
+    const calls: Call[] = [];
+    const texts: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit) => {
+        const body = new Uint8Array(await new Response(init.body as BodyInit).arrayBuffer());
+        const call = { url, headers: init.headers as Record<string, string>, body };
+        const text = await textOf(call);
+        calls.push(call);
+        texts.push(text);
+        // the collector finds the whole batch too large, and takes each half
+        const whole = text.includes('custom.e0') && text.includes('custom.e3');
+        return new Response('', { status: whole ? 413 : 200 });
+      }),
+    );
+    const valid = granted({ jti: 'valid' });
+    connectedScope(pipeline, valid); // the project has a bearer of a Room in a call
+    const token = granted({ jti: 'failed-join' });
+    const failed = new TelemetryScope(pipeline);
+    failed.connectStarted(CLOUD, token);
+    for (let i = 0; i < 4; i += 1) failed.emit(`custom.e${i}`);
+    failed.connectEnded('error', 'ConnectionError');
+    for (let i = 0; i < 4; i += 1) await pipeline.flush(true);
+    const own = calls.filter((_, i) => texts[i].includes('custom.e'));
+    expect(own).toHaveLength(3); // the whole batch once, then its two halves
+    expect(own.every((call) => call.headers.Authorization === `Bearer ${token}`)).toBe(true);
+    const halves = texts.filter((text) => text.includes('custom.e')).slice(1);
+    for (let i = 0; i < 4; i += 1) expect(halves.join()).toContain(`custom.e${i}`);
+    expect(pipeline.stats().cached).toBe(0);
+    expect(pipeline.stats()['dropped.oversized']).toBeUndefined();
+  });
+
+  test('the owner’s opt-out answer lands on the project even when its entry was evicted during the request', async () => {
+    const body = 'Project data recording is disabled by owner';
+    const later = Math.floor(Date.now() / 1000) + 3600 + 600;
+    const fresh = (jti: string) => jwt({ exp: later, observability: { write: true }, jti });
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(url);
+        if (calls.length > 1) return new Response('', { status: 200 });
+        // While the first request is in flight, the bearer expires, and 40 other projects push
+        // the project out of the bound on remembered projects.
+        vi.setSystemTime(Date.now() + 3600 * 1000);
+        for (let i = 0; i < 40; i += 1) {
+          connectedScope(pipeline, fresh(String(i)), `wss://p${i}.livekit.cloud`).disconnected();
+        }
+        return new Response(body, { status: 403 });
+      }),
+    );
+    const scope = connectedScope(pipeline, jwt({ exp: future, observability: { write: true } }));
+    scope.emit('custom.a');
+    await pipeline.flush(true);
+    expect(calls).toHaveLength(1);
+    scope.disconnected();
+    await pipeline.flush(true);
+    const sent = calls.length;
+    const again = connectedScope(pipeline, fresh('again'));
+    again.emit('custom.b');
+    const control = connectedScope(pipeline, fresh('control'), 'wss://p-control.livekit.cloud');
+    control.emit('custom.control');
+    await pipeline.flush(true);
+    await pipeline.flush(true);
+    const urls = calls.slice(sent);
+    expect(urls.some((url) => url.includes('p-control'))).toBe(true); // uploads do go out …
+    expect(urls.filter((url) => url.includes('proj-abc'))).toEqual([]); // … but not to that project
   });
 
   test('a join that the server did not accept yet names no project for the records of the process', async () => {

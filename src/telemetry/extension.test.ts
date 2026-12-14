@@ -127,7 +127,6 @@ describe('telemetry extension', () => {
       scopeOf(room).recordPeerStats(
         new Map([['in', { type: 'inbound-rtp', trackIdentifier: 'media', bytesReceived: 1 }]]),
         new Map([['media', { sid: 'TR_left', kind: 'video', direction: 'inbound' }]]),
-        Date.now() + 1, // a read that began after the track was attached
       );
       report({ type: 'trackEnded', trackSid: 'TR_left', desired: true });
       report({ ...left, status: Desired });

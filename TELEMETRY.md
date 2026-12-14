@@ -48,8 +48,12 @@ Until the server answers the join, the join token is text that nobody verified. 
 before that answer wait in memory. That includes records and spans from before `connect()`. After the answer they go to the project like every other
 record, and the token can become the bearer of the project. A join that fails sends them under
 its own token only, never under the token of another Room, and that connection collects nothing
-more. A cached batch of this kind has an upper-case kind letter in its id. A process that does
-not hold the token of such a batch deletes it.
+more. The answer to one join attempt releases the records of that attempt only. Another attempt
+that presents the same token, to the same host or to another one, keeps its own records. A cached
+batch of this kind has an upper-case kind letter in its id. A process that does not hold the
+token of such a batch deletes it. A batch that is too large splits, and both halves keep the
+token. A 401 for such a batch deletes that batch only. It does not refuse the token at another
+host.
 
 A Room on a self-hosted server, or one without a grant of its own, collects nothing. It opens no
 span, holds no upload, arms no timer and does not poll `getStats()` for telemetry. Another Room's
@@ -62,7 +66,8 @@ name the ingest host in the join response.
 
 Each record goes to the project of the Room that made it, or nowhere. A capture failure is its
 Room's record, under the connection that was open at the start of the capture. The SDK drops and
-counts a failure of a capture that began before the previous connection of the Room ended.
+counts a failure of a capture that began before the previous connection of the Room ended. The
+SDK compares the two moments on the monotonic clock.
 Device state events and the self-report go to the project of the Room whose join the server
 accepted last.
 
@@ -101,8 +106,9 @@ name of an `Error` counts, and only a name with the shape of an identifier. A th
 every other value export `unknown`.
 
 A subscribe ends with its first media only on a reading of its own subscription. The read began
-after the intent and after the track was attached, and the bytes grew past the totals of an
-earlier receiver. Room name
+after the track was attached, and the bytes grew past the totals of an earlier receiver. The SDK
+numbers each `getStats()` call at its start. A call that began before the attachment changes
+nothing, however late its answer lands. Room name
 and participant identity travel in `lk.pii.*` attributes, so that a backend can drop or redact
 them as a group.
 

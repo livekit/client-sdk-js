@@ -88,7 +88,7 @@ export class StatsPoller {
         if (!current()) break;
         let report: RTCStatsReport | undefined;
         let timeout: ReturnType<typeof setTimeout> | undefined;
-        const readAt = Date.now();
+        const read = this.scope.readStarted();
         try {
           const pending = peer?.getStats();
           if (!pending) continue;
@@ -108,7 +108,7 @@ export class StatsPoller {
           clearTimeout(timeout);
         }
         if (!current()) break;
-        if (report) this.scope.recordPeerStats(report, tracks, readAt);
+        if (report) this.scope.recordPeerStats(report, tracks, read);
       }
     } finally {
       this.reading = false;

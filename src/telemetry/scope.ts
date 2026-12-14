@@ -155,6 +155,17 @@ export const reconnectReasonName = (reason = ReconnectReason.RR_UNKNOWN) =>
 export const disconnectReasonName = (reason = DisconnectReason.UNKNOWN_REASON) =>
   enumName(DisconnectReason, reason, /_REASON$/);
 
+/**
+ * One join attempt, from `connect()` to the server's answer. The scope and every record of the
+ * attempt share the object, so the answer reaches them all at once and no other attempt, whatever
+ * token and host it presents. `accepted`: unset while the server did not answer, `true` after it
+ * accepted the join, `false` after the join ended without that.
+ */
+export interface Pin {
+  token: string;
+  accepted?: boolean;
+}
+
 /** Who a record belongs to, fixed when a span opens: the project and the Room's identity of that connection. */
 export interface Owner {
   host?: string;
@@ -162,8 +173,8 @@ export interface Owner {
   collects?: boolean;
   connection: number;
   attributes: Attributes;
-  /** The join token while the server did not accept it yet: the record waits, or goes out under this token only. */
-  pin?: string;
+  /** The join attempt that the record is part of: it waits for the answer, or goes out under that join's token only. */
+  pin?: Pin;
 }
 
 export class TelemetrySpan {
@@ -250,11 +261,14 @@ export class TelemetryScope {
   /** This Room had a token with the observability grant under its current connection. */
   private granted = false;
 
-  /** The join token until the server accepts it: its claims are unverified text until then. */
-  private pin?: string;
+  /** The join attempt until the server answers it: the token's claims are unverified text until then. */
+  private pin?: Pin;
 
-  /** When the previous connection of this Room ended: what began before that is not this connection's. */
-  private epoch = 0;
+  /** Counts the stats reads that began: the logical clock that orders a read and a track's attachment. */
+  private reads = 0;
+
+  /** When the previous connection of this Room ended (`performance.now()`): what began before that is not this connection's. */
+  private epoch = -1;
 
   /** Has a server and has not disconnected: the pipeline meters uploads while any Room is in a call. */
   inCall = false;
@@ -281,14 +295,15 @@ export class TelemetryScope {
   private reconnectAttempts = 0;
 
   /**
-   * `since`: when the intent began. A stats read that began earlier is not this intent's media.
+   * `attached`: the count of stats reads that began before the track was attached. Only a later
+   * read can show this subscription's receiver.
    * `before`: the bytes of each layer that an earlier subscription's receiver showed.
    */
   private pending = new Map<
     string,
     {
       span: TelemetrySpan;
-      since: number;
+      attached?: number;
       before: Map<string, number>;
       deadline: number;
       timer: ReturnType<typeof setTimeout>;
@@ -365,7 +380,7 @@ export class TelemetryScope {
     // A Room collects under a usable grant of its own only: a token that is expired or that the
     // collector refused opts nothing in, and another Room's grant on the same project never
     // counts. A refresh may drop the grant (today's SFU does) without withdrawing it.
-    this.host = this.pipeline.setServer(serverUrl, token, this, this.granted, !this.pin);
+    this.host = this.pipeline.setServer(serverUrl, token, this, this.granted, this.pin);
     this.granted ||= this.host !== undefined;
     this.collects = this.host !== undefined;
     this.inCall = true;
@@ -376,7 +391,7 @@ export class TelemetryScope {
       if (owner.collects !== undefined) return;
       owner.host = this.host;
       owner.collects = this.collects;
-      owner.pin = this.pin;
+      owner.pin = this.host ? this.pin : undefined; // the collector override takes no token: nothing is pinned
     };
     this.open.forEach((span) => adopt(span.owner));
     this.onWake?.(); // a grant that arrives with a refresh starts the stats polling
@@ -394,11 +409,8 @@ export class TelemetryScope {
     const { pin } = this;
     if (!pin) return;
     this.pin = undefined;
-    this.open.forEach((span) => {
-      if (span.owner.pin === pin) span.owner.pin = undefined;
-    });
-    this.pipeline.confirm(pin);
-    if (this.serverUrl) this.setServer(this.serverUrl, pin);
+    pin.accepted = true; // every record and open span of the attempt shares the object
+    if (this.serverUrl) this.setServer(this.serverUrl, pin.token);
   }
 
   /**
@@ -410,10 +422,8 @@ export class TelemetryScope {
     const { pin } = this;
     if (!pin) return;
     this.pin = undefined;
+    pin.accepted = false; // a span of the attempt that ends later records nothing
     this.pipeline.abandon(pin);
-    this.open.forEach((span) => {
-      if (span.owner.pin === pin) span.owner.collects = false;
-    });
     this.host = undefined;
     this.collects = false;
     this.granted = false;
@@ -515,10 +525,12 @@ export class TelemetryScope {
 
   /**
    * A getUserMedia / getDisplayMedia failure of this Room: it goes where the Room's records go, or
-   * nowhere. `startedAt`: when the capture began. A permission prompt can outlive a connection, and
-   * a capture that began before the previous connection ended is not this connection's failure.
+   * nowhere. `startedAt`: when the capture began, on the monotonic clock. A permission prompt can
+   * outlive a connection, and a capture that began before the previous connection ended is not
+   * this connection's failure. Core has no identity for this: it replaces its engine on a region
+   * retry inside one `connect()`, and keeps the closed one after `disconnect()`.
    */
-  captureFailed(error: unknown, device: LkDeviceCaptureDevice, startedAt = Date.now()) {
+  captureFailed(error: unknown, device: LkDeviceCaptureDevice, startedAt = performance.now()) {
     if (startedAt <= this.epoch) {
       this.pipeline.count('dropped.unattributed');
       return;
@@ -578,11 +590,11 @@ export class TelemetryScope {
     this.unread.clear();
     this.lastCpuMs.clear();
     this.abandon();
-    if (this.inCall) this.epoch = Date.now();
+    if (this.inCall) this.epoch = performance.now();
     this.connection += 1;
     this.granted = false;
     this.setRoom({}, true);
-    this.pin = token;
+    this.pin = { token };
     this.setServer(url, token);
     if (!this.host) this.pin = undefined; // no Cloud project (or the collector override): nothing to pin
     this.connectSpan?.end('cancelled');
@@ -666,7 +678,6 @@ export class TelemetryScope {
     const end = scheduled(() => this.endSubscribe(track.sid, 'error', 'timed_out'));
     this.pending.set(track.sid, {
       span,
-      since: Date.now(),
       // What the track's layers showed so far is an earlier subscription's media.
       before: new Map(
         Array.from(this.layers.get(`${track.sid}:inbound`) ?? [], ([layer, { reading }]) => [
@@ -682,7 +693,10 @@ export class TelemetryScope {
 
   subscribed(track: SpanTrack) {
     this.subscribeStarted(track);
-    this.pending.get(track.sid)?.span.step(CHECKPOINT_SUBSCRIBED);
+    const pending = this.pending.get(track.sid);
+    if (!pending) return;
+    pending.span.step(CHECKPOINT_SUBSCRIBED);
+    pending.attached = this.reads;
   }
 
   subscribeFailed(sid: string, error: string) {
@@ -731,8 +745,17 @@ export class TelemetryScope {
     this.onWake?.();
   }
 
-  /** `readAt`: when the `getStats()` call began. An answer can land long after the read. */
-  recordPeerStats(report: RTCStatsReport, tracks: Map<string, TrackRef>, readAt = Date.now()) {
+  /** A `getStats()` call begins now. Its number orders it against what happens until its answer lands. */
+  readStarted() {
+    return (this.reads += 1);
+  }
+
+  /** `read`: what `readStarted()` returned when the `getStats()` call began. An answer can land long after that. */
+  recordPeerStats(
+    report: RTCStatsReport,
+    tracks: Map<string, TrackRef>,
+    read = this.readStarted(),
+  ) {
     if (this.idle) return;
     const now = Date.now();
     for (const { ref, layers } of peerSamples(report, tracks).values()) {
@@ -740,11 +763,12 @@ export class TelemetryScope {
       const pending = ref.direction === 'inbound' ? this.pending.get(ref.sid) : undefined;
       if (pending) {
         // While a subscribe waits for its media, a reading is this subscription's only when the
-        // read began after the intent and after the track was attached. Anything else shows the
-        // earlier subscription's receiver. Its totals are remembered as that, and it changes
-        // nothing: no history, no window, no first media.
+        // read began after the track was attached: the generation is taken at the start of the
+        // read, not at its answer. Anything else shows the earlier subscription's receiver. Its
+        // totals are remembered as that, and it changes nothing: no history, no window, no
+        // first media.
         const bytes = (layer: string) => layers.get(layer)?.counters[ATTR_LK_RTC_BYTES] ?? 0;
-        if (readAt <= pending.since || !pending.span.has(CHECKPOINT_SUBSCRIBED)) {
+        if (pending.attached === undefined || read <= pending.attached) {
           for (const layer of layers.keys()) pending.before.set(layer, bytes(layer));
           continue;
         }
@@ -875,7 +899,7 @@ export class TelemetryScope {
    */
   private retire() {
     this.abandon();
-    this.epoch = Date.now();
+    this.epoch = performance.now();
     const attributes = this.attributes();
     this.open.forEach((span) => {
       if (span.owner.connection === this.connection) span.owner.attributes = attributes;

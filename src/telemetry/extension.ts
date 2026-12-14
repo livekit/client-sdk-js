@@ -241,8 +241,7 @@ export const telemetry = {
             event.reason === DisconnectReason.CLIENT_INITIATED ? 'cancelled' : 'error';
           const cause = gaveUp ? 'reconnect_failed' : disconnectReasonName(event.reason);
           poller.stop();
-          scope.connectEnded(outcome, cause);
-          scope.reconnectEnded(outcome, cause);
+          scope.connectEnded(outcome, cause); // ends an open reconnect span too
           scope.disconnected(event.reason, gaveUp);
           break;
         }
