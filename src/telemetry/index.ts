@@ -5,15 +5,10 @@
  * `disableTelemetry()`, `Room.emitTelemetryEvent()`, `Room.setTelemetryAttribute()`;
  * `configureTelemetryHost()` is the one internal seam React Native wires.
  */
-import {
-  ATTR_LK_DEVICE_CAPTURE_DEVICE,
-  ATTR_LK_DEVICE_CAPTURE_REASON,
-  EVENT_LK_DEVICE_CAPTURE_FAILED,
-} from '@livekit/protocol/semconv';
 import { LogLevel, setLogCapture } from '../logger';
 import { getBrowser } from '../utils/browserParser';
 import { version } from '../version';
-import { type DeviceState, captureFailureReason, observeBrowser } from './device';
+import { type DeviceState, observeBrowser } from './device';
 import { mask } from './otlp';
 import { Pipeline } from './pipeline';
 import { type PeerStatsSource, StatsPoller } from './poller';
@@ -58,15 +53,17 @@ function onLog(
   if (pipeline.disabled || level < LogLevel.warn) return;
   const body = mask(String(message));
   const severity = level === LogLevel.error ? 'error' : 'warn';
-  // Hermes builds without `WeakRef` exist: the name alone must not throw.
+  // A line is its Room's by identity only: the Room's loggers carry its scope's trace id, and
+  // only a Room in a call has a scope to find. A line from a Room that is not in a call, or with a
+  // Room-shaped context and no owner, is nobody's: dropped and counted. A line that names no
+  // Room at all is the process's.
   const owner =
-    typeof WeakRef !== 'undefined' && carried instanceof WeakRef ? carried.deref() : carried;
+    carried === undefined
+      ? undefined
+      : Array.from(pipeline.scopes).find((scope) => scope.traceId === carried);
   const roomShaped = context !== undefined && ('roomID' in context || 'room' in context);
-  // A line is its Room's by identity only: the Room's logger carries its scope. A Room-shaped
-  // context with no scope behind it is nobody's, dropped and counted; a line with no Room context
-  // at all is the process's.
-  if (owner instanceof TelemetryScope) owner.log(severity, body, logger ?? 'livekit');
-  else if (roomShaped) pipeline.count('dropped.unattributed');
+  if (owner) owner.log(severity, body, logger ?? 'livekit');
+  else if (carried !== undefined || roomShaped) pipeline.count('dropped.unattributed');
   else pipeline.log(severity, body, logger ?? 'livekit');
 }
 
@@ -145,22 +142,5 @@ export const runtime = {
 
   poller(scope: TelemetryScope, source: PeerStatsSource): StatsPoller {
     return guarded(new StatsPoller(scope, pipeline, source));
-  },
-
-  /** What a log context carries for the Room's scope: weak, so a retained context never keeps a Room alive. */
-  carrier(scope: TelemetryScope | undefined): WeakRef<TelemetryScope> | undefined {
-    return scope && typeof WeakRef !== 'undefined' ? new WeakRef(scope) : undefined;
-  },
-
-  /** A getUserMedia / getDisplayMedia failure (SPEC `lk.device.capture.failed`). */
-  captureFailed(error: unknown, device: 'camera' | 'microphone' | 'screen_share') {
-    safe(() => {
-      const reason = captureFailureReason(error);
-      const attributes = {
-        [ATTR_LK_DEVICE_CAPTURE_DEVICE]: device,
-        [ATTR_LK_DEVICE_CAPTURE_REASON]: reason,
-      };
-      pipeline.emit(EVENT_LK_DEVICE_CAPTURE_FAILED, attributes, 'warn');
-    }, undefined);
   },
 };

@@ -989,6 +989,9 @@ export class LocalParticipant extends Participant {
     return this.publishSpanned(track, options, false);
   }
 
+  /** Media whose publish attempt is being reported: a publish that re-enters reports once. */
+  private reportedPublishes = new WeakSet();
+
   /** Reports each publish attempt, republishes included, to the extensions that observe the room. */
   private async publishSpanned(
     track: LocalTrack | MediaStreamTrack,
@@ -996,6 +999,13 @@ export class LocalParticipant extends Participant {
     isRepublish: boolean,
     prepared?: PreparedPublicationState,
   ) {
+    // Before the signal connects, `publishTrack` reserves a sender, and the reservation's
+    // attachment comes back here for the same media: that is one attempt, reported once.
+    const media = 'mediaStreamTrack' in track ? track.mediaStreamTrack : track;
+    if (this.reportedPublishes.has(media)) {
+      return this.publishOrRepublishTrack(track, options, isRepublish, false, prepared);
+    }
+    this.reportedPublishes.add(media);
     const publish = {};
     this.diagnose?.({
       type: 'publishStarted',
@@ -1016,6 +1026,8 @@ export class LocalParticipant extends Participant {
     } catch (error) {
       this.diagnose?.({ type: 'publishEnded', publish, error });
       throw error;
+    } finally {
+      this.reportedPublishes.delete(media);
     }
   }
 

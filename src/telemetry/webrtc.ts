@@ -2,7 +2,56 @@
  * One `getStats()` report → one reading per track in SPEC keys and units (ms), and the window that
  * folds readings into one `lk.rtc.stats.sample`: counters as the last reading, gauges as min/max/avg.
  */
+import {
+  ATTR_LK_RTC_AUDIO_LEVEL_AVG,
+  ATTR_LK_RTC_AUDIO_LEVEL_MAX,
+  ATTR_LK_RTC_AUDIO_LEVEL_MIN,
+  ATTR_LK_RTC_BYTES,
+  ATTR_LK_RTC_CODEC,
+  ATTR_LK_RTC_CONCEALED_SAMPLES,
+  ATTR_LK_RTC_CONCEALMENT_EVENTS,
+  ATTR_LK_RTC_FPS_AVG,
+  ATTR_LK_RTC_FPS_MAX,
+  ATTR_LK_RTC_FPS_MIN,
+  ATTR_LK_RTC_FREEZES_DURATION_MS,
+  ATTR_LK_RTC_FREEZE_COUNT,
+  ATTR_LK_RTC_INTERRUPTIONS_DURATION_MS,
+  ATTR_LK_RTC_INTERRUPTION_COUNT,
+  ATTR_LK_RTC_JITTER_BUFFER_DELAY_MS,
+  ATTR_LK_RTC_JITTER_BUFFER_EMITTED_COUNT,
+  ATTR_LK_RTC_JITTER_MS_AVG,
+  ATTR_LK_RTC_JITTER_MS_MAX,
+  ATTR_LK_RTC_JITTER_MS_MIN,
+  ATTR_LK_RTC_PACKETS,
+  ATTR_LK_RTC_PACKETS_LOST,
+  ATTR_LK_RTC_PAUSES_DURATION_MS,
+  ATTR_LK_RTC_PAUSE_COUNT,
+  ATTR_LK_RTC_QUALITY_LIMITATION_BANDWIDTH_MS,
+  ATTR_LK_RTC_QUALITY_LIMITATION_CPU_MS,
+  ATTR_LK_RTC_QUALITY_LIMITATION_OTHER_MS,
+  ATTR_LK_RTC_RTT_MS_AVG,
+  ATTR_LK_RTC_RTT_MS_MAX,
+  ATTR_LK_RTC_RTT_MS_MIN,
+  ATTR_LK_RTC_SAMPLES,
+  ATTR_LK_RTC_SILENT_CONCEALED_SAMPLES,
+  ATTR_LK_RTC_WINDOW_MS,
+} from '@livekit/protocol/semconv';
 import type { Attributes } from './otlp';
+
+/** The registry names a gauge as three attributes. A reading is filed under the `.avg` name. */
+const GAUGE_MIN_MAX: Record<string, [min: string, max: string]> = {
+  [ATTR_LK_RTC_FPS_AVG]: [ATTR_LK_RTC_FPS_MIN, ATTR_LK_RTC_FPS_MAX],
+  [ATTR_LK_RTC_RTT_MS_AVG]: [ATTR_LK_RTC_RTT_MS_MIN, ATTR_LK_RTC_RTT_MS_MAX],
+  [ATTR_LK_RTC_JITTER_MS_AVG]: [ATTR_LK_RTC_JITTER_MS_MIN, ATTR_LK_RTC_JITTER_MS_MAX],
+  [ATTR_LK_RTC_AUDIO_LEVEL_AVG]: [ATTR_LK_RTC_AUDIO_LEVEL_MIN, ATTR_LK_RTC_AUDIO_LEVEL_MAX],
+};
+
+/** Durations that each encoder counts for itself: across layers the maximum, not the sum. */
+const PER_ENCODER = new Set<string>([
+  ATTR_LK_RTC_QUALITY_LIMITATION_BANDWIDTH_MS,
+  ATTR_LK_RTC_QUALITY_LIMITATION_CPU_MS,
+  ATTR_LK_RTC_QUALITY_LIMITATION_OTHER_MS,
+]);
 
 export interface TrackRef {
   sid: string;
@@ -65,39 +114,39 @@ export function peerSamples(
       if (value !== undefined && Number.isFinite(value)) target[key] = value;
     };
     if (outbound) {
-      set(counters, 'lk.rtc.bytes', stat.bytesSent);
-      set(counters, 'lk.rtc.packets', stat.packetsSent);
-      set(gauges, 'lk.rtc.fps', stat.framesPerSecond);
+      set(counters, ATTR_LK_RTC_BYTES, stat.bytesSent);
+      set(counters, ATTR_LK_RTC_PACKETS, stat.packetsSent);
+      set(gauges, ATTR_LK_RTC_FPS_AVG, stat.framesPerSecond);
       // The remote-inbound stream the stat names, else the one naming the stat (`localId`).
       const remote =
         stats.get(stat.remoteId) ??
         all.find((s) => s.type === 'remote-inbound-rtp' && s.localId === stat.id);
-      set(gauges, 'lk.rtc.rtt_ms', ms(remote?.roundTripTime));
+      set(gauges, ATTR_LK_RTC_RTT_MS_AVG, ms(remote?.roundTripTime));
       const limits = stat.qualityLimitationDurations;
       if (limits) {
-        set(counters, 'lk.rtc.quality_limitation.bandwidth_ms', msInt(limits.bandwidth));
-        set(counters, 'lk.rtc.quality_limitation.cpu_ms', msInt(limits.cpu));
-        set(counters, 'lk.rtc.quality_limitation.other_ms', msInt(limits.other));
+        set(counters, ATTR_LK_RTC_QUALITY_LIMITATION_BANDWIDTH_MS, msInt(limits.bandwidth));
+        set(counters, ATTR_LK_RTC_QUALITY_LIMITATION_CPU_MS, msInt(limits.cpu));
+        set(counters, ATTR_LK_RTC_QUALITY_LIMITATION_OTHER_MS, msInt(limits.other));
       }
     } else {
-      set(counters, 'lk.rtc.bytes', stat.bytesReceived);
-      set(counters, 'lk.rtc.packets', stat.packetsReceived);
-      set(counters, 'lk.rtc.packets_lost', stat.packetsLost);
-      set(counters, 'lk.rtc.freeze_count', stat.freezeCount);
-      set(counters, 'lk.rtc.freezes_duration_ms', msInt(stat.totalFreezesDuration));
-      set(counters, 'lk.rtc.pause_count', stat.pauseCount);
-      set(counters, 'lk.rtc.pauses_duration_ms', msInt(stat.totalPausesDuration));
-      set(counters, 'lk.rtc.concealed_samples', stat.concealedSamples);
-      set(counters, 'lk.rtc.concealment_events', stat.concealmentEvents);
-      set(counters, 'lk.rtc.silent_concealed_samples', stat.silentConcealedSamples);
-      set(counters, 'lk.rtc.interruption_count', stat.interruptionCount);
-      set(counters, 'lk.rtc.interruptions_duration_ms', msInt(stat.totalInterruptionDuration));
-      set(counters, 'lk.rtc.jitter_buffer_delay_ms', msInt(stat.jitterBufferDelay));
-      set(counters, 'lk.rtc.jitter_buffer_emitted_count', stat.jitterBufferEmittedCount);
-      set(gauges, 'lk.rtc.jitter_ms', ms(stat.jitter));
-      set(gauges, 'lk.rtc.fps', stat.framesPerSecond);
-      set(gauges, 'lk.rtc.audio_level', stat.audioLevel);
-      set(gauges, 'lk.rtc.rtt_ms', pairRtt);
+      set(counters, ATTR_LK_RTC_BYTES, stat.bytesReceived);
+      set(counters, ATTR_LK_RTC_PACKETS, stat.packetsReceived);
+      set(counters, ATTR_LK_RTC_PACKETS_LOST, stat.packetsLost);
+      set(counters, ATTR_LK_RTC_FREEZE_COUNT, stat.freezeCount);
+      set(counters, ATTR_LK_RTC_FREEZES_DURATION_MS, msInt(stat.totalFreezesDuration));
+      set(counters, ATTR_LK_RTC_PAUSE_COUNT, stat.pauseCount);
+      set(counters, ATTR_LK_RTC_PAUSES_DURATION_MS, msInt(stat.totalPausesDuration));
+      set(counters, ATTR_LK_RTC_CONCEALED_SAMPLES, stat.concealedSamples);
+      set(counters, ATTR_LK_RTC_CONCEALMENT_EVENTS, stat.concealmentEvents);
+      set(counters, ATTR_LK_RTC_SILENT_CONCEALED_SAMPLES, stat.silentConcealedSamples);
+      set(counters, ATTR_LK_RTC_INTERRUPTION_COUNT, stat.interruptionCount);
+      set(counters, ATTR_LK_RTC_INTERRUPTIONS_DURATION_MS, msInt(stat.totalInterruptionDuration));
+      set(counters, ATTR_LK_RTC_JITTER_BUFFER_DELAY_MS, msInt(stat.jitterBufferDelay));
+      set(counters, ATTR_LK_RTC_JITTER_BUFFER_EMITTED_COUNT, stat.jitterBufferEmittedCount);
+      set(gauges, ATTR_LK_RTC_JITTER_MS_AVG, ms(stat.jitter));
+      set(gauges, ATTR_LK_RTC_FPS_AVG, stat.framesPerSecond);
+      set(gauges, ATTR_LK_RTC_AUDIO_LEVEL_AVG, stat.audioLevel);
+      set(gauges, ATTR_LK_RTC_RTT_MS_AVG, pairRtt);
     }
     const codec = stats.get(stat.codecId)?.mimeType;
     entry.layers.set(String(stat.rid ?? stat.ssrc ?? stat.id), { codec, counters, gauges });
@@ -115,7 +164,7 @@ export function foldLayers(layers: Layers, fresh: Iterable<string> = layers.keys
   for (const layer of layers.values()) {
     for (const [key, value] of Object.entries(layer.counters)) {
       const current = sample.counters[key];
-      sample.counters[key] = key.startsWith('lk.rtc.quality_limitation.')
+      sample.counters[key] = PER_ENCODER.has(key)
         ? Math.max(current ?? -Infinity, value)
         : (current ?? 0) + value;
     }
@@ -169,15 +218,16 @@ export class StatsWindow {
 
   attributes(): Attributes {
     const attributes: Attributes = {
-      'lk.rtc.window_ms': Date.now() - this.started,
-      'lk.rtc.samples': this.samples,
-      'lk.rtc.codec': this.codec,
+      [ATTR_LK_RTC_WINDOW_MS]: Date.now() - this.started,
+      [ATTR_LK_RTC_SAMPLES]: this.samples,
+      [ATTR_LK_RTC_CODEC]: this.codec,
       ...this.counters,
     };
-    for (const [key, gauge] of this.gauges) {
-      attributes[`${key}.min`] = gauge.min;
-      attributes[`${key}.max`] = gauge.max;
-      attributes[`${key}.avg`] = gauge.sum / gauge.count;
+    for (const [avg, gauge] of this.gauges) {
+      const [min, max] = GAUGE_MIN_MAX[avg];
+      attributes[min] = gauge.min;
+      attributes[max] = gauge.max;
+      attributes[avg] = gauge.sum / gauge.count;
     }
     return attributes;
   }

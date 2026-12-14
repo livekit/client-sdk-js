@@ -136,7 +136,12 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     telemetry.pipeline.emit('lk.device.audio.interruption', {
       'lk.device.audio.interruption': 'began',
     });
-    telemetry.captureFailed(new DOMException('denied', 'NotAllowedError'), 'camera');
+    // a capture failure is the Room's own event: it reaches telemetry through the Room's diagnostics
+    publisher.localParticipant.diagnose?.({
+      type: 'captureFailed',
+      source: Track.Source.Camera,
+      error: new DOMException('denied', 'NotAllowedError'),
+    });
 
     // hang up: the open windows ship, the session summary goes with the last upload
     await publisher.disconnect();

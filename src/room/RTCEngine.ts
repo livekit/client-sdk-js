@@ -394,7 +394,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   }
 
   /** @internal What the log contexts carry under `LOG_OWNER`: the room's `logOwner` slot. */
-  logOwner?: object;
+  logOwner?: string;
 
   /** @internal */
   get logContext() {
@@ -1701,12 +1701,13 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     if (this._isClosed) {
       return;
     }
-    this.reconnectReason = reason;
     // guard for attempting reconnection multiple times while one attempt is still not finished
     if (this.attemptingReconnect) {
       this.log.warn('already attempting reconnect, returning early');
       return;
     }
+    // after the guard: a second trigger must not rename the reason of the attempt in progress
+    this.reconnectReason = reason;
 
     // A pending Lost-quality countdown belongs to the session we're now leaving; cancel it so
     // it can't fire against the reconnected session before the server has evaluated it. (A resume

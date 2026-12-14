@@ -35,6 +35,7 @@ export class StatsPoller {
     private source: PeerStatsSource,
   ) {
     scope.onWake = () => this.arm();
+    scope.onStop = () => this.stop();
   }
 
   start() {
@@ -52,7 +53,8 @@ export class StatsPoller {
   }
 
   private arm() {
-    if (!this.running || this.reading || this.scope.collects === false) return;
+    if (!this.running || this.reading || this.pipeline.disabled || this.scope.collects === false)
+      return;
     const delay = this.scope.statsPollIntervalMs();
     const at = Date.now() + delay;
     if (at >= this.deadline) return; // an earlier deadline stands
@@ -82,6 +84,7 @@ export class StatsPoller {
         if (!current()) break;
         let report: RTCStatsReport | undefined;
         let timeout: ReturnType<typeof setTimeout> | undefined;
+        const readAt = Date.now();
         try {
           const pending = peer?.getStats();
           if (!pending) continue;
@@ -97,7 +100,7 @@ export class StatsPoller {
           clearTimeout(timeout);
         }
         if (!current()) break;
-        if (report) this.scope.recordPeerStats(report, tracks);
+        if (report) this.scope.recordPeerStats(report, tracks, readAt);
       }
     } finally {
       this.reading = false;

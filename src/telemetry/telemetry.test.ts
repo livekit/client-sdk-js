@@ -64,6 +64,16 @@ function connectedScope(pipeline: Pipeline, token = granted(), url = CLOUD) {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** No unit test reaches the network: what a leftover timer sends between two tests goes nowhere. */
+const offline = () =>
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => {
+      throw new TypeError('no network in unit tests');
+    }),
+  );
+offline();
+
 /** The strings inside a (gzipped) request body — protobuf keeps them verbatim. */
 async function textOf(call: Call) {
   const encoding = call.headers['Content-Encoding'];
@@ -256,7 +266,7 @@ describe('stats mapping', () => {
     const folded = foldLayers(two.layers);
     expect(folded.counters['lk.rtc.bytes']).toBe(150); // summed across layers
     expect(folded.counters['lk.rtc.quality_limitation.cpu_ms']).toBe(1000); // per encoder: the maximum, not 2 s
-    expect(folded.gauges['lk.rtc.rtt_ms']).toBeCloseTo(42.5); // remote-inbound found by localId, unrounded
+    expect(folded.gauges['lk.rtc.rtt_ms.avg']).toBeCloseTo(42.5); // remote-inbound found by localId, unrounded
   });
 
   test('the pair RTT comes from the selected pair, else the nominated succeeded one; jitter is not rounded', () => {
@@ -275,8 +285,8 @@ describe('stats mapping', () => {
       currentRoundTripTime: 0.05,
     };
     const nominated = foldLayers(peerSamples(asReport([stream, pair]), inbound).get('TR')!.layers);
-    expect(nominated.gauges['lk.rtc.rtt_ms']).toBeCloseTo(50);
-    expect(nominated.gauges['lk.rtc.jitter_ms']).toBeCloseTo(12.3);
+    expect(nominated.gauges['lk.rtc.rtt_ms.avg']).toBeCloseTo(50);
+    expect(nominated.gauges['lk.rtc.jitter_ms.avg']).toBeCloseTo(12.3);
     const other = {
       id: 'cp2',
       type: 'candidate-pair',
@@ -288,7 +298,7 @@ describe('stats mapping', () => {
     const selected = foldLayers(
       peerSamples(asReport([stream, pair, other, transport]), inbound).get('TR')!.layers,
     );
-    expect(selected.gauges['lk.rtc.rtt_ms']).toBeCloseTo(200);
+    expect(selected.gauges['lk.rtc.rtt_ms.avg']).toBeCloseTo(200);
   });
 });
 
@@ -302,6 +312,7 @@ describe('pipeline', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    offline();
     vi.useRealTimers();
   });
 
@@ -346,7 +357,7 @@ describe('pipeline', () => {
     expect(calls).toHaveLength(1);
     expect(await textOf(calls[0])).toContain('custom.own');
     expect(await textOf(calls[0])).not.toContain('custom.borrowed');
-    expect(pipeline.stats()['policy.no_ingest']).toBe(2);
+    expect(pipeline.stats()['policy.no_ingest']).toBe(1); // the event; the span was never opened
     // A refresh that drops the grant withdraws nothing; a grant of the Room's own opts it in.
     first.refreshToken(jwt({ exp: future }));
     expect(first.collects).toBe(true);
@@ -405,6 +416,9 @@ describe('pipeline', () => {
     scope.start('lk.publish').fail(new Error('no'));
     scope.subscribed({ sid: 'TR_in', kind: 'video', source: 'SOURCE_CAMERA', remoteIdentity: 'x' });
     scope.log('warn', 'a line', 'livekit-room');
+    for (const name of ['NotAllowedError', 'NotFoundError', 'NotReadableError', 'Other']) {
+      scope.captureFailed(new DOMException('x', name), 'screen_share');
+    }
     const tracks = new Map<
       string,
       { sid: string; kind: 'video'; direction: 'inbound' | 'outbound' }
@@ -484,19 +498,23 @@ describe('pipeline', () => {
 
     const names = new Set<string>();
     const values = new Map<string, unknown>();
-    const enums = [
-      'lk.track_source',
-      'lk.disconnect_reason',
-      'lk.reconnect.reason',
-      'lk.reconnect.mode',
-      'lk.outcome',
-      'lk.track.kind',
-      'lk.track.direction',
-      'lk.log.source',
-      'lk.device.app_state',
-      'lk.device.thermal.state',
-      'lk.device.memory.pressure',
-    ];
+    // Each enum attribute against its own enum: a value of another enum does not pass.
+    const enums: Record<string, object> = {
+      [semconv.ATTR_LK_TRACK_SOURCE]: semconv.LkTrackSource,
+      [semconv.ATTR_LK_DISCONNECT_REASON]: semconv.LkDisconnectReason,
+      [semconv.ATTR_LK_RECONNECT_REASON]: semconv.LkReconnectReason,
+      [semconv.ATTR_LK_RECONNECT_MODE]: semconv.LkReconnectMode,
+      [semconv.ATTR_LK_OUTCOME]: semconv.LkOutcome,
+      [semconv.ATTR_LK_TRACK_KIND]: semconv.LkTrackKind,
+      [semconv.ATTR_LK_TRACK_DIRECTION]: semconv.LkTrackDirection,
+      [semconv.ATTR_LK_LOG_SOURCE]: semconv.LkLogSource,
+      [semconv.ATTR_LK_DEVICE_APP_STATE]: semconv.LkDeviceAppState,
+      [semconv.ATTR_LK_DEVICE_THERMAL_STATE]: semconv.LkDeviceThermalState,
+      [semconv.ATTR_LK_DEVICE_MEMORY_PRESSURE]: semconv.LkDeviceMemoryPressure,
+      [semconv.ATTR_LK_DEVICE_CAPTURE_DEVICE]: semconv.LkDeviceCaptureDevice,
+      [semconv.ATTR_LK_DEVICE_CAPTURE_REASON]: semconv.LkDeviceCaptureReason,
+    };
+    const seen = new Set<string>();
     for (const record of records) {
       names.add(record.kind === 'span' ? record.name : (record.eventName ?? 'lk.ping'));
       if (record.kind === 'span') {
@@ -507,18 +525,23 @@ describe('pipeline', () => {
       for (const [key, value] of Object.entries(record.attributes)) {
         if (value === undefined) continue;
         if (key.startsWith('lk.')) names.add(key);
-        if (enums.includes(key)) values.set(`${key}=${String(value)}`, value);
+        if (key in enums) {
+          seen.add(key);
+          if (!Object.values(enums[key]).includes(value))
+            values.set(`${key}=${String(value)}`, value);
+        }
       }
     }
     expect(Array.from(names).filter((name) => !registry.has(name))).toEqual([]);
-    expect(Array.from(values).filter(([, value]) => !registry.has(value))).toEqual([]);
+    expect(Array.from(values.keys())).toEqual([]); // every value is one of its own enum
+    expect(Object.keys(enums).filter((key) => !seen.has(key))).toEqual([]); // and each was on the wire
     // the renamed keys, pinned: a consumer filters on these
     for (const key of ['lk.room_id', 'lk.participant_id', 'lk.track_id', 'lk.track_source']) {
       expect(names.has(key), key).toBe(true);
     }
     expect(names.has('lk.pii.room_name') && names.has('lk.pii.participant_identity')).toBe(true);
-    expect(values.has('lk.disconnect_reason=RECONNECT_FAILED')).toBe(true);
-    expect(values.has('lk.disconnect_reason=CLIENT_INITIATED')).toBe(true);
+    const reasons = records.map((r) => r.attributes['lk.disconnect_reason']);
+    expect(reasons).toEqual(expect.arrayContaining(['RECONNECT_FAILED', 'CLIENT_INITIATED']));
     expect(names.size).toBeGreaterThan(70);
   });
 
@@ -655,7 +678,7 @@ describe('pipeline', () => {
     expect(Object.keys(two.stats()).filter((k) => k.startsWith('dropped.'))).toEqual([]);
   });
 
-  test('a host store without `replace` never splits: the parent stays whole and waits for the backoff', async () => {
+  test('a host store without `replace` never splits: a batch the collector finds too large is dropped and counted, never retried', async () => {
     const bare = (slots: number): TelemetryStorage => {
       const memory = new MemoryStorage(1 << 20, slots);
       return {
@@ -666,18 +689,47 @@ describe('pipeline', () => {
         clear: () => memory.clear(),
       };
     };
-    mockFetch([{ status: 413 }, { status: 413 }]);
-    for (const slots of [1, 2]) {
-      const one = new Pipeline();
-      one.storage = bare(slots);
-      const scope = connectedScope(one);
-      for (const name of ['a', 'b']) scope.emit(`custom.${name}`);
-      await one.flush();
-      expect(one.storage.pending()).toHaveLength(1);
-      expect(parseBatchId(one.storage.pending()[0])?.records).toBe(2);
-      expect(Object.keys(one.stats()).filter((k) => k.startsWith('dropped.'))).toEqual([]);
-      expect(one.stats()['uploads.failed']).toBe(1);
-    }
+    const calls = mockFetch([{ status: 413 }]);
+    const one = new Pipeline();
+    one.storage = bare(2);
+    const scope = connectedScope(one);
+    for (const name of ['a', 'b']) scope.emit(`custom.${name}`);
+    await flushed(one);
+    vi.advanceTimersByTime(10 * 60_000);
+    await flushed(one);
+    expect(calls).toHaveLength(1); // the same body is not sent for the same answer
+    expect(one.storage.pending()).toHaveLength(0);
+    expect(one.stats()['dropped.oversized']).toBe(2);
+  });
+
+  test('a store that has no room for the halves keeps the parent whole and waits for the backoff', async () => {
+    mockFetch([{ status: 413 }]);
+    const one = new Pipeline();
+    one.storage = new MemoryStorage(1 << 20, 1); // one slot: two halves never fit
+    const scope = connectedScope(one);
+    for (const name of ['a', 'b']) scope.emit(`custom.${name}`);
+    await one.flush();
+    expect(one.storage.pending()).toHaveLength(1);
+    expect(parseBatchId(one.storage.pending()[0])?.records).toBe(2);
+    expect(Object.keys(one.stats()).filter((k) => k.startsWith('dropped.'))).toEqual([]);
+    expect(one.stats()['uploads.failed']).toBe(1);
+  });
+
+  test('an opt-out whose store cannot clear deletes batch by batch and says locally what stayed', async () => {
+    mockFetch([{ status: 503 }]);
+    const store = new MemoryStorage(1 << 20, 10);
+    store.clear = () => {
+      throw new Error('locked');
+    };
+    pipeline.storage = store;
+    connectedScope(pipeline).emit('custom.cached');
+    await pipeline.flush(); // 503: the batch stays in the store
+    expect(store.pending()).toHaveLength(1);
+    const warned = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    pipeline.disable();
+    expect(store.pending()).toHaveLength(0);
+    expect(warned).toHaveBeenCalledWith(expect.stringContaining('opt-out'), { left: 0 });
+    warned.mockRestore();
   });
 
   test('a batch the store will not delete is never sent again', async () => {
@@ -761,20 +813,32 @@ describe('pipeline', () => {
     expect(Object.keys(pipeline.stats()).filter((k) => k.startsWith('dropped.'))).toEqual([]);
   });
 
-  test('the collector override never carries a bearer, cached Cloud batches included', async () => {
+  test('the collector override and Cloud never mix: no bearer, no cached Cloud batch, and nothing of the override goes to Cloud', async () => {
     const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '60' } }]);
     const scope = connectedScope(pipeline);
     scope.emit('custom.cloud');
     await pipeline.flush(); // 503: the batch stays cached, the project's token is known
     expect(calls[0].headers.Authorization).toBeDefined();
     pipeline.endpoint = 'http://collector.test';
+    connectedScope(pipeline).emit('custom.local');
     await flushed(pipeline);
     const toCollector = calls.slice(1);
-    expect(toCollector.length).toBeGreaterThanOrEqual(1);
-    for (const call of toCollector) {
-      expect(call.url).toMatch(/^http:\/\/collector\.test\/v1\//);
-      expect(call.headers.Authorization).toBeUndefined();
-    }
+    expect(toCollector).toHaveLength(1);
+    expect(toCollector[0].url).toMatch(/^http:\/\/collector\.test\/v1\//);
+    expect(toCollector[0].headers.Authorization).toBeUndefined();
+    expect(await textOf(toCollector[0])).toContain('custom.local');
+    expect(await textOf(toCollector[0])).not.toContain('custom.cloud'); // the Cloud batch waits
+    expect(pipeline.stats().cached).toBe(1);
+    // and back: what was captured for the override is never sent to a Cloud project
+    connectedScope(pipeline).emit('custom.local-2'); // captured for the override, not sent yet
+    pipeline.endpoint = undefined;
+    vi.advanceTimersByTime(61_000); // past the project's pause
+    await flushed(pipeline);
+    const toCloud = calls.slice(2);
+    expect(toCloud.every((call) => call.url.startsWith('https://proj-abc.livekit.cloud/'))).toBe(
+      true,
+    );
+    expect((await Promise.all(toCloud.map(textOf))).join()).not.toContain('custom.local');
   });
 
   test('a refused token is never sent again before it expires, one without exp never in the process, all gone at opt-out', async () => {
@@ -946,12 +1010,17 @@ describe('pipeline', () => {
     installed.endpoint = 'http://127.0.0.1:1';
     room.setServer('ws://localhost:7880', 'no-token');
     room.setRoom({ sid: 'RM', name: 'masked' });
-    const ownLogger = getLogger('livekit-room', () => ({ room: 'masked', [LOG_OWNER]: room }));
+    const ownLogger = getLogger('livekit-room', () => ({
+      room: 'masked',
+      [LOG_OWNER]: room.traceId,
+    }));
     ownLogger.warn(`token ${granted()} leaked`);
     await installed.flush();
     const line = seen.find((r) => r.kind === 'log' && r.body?.startsWith('token '));
     expect(line?.body).toBe('token <jwt> leaked');
     expect(line?.attributes['lk.pii.room_name']).toBe('masked');
+    room.disconnected();
+    await installed.flush(); // nothing of this Room is left in flight for the next test
   });
 
   test('a Room reused for another project ships nothing of the first project there', async () => {
@@ -1025,17 +1094,23 @@ describe('pipeline', () => {
     expect(reads).toEqual(['publisher']);
   });
 
-  test('a runtime without WeakRef still collects; a Room line without a carrier is dropped and counted, never thrown', () => {
+  test('a runtime without WeakRef files a warning under its Room all the same', async () => {
+    vi.stubGlobal('WeakRef', undefined); // Hermes builds without it exist
     const installed = telemetry.pipeline;
-    telemetry.scope(); // installs the pipeline and the log capture
-    vi.stubGlobal('WeakRef', undefined);
-    const plain = new Pipeline();
-    expect(plain.disabled).toBe(false);
-    expect(telemetry.carrier(new TelemetryScope(plain))).toBeUndefined();
-    const before = installed.stats()['dropped.unattributed'] ?? 0;
-    getLogger('livekit-room', () => ({ room: 'r', [LOG_OWNER]: undefined })).warn('no carrier');
-    expect(installed.stats()['dropped.unattributed']).toBe(before + 1);
-    vi.unstubAllGlobals();
+    installed.endpoint = 'http://127.0.0.1:1';
+    const seen: TelemetryRecord[] = [];
+    installed.onBatch = (batch) => seen.push(...batch);
+    mockFetch([]);
+    const room = telemetry.scope(); // installs the pipeline and the log capture
+    room.setServer('ws://localhost:7880', 'no-token');
+    getLogger('livekit-room', () => ({ room: 'r', [LOG_OWNER]: room.traceId })).warn('no WeakRef');
+    await installed.flush();
+    const line = seen.find((r) => r.kind === 'log' && r.body === 'no WeakRef');
+    expect(line?.attributes['session.id']).toBe(room.traceId);
+    room.disconnected();
+    await installed.flush();
+    installed.onBatch = undefined;
+    installed.endpoint = undefined;
   });
 
   test('a warning goes to the Room whose logger carried it, by identity; a Room-shaped context with no scope is dropped and counted', async () => {
@@ -1049,7 +1124,11 @@ describe('pipeline', () => {
     selfHosted.setServer('ws://localhost:7880', 'no-token');
     // the Room's own logger, before the join: an empty identity, and the scope riding the context
     const ownedBy = (scope: TelemetryScope) =>
-      getLogger('livekit-room', () => ({ room: '', roomID: undefined, [LOG_OWNER]: scope }));
+      getLogger('livekit-room', () => ({
+        room: '',
+        roomID: undefined,
+        [LOG_OWNER]: scope.traceId,
+      }));
     const plain = getLogger('livekit-room');
     plain.setLevel('silent');
     const before = telemetry.pipeline.stats()['dropped.unattributed'] ?? 0;
@@ -1066,32 +1145,274 @@ describe('pipeline', () => {
     getLogger('livekit-ctx-probe', () => ({
       room: '',
       roomID: undefined,
-      [LOG_OWNER]: cloud,
+      [LOG_OWNER]: cloud.traceId,
     })).warn('visible context unchanged');
     expect(Reflect.ownKeys(contexts[0])).toEqual(['room', 'roomID']);
     ownedBy(cloud).warn('for the cloud room');
-    const weak = telemetry.carrier(cloud);
-    expect(weak).toBeInstanceOf(WeakRef);
-    getLogger('livekit-room', () => ({ room: '', [LOG_OWNER]: weak })).warn('via the weak carrier');
     ownedBy(selfHosted).warn('from the self-hosted room'); // its Room's, which has no ingest
     plain.warn('room-shaped, nobody’s', { room: '', roomID: undefined });
-    plain.warn('for the process');
+    // No Room is named, and the two Rooms in a call do not share one project: nobody's.
+    plain.warn('for the process, two destinations');
+    selfHosted.disconnected();
+    ownedBy(selfHosted).warn('from a Room that left'); // no connection to file it under
+    plain.warn('for the process'); // every Room in a call sends to the one project
     await telemetry.pipeline.flush();
     const bodies = seen.filter((r): r is LogRecord => r.kind === 'log' && !r.eventName);
     expect(bodies.find((r) => r.body === 'for the cloud room')?.attributes['session.id']).toBe(
       cloud.traceId,
     );
-    expect(bodies.find((r) => r.body === 'via the weak carrier')?.attributes['session.id']).toBe(
-      cloud.traceId,
-    );
     expect(bodies.find((r) => r.body === 'from the self-hosted room')).toBeUndefined();
-    expect(telemetry.pipeline.stats()['policy.no_ingest']).toBe(policy + 1);
+    expect(telemetry.pipeline.stats()['policy.no_ingest']).toBeGreaterThan(policy);
     expect(bodies.find((r) => r.body?.startsWith('room-shaped'))).toBeUndefined();
-    expect(telemetry.pipeline.stats()['dropped.unattributed']).toBe(before + 1);
+    expect(bodies.find((r) => r.body === 'for the process, two destinations')).toBeUndefined();
+    expect(bodies.find((r) => r.body === 'from a Room that left')).toBeUndefined();
+    expect(telemetry.pipeline.stats()['dropped.unattributed']).toBe(before + 3);
     expect(bodies.find((r) => r.body === 'for the process')?.attributes['session.id']).toBe(
       telemetry.pipeline.processTraceId,
     );
     telemetry.pipeline.onBatch = undefined;
+  });
+
+  test('a Room’s capture failure and a warning that names no Room never reach another Room’s project', async () => {
+    const calls = mockFetch([]);
+    const denied = new DOMException('denied', 'NotAllowedError');
+    const cloud = connectedScope(pipeline);
+    const grantless = connectedScope(
+      pipeline,
+      jwt({ exp: future }),
+      'wss://proj-other.livekit.cloud',
+    );
+    const selfHosted = connectedScope(pipeline, 'no-token', 'ws://localhost:7880');
+    grantless.captureFailed(denied, 'microphone');
+    selfHosted.captureFailed(denied, 'camera');
+    pipeline.log('warn', 'a warning with no owner', 'livekit'); // three Rooms, three destinations
+    cloud.captureFailed(new DOMException('gone', 'NotFoundError'), 'screen_share');
+    await flushed(pipeline);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((call) => call.url.startsWith('https://proj-abc.livekit.cloud/'))).toBe(
+      true,
+    );
+    const text = (await Promise.all(calls.map(textOf))).join();
+    expect(text).toContain('screen_share');
+    for (const leaked of ['microphone', 'camera', 'a warning with no owner']) {
+      expect(text, leaked).not.toContain(leaked);
+    }
+    expect(pipeline.stats()['dropped.unattributed']).toBe(1);
+    expect(pipeline.stats()['policy.no_ingest']).toBe(2);
+    // Alone in a call, the Cloud Room's project is the only one such a warning can be about.
+    grantless.disconnected();
+    selfHosted.disconnected();
+    pipeline.log('warn', 'alone in a call', 'livekit');
+    await flushed(pipeline);
+    expect(await textOf(calls[calls.length - 1])).toContain('alone in a call');
+  });
+
+  test('an expired or refused token opts no Room in beside a valid bearer; the longer-lived bearer stays', async () => {
+    const calls = mockFetch([{ status: 401 }]);
+    const refusedToken = granted({ jti: 'refused' });
+    const first = connectedScope(pipeline, refusedToken);
+    first.emit('custom.a');
+    await flushed(pipeline); // 401: the collector refused this token
+    const longLived = jwt({ exp: future + 3600, observability: { write: true } });
+    first.refreshToken(longLived);
+    // A fresh Room on the same project, whose first token says "granted" but cannot be used:
+    const expired = connectedScope(pipeline, jwt({ exp: 1, observability: { write: true } }));
+    const refused = connectedScope(pipeline, refusedToken);
+    expect([expired.collects, refused.collects]).toEqual([false, false]);
+    expired.emit('custom.expired');
+    refused.emit('custom.refused');
+    // A second Room with a shorter-lived token joins and leaves: the first Room keeps its bearer.
+    const short = connectedScope(pipeline, granted({ jti: 'short' }));
+    short.disconnected();
+    await flushed(pipeline);
+    const sent = calls.slice(1);
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.every((call) => call.headers.Authorization === `Bearer ${longLived}`)).toBe(true);
+    const text = (await Promise.all(sent.map(textOf))).join();
+    expect(text).toContain('custom.a');
+    expect(text).not.toContain('custom.expired');
+    expect(text).not.toContain('custom.refused');
+  });
+
+  test('a 404 silence lifts only for a different usable token, never for the token the engine re-emits', async () => {
+    const calls = mockFetch([{ status: 404 }]);
+    const token = granted({ jti: 'at-404' });
+    const scope = connectedScope(pipeline, token);
+    scope.emit('custom.a');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1);
+    scope.refreshToken(token); // what every reconnect does
+    scope.refreshToken(jwt({ exp: future })); // a refresh without the grant
+    scope.refreshToken(jwt({ exp: 1, observability: { write: true } })); // granted, but expired
+    scope.emit('custom.kept'); // cached while silent: a second 404 would purge it
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1);
+    const next = granted({ jti: 'next' });
+    scope.refreshToken(next);
+    await flushed(pipeline);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].headers.Authorization).toBe(`Bearer ${next}`);
+    expect(await textOf(calls[1])).toContain('custom.kept');
+  });
+
+  test('a disconnect retires the connection: a late refresh, an event between calls and the next project get nothing of it', async () => {
+    const calls = mockFetch([]);
+    const scope = new TelemetryScope(pipeline);
+    scope.connectStarted(CLOUD, granted());
+    scope.setRoom({ sid: 'RM_A', participantIdentity: 'alice' });
+    scope.setAttribute('enduser.id', 'user-a');
+    scope.connectEnded('ok');
+    const late = scope.start('lk.publish'); // still open at the disconnect: it keeps A's identity
+    scope.disconnected(DisconnectReason.CLIENT_INITIATED);
+    scope.refreshToken(granted({ jti: 'late' })); // the old connection's refresh arrives late
+    expect(scope.host).toBeUndefined();
+    expect(pipeline.scopes.has(scope)).toBe(false);
+    expect(scope.attributes()).toEqual({ 'session.id': scope.traceId });
+    scope.emitCustom('between-calls'); // like one before the first connect: the next connection's
+    late.end('ok');
+    scope.connectStarted('wss://proj-b.livekit.cloud', jwt({ exp: future })); // B has no grant
+    scope.setRoom({ sid: 'RM_B', participantIdentity: 'bob' });
+    scope.connectEnded('ok');
+    scope.emitCustom('in-b');
+    scope.disconnected();
+    await flushed(pipeline);
+    expect(calls.every((call) => call.url.startsWith('https://proj-abc.livekit.cloud/'))).toBe(
+      true,
+    );
+    const toA = (await Promise.all(calls.map(textOf))).join();
+    for (const kept of ['RM_A', 'alice', 'user-a', 'lk.room.disconnected', 'lk.publish']) {
+      expect(toA, kept).toContain(kept);
+    }
+    for (const leaked of ['between-calls', 'RM_B', 'bob', 'in-b']) {
+      expect(toA, leaked).not.toContain(leaked);
+    }
+    // A granted third connection starts from nothing: no identity and no attribute of A.
+    scope.connectStarted('wss://proj-c.livekit.cloud', granted());
+    scope.connectEnded('ok');
+    scope.emitCustom('in-c');
+    await pipeline.flush(true); // in a call the upload allowance is bounded: force the rest out
+    const toC = calls.filter((call) => call.url.startsWith('https://proj-c.livekit.cloud/'));
+    const textC = (await Promise.all(toC.map(textOf))).join();
+    expect(textC).toContain('in-c');
+    for (const leaked of ['alice', 'user-a', 'RM_A']) expect(textC, leaked).not.toContain(leaked);
+  });
+
+  test('a Room without ingest holds no upload and arms no timer; the opt-out leaves no timer and no state', async () => {
+    const calls = mockFetch([]);
+    const cloud = connectedScope(pipeline);
+    const timers = vi.getTimerCount();
+    const grantless = new TelemetryScope(pipeline);
+    grantless.connectStarted(CLOUD, jwt({ exp: future })); // its connect never ends in this test
+    grantless.subscribeStarted({ sid: 'TR_1', kind: 'video' });
+    grantless.trackPublished('TR_2');
+    expect(vi.getTimerCount()).toBe(timers);
+    expect(grantless.statsPollIntervalMs()).toBe(pipeline.statsWindowMs / 2);
+    cloud.emit('custom.not-held');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1); // the grantless connect holds nobody's upload
+
+    // The opt-out, with a pending subscribe, an armed poller and a `getStats()` in flight.
+    let answer!: (report: RTCStatsReport) => void;
+    const reading = new Promise<RTCStatsReport>((resolve) => {
+      answer = resolve;
+    });
+    const poller = new StatsPoller(cloud, pipeline, {
+      peers: () => [{ getStats: () => reading }],
+      tracks: () => new Map(),
+    });
+    cloud.subscribeStarted({ sid: 'TR_3', kind: 'audio' });
+    poller.start();
+    await vi.advanceTimersByTimeAsync(1000); // the poll is reading now
+    const idle = new TelemetryScope(pipeline); // never connected: the purge does not visit it
+    idle.setAttribute('app.call_id', 'c-1');
+    pipeline.disable();
+    answer(new Map() as unknown as RTCStatsReport);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
+    idle.setAttribute('app.other', 'x'); // its first call after the opt-out drops what it kept
+    expect(idle.attributes()).toEqual({ 'session.id': idle.traceId });
+  });
+
+  test('a stats read from before a new subscribe intent does not complete it', async () => {
+    const records: TelemetryRecord[] = [];
+    pipeline.onBatch = (batch) => records.push(...batch);
+    mockFetch([]);
+    const scope = connectedScope(pipeline);
+    const track = { sid: 'TR_1', kind: 'video' as const };
+    const report = new Map([
+      ['in', { type: 'inbound-rtp', trackIdentifier: 'media', bytesReceived: 900 }],
+    ]) as unknown as RTCStatsReport;
+    const tracks = new Map([['media', { ...track, direction: 'inbound' as const }]]);
+    scope.subscribed(track);
+    const readAt = Date.now(); // a `getStats()` call starts here, and answers late
+    scope.recordPeerStats(report, tracks); // the first subscription's media
+    scope.trackEnded('TR_1'); // unsubscribed
+    vi.advanceTimersByTime(50);
+    scope.subscribeStarted(track); // the app asks again
+    scope.recordPeerStats(report, tracks, readAt); // the old read lands: the old receiver's bytes
+    scope.subscribed(track);
+    vi.advanceTimersByTime(50);
+    scope.recordPeerStats(report, tracks); // the new receiver's first reading
+    await pipeline.flush();
+    const subscribes = records.filter(
+      (r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe',
+    );
+    expect(subscribes.map((span) => span.events.map((event) => event.name))).toEqual([
+      ['subscribed', 'first_media'],
+      ['subscribed', 'first_media'],
+    ]);
+    // the old read completed nothing: the second span's first media is the new reading
+    expect(subscribes[1].events[1].timeMs - subscribes[1].startMs).toBe(50);
+  });
+
+  test('a reconnect that recovers the initial join ends with the connect and holds nothing after it', async () => {
+    const calls = mockFetch([]);
+    const records: TelemetryRecord[] = [];
+    pipeline.onBatch = (batch) => records.push(...batch);
+    const scope = new TelemetryScope(pipeline);
+    scope.connectStarted(CLOUD, granted());
+    scope.reconnectAttempt('full', ReconnectReason.RR_SIGNAL_DISCONNECTED);
+    scope.connectEnded('ok'); // core reports no `reconnected` for a restart inside the join
+    expect(scope.reconnecting).toBe(false);
+    scope.emit('custom.after');
+    await flushed(pipeline);
+    expect(calls.length).toBeGreaterThan(0); // not held
+    const reconnect = records.find((r) => r.kind === 'span' && r.name === 'lk.reconnect');
+    expect(reconnect?.attributes['lk.outcome']).toBe('ok');
+  });
+
+  test('a cached batch that the encoder cannot write is dropped, and the batch behind it still goes', async () => {
+    const calls = mockFetch([]);
+    const scope = connectedScope(pipeline);
+    const meta = {
+      timeMs: Date.now() - 1000,
+      records: 1,
+      kind: 'logs' as const,
+      host: scope.host!,
+    };
+    // An earlier launch left a log record without a severity: it passes the shape check.
+    const broken = [{ kind: 'log', timeMs: Date.now(), attributes: {} }] as never;
+    pipeline.storage.put(batchId(meta, 1), encodeBatch(broken));
+    scope.emit('custom.behind');
+    await flushed(pipeline);
+    expect(pipeline.stats()['dropped.corrupt']).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(await textOf(calls[0])).toContain('custom.behind');
+    expect(pipeline.stats().cached).toBe(0);
+  });
+
+  test('an empty string attribute is sent as an empty string, not as a key without a value', () => {
+    const record: LogRecord = {
+      kind: 'log',
+      timeMs: 1,
+      severity: 'info',
+      attributes: { 'app.empty': '' },
+    };
+    const bytes = Array.from(encode([record], {}));
+    const key = Array.from(new TextEncoder().encode('app.empty'));
+    const at = bytes.findIndex((_, i) => key.every((byte, k) => bytes[i + k] === byte));
+    // KeyValue.value (field 2), a message of two bytes: AnyValue.string_value (field 1), length 0
+    expect(bytes.slice(at + key.length, at + key.length + 4)).toEqual([0x12, 0x02, 0x0a, 0x00]);
   });
 
   test('a record keeps its capture-time collection decision, whatever the Room connects to next', async () => {
@@ -1102,6 +1423,8 @@ describe('pipeline', () => {
     scope.connectStarted('ws://localhost:7880', 'no-token'); // self-hosted: nothing of it is ever sent
     scope.connectEnded('ok');
     const selfHosted = scope.start('lk.publish');
+    expect(selfHosted.ended).toBe(true); // no ingest: never opened, so nothing to adopt later
+    scope.emit('custom.self-hosted');
     scope.connectStarted('wss://proj-b.livekit.cloud', granted()); // reused for a Cloud project
     scope.connectEnded('ok');
     const cloud = scope.start('lk.publish');

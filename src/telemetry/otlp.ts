@@ -78,15 +78,16 @@ class Writer {
     this.varint(value);
   }
 
-  bytes(field: number, value: Uint8Array) {
-    if (value.length === 0) return;
+  /** `writeEmpty`: the field is one of a `oneof`, where an empty value is still a value. */
+  bytes(field: number, value: Uint8Array, writeEmpty = false) {
+    if (value.length === 0 && !writeEmpty) return;
     this.tag(field, 2);
     this.varint(value.length);
     this.push(value);
   }
 
-  string(field: number, value: string) {
-    this.bytes(field, encoder.encode(value));
+  string(field: number, value: string, writeEmpty = false) {
+    this.bytes(field, encoder.encode(value), writeEmpty);
   }
 
   /** A `fixed64` of nanoseconds since the epoch, from milliseconds — exact in two 32-bit halves, no BigInt. */
@@ -134,7 +135,7 @@ function hexBytes(hex: string): Uint8Array {
 }
 
 function anyValue(w: Writer, value: AttributeValue) {
-  if (typeof value === 'string') w.string(1, value);
+  if (typeof value === 'string') w.string(1, value, true);
   else if (typeof value === 'boolean') w.uint(2, value ? 1 : 0);
   else if (Number.isInteger(value) && value >= 0) w.uint(3, value);
   else w.double(4, value);

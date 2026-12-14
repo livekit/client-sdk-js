@@ -49,6 +49,10 @@ export interface TelemetryRoomApi {
   /**
    * Sets a correlation attribute (`app.call_id`, `enduser.id`, …) carried by this room's subsequent
    * telemetry records; `null` removes it. Same limits as {@link emitTelemetryEvent}.
+   *
+   * The attributes end with the connection: after a disconnect the room carries none, so that a
+   * room that connects again, maybe for another user or project, does not repeat them. Set them
+   * again before or after the next `connect()`.
    */
   setTelemetryAttribute(key: string, value: string | null): void;
 }
@@ -65,7 +69,7 @@ const SOURCES: Record<string, string> = {
 const sourceOf = (source?: string) =>
   source === undefined ? undefined : (SOURCES[source] ?? LkTrackSource.SOURCE_UNKNOWN);
 
-const CAPTURE_DEVICES: Record<string, 'camera' | 'microphone' | 'screen_share'> = {
+const CAPTURE_DEVICES: Record<string, LkDeviceCaptureDevice> = {
   [Track.Source.Camera]: LkDeviceCaptureDevice.CAMERA,
   [Track.Source.Microphone]: LkDeviceCaptureDevice.MICROPHONE,
   [Track.Source.ScreenShare]: LkDeviceCaptureDevice.SCREEN_SHARE,
@@ -216,8 +220,9 @@ export const telemetry = {
           break;
         }
         case 'captureFailed': {
+          // The Room's own event: it goes to the Room's project, or nowhere.
           const device = CAPTURE_DEVICES[event.source];
-          if (device) runtime.captureFailed(event.error, device);
+          if (device) scope.captureFailed(event.error, device);
           break;
         }
         case 'disconnected': {
@@ -241,24 +246,52 @@ export const telemetry = {
         emitTelemetryEvent: (name, attributes = {}) => scope.emitCustom(name, attributes),
         setTelemetryAttribute: (key, value) => scope.setAttribute(key, value),
       },
-      // Telemetry files a warning under the room that logged it, by identity, not by name.
-      logOwner: runtime.carrier(scope),
+      // Telemetry files a warning under the room that logged it, by identity, not by name. The
+      // key is a plain string, so a log context that something retains keeps no room alive.
+      logOwner: scope.traceId,
       onEngineCreated(engine) {
+        // An engine that the room replaced can still emit: only the current one speaks for it.
+        const current =
+          <A extends unknown[]>(handle: (...args: A) => void) =>
+          (...args: A) => {
+            if (room.engine === engine) handle(...args);
+          };
         engine
-          .on(EngineEvent.SignalOpened, () => {
-            // The join request goes out on the open socket; its answer is `join_recv`.
-            scope.connectStep(CHECKPOINT_WS_OPEN);
-            scope.connectStep(CHECKPOINT_SIGNAL);
-          })
-          .on(EngineEvent.TransportsCreated, () => scope.connectStep(CHECKPOINT_PC_CREATED))
-          .on(EngineEvent.Resuming, (reason) => scope.reconnectAttempt('quick', reason))
-          .on(EngineEvent.Restarting, (reason) => scope.reconnectAttempt('full', reason))
-          .on(EngineEvent.Resumed, () => scope.reconnectEnded('ok'))
-          .on(EngineEvent.TokenRefreshed, (token) => scope.refreshToken(token))
-          .on(EngineEvent.RoomMoved, (moved) => {
-            if (moved.token) scope.refreshToken(moved.token);
-            if (moved.participant) scope.setRoom({ participantSid: moved.participant.sid });
-          });
+          .on(
+            EngineEvent.SignalOpened,
+            current(() => {
+              // The join request goes out on the open socket; its answer is `join_recv`.
+              scope.connectStep(CHECKPOINT_WS_OPEN);
+              scope.connectStep(CHECKPOINT_SIGNAL);
+            }),
+          )
+          .on(
+            EngineEvent.TransportsCreated,
+            current(() => scope.connectStep(CHECKPOINT_PC_CREATED)),
+          )
+          .on(
+            EngineEvent.Resuming,
+            current((reason) => scope.reconnectAttempt('quick', reason)),
+          )
+          .on(
+            EngineEvent.Restarting,
+            current((reason) => scope.reconnectAttempt('full', reason)),
+          )
+          .on(
+            EngineEvent.Resumed,
+            current(() => scope.reconnectEnded('ok')),
+          )
+          .on(
+            EngineEvent.TokenRefreshed,
+            current((token) => scope.refreshToken(token)),
+          )
+          .on(
+            EngineEvent.RoomMoved,
+            current((moved) => {
+              if (moved.token) scope.refreshToken(moved.token);
+              if (moved.participant) scope.setRoom({ participantSid: moved.participant.sid });
+            }),
+          );
       },
       // Telemetry never throws into the room: a failing handler is dropped and logged at debug.
       onDiagnostic: (event) => safe(() => observe(event), undefined),

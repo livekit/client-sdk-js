@@ -215,9 +215,9 @@ export interface CoreSlots {
   videoPublisher: VideoPublisher;
   /**
    * What the room's log contexts carry under `LOG_OWNER` (`telemetry`), so a warning is filed
-   * under the room that logged it.
+   * under the room that logged it. A plain value, never an object that could keep the room alive.
    */
-  logOwner: object;
+  logOwner: string;
 }
 
 /**

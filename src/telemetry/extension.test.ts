@@ -15,6 +15,10 @@ import type { TelemetryScope } from './scope';
 const diagnose = (room: { localParticipant: { diagnose?: (event: RoomDiagnostic) => void } }) =>
   room.localParticipant.diagnose!;
 
+/** The room's scope, by the key its log lines carry. Only a room in a call has one to find. */
+const scopeOf = (room: { logOwner?: string }): TelemetryScope =>
+  Array.from(runtime.pipeline.scopes).find((scope) => scope.traceId === room.logOwner)!;
+
 async function recorded(run: () => void): Promise<TelemetryRecord[]> {
   const records: TelemetryRecord[] = [];
   runtime.pipeline.onBatch = (batch) => records.push(...batch);
@@ -120,12 +124,10 @@ describe('telemetry extension', () => {
         publication: { ...publication, trackSid: 'TR_left' } as never,
       };
       report({ type: 'subscribed', publication: left.publication, participant: left.participant });
-      (room.logOwner as WeakRef<TelemetryScope>)
-        .deref()!
-        .recordPeerStats(
-          new Map([['in', { type: 'inbound-rtp', trackIdentifier: 'media', bytesReceived: 1 }]]),
-          new Map([['media', { sid: 'TR_left', kind: 'video', direction: 'inbound' }]]),
-        );
+      scopeOf(room).recordPeerStats(
+        new Map([['in', { type: 'inbound-rtp', trackIdentifier: 'media', bytesReceived: 1 }]]),
+        new Map([['media', { sid: 'TR_left', kind: 'video', direction: 'inbound' }]]),
+      );
       report({ type: 'trackEnded', trackSid: 'TR_left', desired: true });
       report({ ...left, status: Desired });
       report({ type: 'trackEnded', trackSid: 'TR_left' });
@@ -146,6 +148,34 @@ describe('telemetry extension', () => {
       'lk.pii.remote_participant_identity': 'remote',
       'error.type': 'track_notfound',
     });
+  });
+
+  test('a publish that comes back through its own reservation is one attempt, reported once', async () => {
+    const participant = new Room().localParticipant as unknown as {
+      diagnose: (event: RoomDiagnostic) => void;
+      publishSpanned: (
+        track: object,
+        options: undefined,
+        republish: boolean,
+        plan?: object,
+      ) => Promise<unknown>;
+      publishOrRepublishTrack: () => Promise<unknown>;
+    };
+    const events: string[] = [];
+    participant.diagnose = (event) => events.push(event.type);
+    const track = { kind: 'audio', mediaStreamTrack: {} };
+    const publishing = vi
+      .spyOn(participant, 'publishOrRepublishTrack')
+      // the pre-connect path: the reservation's attachment re-enters with the same media
+      .mockImplementationOnce(() => participant.publishSpanned(track, undefined, false, {}))
+      .mockResolvedValueOnce({ trackSid: 'TR_once' });
+    await participant.publishSpanned(track, undefined, false);
+    expect(publishing).toHaveBeenCalledTimes(2);
+    expect(events).toEqual(['publishStarted', 'publishEnded']);
+    // and the next publish of the same media is a new attempt
+    publishing.mockResolvedValueOnce({ trackSid: 'TR_again' });
+    await participant.publishSpanned(track, undefined, true);
+    expect(events).toHaveLength(4);
   });
 
   test("a warning about the app's own data exports a fixed message; the local log keeps the detail", async () => {

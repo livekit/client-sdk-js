@@ -7,6 +7,26 @@ import {
   ATTR_LK_LOG_LOGGER,
   ATTR_LK_LOG_SOURCE,
   ATTR_LK_TELEMETRY_CACHE_BATCHES,
+  ATTR_LK_TELEMETRY_CACHE_DELETE_ERRORS,
+  ATTR_LK_TELEMETRY_CACHE_LIST_ERRORS,
+  ATTR_LK_TELEMETRY_CACHE_READ_ERRORS,
+  ATTR_LK_TELEMETRY_CACHE_WRITE_ERRORS,
+  ATTR_LK_TELEMETRY_DROPPED_CACHE_ERROR,
+  ATTR_LK_TELEMETRY_DROPPED_CACHE_FULL,
+  ATTR_LK_TELEMETRY_DROPPED_CORRUPT,
+  ATTR_LK_TELEMETRY_DROPPED_EXPIRED,
+  ATTR_LK_TELEMETRY_DROPPED_INVALID,
+  ATTR_LK_TELEMETRY_DROPPED_OVERSIZED,
+  ATTR_LK_TELEMETRY_DROPPED_QUEUE_FULL,
+  ATTR_LK_TELEMETRY_DROPPED_RATE_LIMITED,
+  ATTR_LK_TELEMETRY_DROPPED_REJECTED,
+  ATTR_LK_TELEMETRY_DROPPED_UNATTRIBUTED,
+  ATTR_LK_TELEMETRY_HOLDS_CAPPED,
+  ATTR_LK_TELEMETRY_UPLOADS_BYTES,
+  ATTR_LK_TELEMETRY_UPLOADS_FAILED,
+  ATTR_LK_TELEMETRY_UPLOADS_SENT,
+  ATTR_LK_TELEMETRY_UPLOADS_TIMEOUTS,
+  ATTR_LK_TELEMETRY_UPLOADS_UNAUTHORIZED,
   EVENT_LK_TELEMETRY_REPORT,
   LkLogSource,
 } from '@livekit/protocol/semconv';
@@ -58,8 +78,41 @@ const MAX_DELETING = 2 * MAX_CACHE_BATCHES;
 const MAX_BATCHES_PER_UPLOAD = 4;
 const HOLD_CAP_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** The self-report: each local counter and the registry attribute it is reported as. */
+const REPORTED: Record<string, string> = {
+  'cache.delete_errors': ATTR_LK_TELEMETRY_CACHE_DELETE_ERRORS,
+  'cache.list_errors': ATTR_LK_TELEMETRY_CACHE_LIST_ERRORS,
+  'cache.read_errors': ATTR_LK_TELEMETRY_CACHE_READ_ERRORS,
+  'cache.write_errors': ATTR_LK_TELEMETRY_CACHE_WRITE_ERRORS,
+  'dropped.cache_error': ATTR_LK_TELEMETRY_DROPPED_CACHE_ERROR,
+  'dropped.cache_full': ATTR_LK_TELEMETRY_DROPPED_CACHE_FULL,
+  'dropped.corrupt': ATTR_LK_TELEMETRY_DROPPED_CORRUPT,
+  'dropped.expired': ATTR_LK_TELEMETRY_DROPPED_EXPIRED,
+  'dropped.invalid': ATTR_LK_TELEMETRY_DROPPED_INVALID,
+  'dropped.oversized': ATTR_LK_TELEMETRY_DROPPED_OVERSIZED,
+  'dropped.queue_full': ATTR_LK_TELEMETRY_DROPPED_QUEUE_FULL,
+  'dropped.rate_limited': ATTR_LK_TELEMETRY_DROPPED_RATE_LIMITED,
+  'dropped.rejected': ATTR_LK_TELEMETRY_DROPPED_REJECTED,
+  'dropped.unattributed': ATTR_LK_TELEMETRY_DROPPED_UNATTRIBUTED,
+  'holds.capped': ATTR_LK_TELEMETRY_HOLDS_CAPPED,
+  'uploads.bytes': ATTR_LK_TELEMETRY_UPLOADS_BYTES,
+  'uploads.failed': ATTR_LK_TELEMETRY_UPLOADS_FAILED,
+  'uploads.sent': ATTR_LK_TELEMETRY_UPLOADS_SENT,
+  'uploads.timeouts': ATTR_LK_TELEMETRY_UPLOADS_TIMEOUTS,
+  'uploads.unauthorized': ATTR_LK_TELEMETRY_UPLOADS_UNAUTHORIZED,
+};
+/** A server URL's origin, for the local log: never its path, query or credentials. */
+const originOf = (serverUrl: string) => {
+  try {
+    return new URL(serverUrl).host;
+  } catch {
+    return 'invalid';
+  }
+};
 const FLOOD_LIMIT = 300;
 const FLOOD_WINDOW_MS = 10 * 60_000;
+/** Distinct projects and distinct non-Cloud origins a long-lived process remembers. */
+const MAX_PROJECTS = 32;
 
 interface Project {
   token?: string;
@@ -70,8 +123,10 @@ interface Project {
   refused: Map<string, number>;
   pausedUntil: number;
   failures: number;
-  /** `process` after the owner's opt-out answer; `token` after a 404, until the next token. */
+  /** `process` after the owner's opt-out answer; `token` after a 404, until a different usable token. */
   silent?: 'process' | 'token';
+  /** The token that was current when the collector answered 404: seeing it again lifts nothing. */
+  silentToken?: string;
 }
 
 export class Pipeline {
@@ -199,9 +254,20 @@ export class Pipeline {
     this.processRecord({ severity, eventName, body: eventName, attributes: withName });
   }
 
+  /**
+   * An SDK warning that names no Room. It may still be about one (a module logger inside a Room's
+   * call), so it is exported only when it cannot be another project's: every Room in a call sends
+   * to one and the same project. Otherwise it is dropped and counted.
+   */
   log(severity: 'warn' | 'error', body: string, logger: string) {
+    const hosts = new Set(Array.from(this.scopes, (scope) => scope.host));
+    const [host] = hosts;
+    if (hosts.size !== 1 || host === undefined) {
+      this.count('dropped.unattributed');
+      return;
+    }
     const attributes = { [ATTR_LK_LOG_SOURCE]: LkLogSource.SDK, [ATTR_LK_LOG_LOGGER]: logger };
-    this.processRecord({ severity, body, attributes });
+    this.processRecord({ severity, body, attributes, host });
   }
 
   /**
@@ -239,8 +305,20 @@ export class Pipeline {
   }
 
   private project(host: string): Project {
+    const known = this.projects.get(host);
+    if (known) return known;
+    // ponytail: at the bound the oldest project without a usable token goes, its pause and silence
+    // with it. A process that talks to more than 32 live projects needs a real reaper.
+    if (this.projects.size >= MAX_PROJECTS) {
+      for (const [old, project] of this.projects) {
+        if (this.usableToken(project)) continue;
+        this.projects.delete(old);
+        break;
+      }
+    }
     const fresh: Project = { refused: new Map(), pausedUntil: 0, failures: 0 };
-    return this.projects.get(host) ?? this.projects.set(host, fresh).get(host)!;
+    this.projects.set(host, fresh);
+    return fresh;
   }
 
   /** @internal The Room is in a call. */
@@ -257,14 +335,16 @@ export class Pipeline {
   /**
    * A Room's server URL and token (SPEC "Destination and credentials"). Returns the project host
    * the Room is routed to, `''` under the collector override, `undefined` when the Room has no
-   * ingest: a server that is not LiveKit Cloud, or a Room that never had a grant of its own
-   * (`granted`). Another Room's grant on the same project never opts a Room in.
+   * ingest: a server that is not LiveKit Cloud, or a Room without a usable grant of its own.
+   * `eligible`: this connection of the Room already had one. A token opts a Room in only when it
+   * carries the grant, is not expired and was not refused; another Room's token on the same
+   * project never does.
    */
   setServer(
     serverUrl: string,
     token: string,
     scope?: TelemetryScope,
-    granted = readToken(token).granted,
+    eligible = false,
   ): string | undefined {
     if (this.disabled) return undefined; // no credential is taken after the opt-out
     if (this.endpoint !== undefined) {
@@ -275,23 +355,37 @@ export class Pipeline {
     const host = cloudHost(serverUrl);
     if (!host) {
       // One local line (SPEC): a self-hosted or OSS server has no ingest for this Room's records.
-      if (!this.warned.has(serverUrl))
-        log.info(`telemetry: no LiveKit Cloud ingest for ${serverUrl}`);
-      this.warned.add(serverUrl);
+      // Only the origin is remembered and printed: a server URL can carry a query.
+      const origin = originOf(serverUrl);
+      if (!this.warned.has(origin) && this.warned.size < MAX_PROJECTS) {
+        log.info('telemetry: no LiveKit Cloud ingest for this server', { origin });
+        this.warned.add(origin);
+      }
       this.adopt(scope, undefined);
       return undefined;
     }
     const project = this.project(host);
     const claims = readToken(token);
-    // A token with the grant opts the project in (SPEC); a later token without the grant does
-    // not replace a granted one that is still valid.
-    project.granted = project.granted || claims.granted;
-    if (claims.granted && !claims.expired && !this.refused(project, token)) {
-      project.token = token;
-      project.expiresAt = claims.expiresAt;
+    const usable = claims.granted && !claims.expired && !this.refused(project, token);
+    project.granted = project.granted || usable;
+    if (usable) {
+      // One bearer per project. A token that would only end sooner than the one in use does not
+      // replace it: a second Room's short-lived token must not cut the first Room's uploads off.
+      // A 404 silences the project until a different usable token: the engine re-emits its
+      // current token on every reconnect, and that says nothing new about the project.
+      const lifts = project.silent === 'token' && token !== project.silentToken;
+      const current = this.usableToken(project);
+      const later = (project.expiresAt ?? Infinity) <= (claims.expiresAt ?? Infinity);
+      if (!current || later || lifts) {
+        project.token = token;
+        project.expiresAt = claims.expiresAt;
+      }
+      if (lifts) {
+        project.silent = undefined;
+        project.silentToken = undefined;
+      }
     }
-    if (project.silent === 'token') project.silent = undefined;
-    if (!granted) {
+    if (!eligible && !usable) {
       this.adopt(scope, undefined);
       return undefined;
     }
@@ -475,14 +569,21 @@ export class Pipeline {
       // own pause, silence or missing token only its batches.
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
       if (!force && (offline || this.held())) break;
+      // The collector override (local test runs) and Cloud never mix: a batch that was cached for
+      // a Cloud project is not sent to the override, and an override batch never goes to Cloud.
+      // Each waits in the cache for its own destination, or for its expiry.
+      if ((this.endpoint !== undefined) !== (meta.host === '')) continue;
       const project = this.project(meta.host);
-      // The collector override never sees a bearer, cached Cloud batches included.
       const token = this.endpoint === undefined ? this.usableToken(project) : undefined;
       const paused = project.silent || !token || project.pausedUntil > Date.now();
       if (this.endpoint === undefined && paused) continue;
       let records: TelemetryRecord[];
+      let encoded: Uint8Array;
       try {
+        // A cached batch can come from an earlier launch: one that does not decode, or that the
+        // encoder cannot write, is corrupt. It goes, and the batches behind it are not held up.
         records = decodeBatch(body);
+        encoded = encode(records, this.resource);
       } catch {
         this.discard(id);
         this.count('dropped.corrupt', meta.records);
@@ -496,7 +597,7 @@ export class Pipeline {
         this.endpoint !== undefined
           ? `${this.endpoint.replace(/\/$/, '')}/v1/${meta.kind}`
           : ingestUrl(meta.host, meta.kind);
-      const answer = await this.send(url, records, token);
+      const answer = await this.send(url, encoded, token);
       // An answer that lands after the opt-out is dropped: the purge already ran.
       if (this.disabled) break;
       const halves = this.settle(id, meta, records, project, token, answer);
@@ -564,18 +665,13 @@ export class Pipeline {
 
   private async send(
     url: string,
-    records: TelemetryRecord[],
+    encoded: Uint8Array,
     token: string | undefined,
   ): Promise<Answer & { bytes: number }> {
+    if (encoded.byteLength > MAX_BATCH_BYTES) return { kind: 'oversized', bytes: 0 }; // halved like a 413, before any request
     const controller = new AbortController();
     this.inFlight = controller;
     const timeout = unref(setTimeout(() => controller.abort('timeout'), EXPORT_TIMEOUT_MS));
-    const encoded = encode(records, this.resource);
-    if (encoded.byteLength > MAX_BATCH_BYTES) {
-      clearTimeout(timeout);
-      this.inFlight = undefined;
-      return { kind: 'oversized', bytes: 0 }; // halved like a 413, before any request
-    }
     try {
       const raw = await post(url, encoded, token, controller.signal);
       let rejected = 0;
@@ -639,7 +735,14 @@ export class Pipeline {
           replaced = false;
         }
         if (replaced) return parts.map(([partId]) => partId);
-        // A store without a transactional `replace` (see `TelemetryStorage`) keeps the parent whole.
+        if (this.cache instanceof WriteAheadCache && !this.cache.splits(id)) {
+          // The host's store cannot split at all, so the same body would get the same 413 on
+          // every retry until it expires: dropped now, and counted.
+          this.discard(id);
+          this.count('dropped.oversized', records.length);
+          break;
+        }
+        // No room for the halves right now: the parent stays whole and waits for the backoff.
         project.failures += 1;
         project.pausedUntil = Date.now() + backoffMs(project.failures);
         this.count('uploads.failed');
@@ -649,6 +752,7 @@ export class Pipeline {
       case 'gone':
         this.purgeProject(meta.host);
         project.silent = answer.kind === 'disabled' ? 'process' : 'token';
+        project.silentToken = token;
         break;
       case 'unauthorized':
         if (token) this.refuse(project, token);
@@ -689,10 +793,10 @@ export class Pipeline {
       [ATTR_LK_TELEMETRY_CACHE_BATCHES]: this.listed().length,
     };
     const always = ['uploads.sent', 'uploads.bytes', 'uploads.failed'];
-    for (const key of new Set([...always, ...Object.keys(this.counters)])) {
-      if (key.startsWith('policy.')) continue; // losses by policy are local only (SPEC)
+    // Only a counter that the registry names is reported. Losses by policy are local only (SPEC).
+    for (const [key, name] of Object.entries(REPORTED)) {
       const delta = (this.counters[key] ?? 0) - (this.reported[key] ?? 0);
-      if (delta || always.includes(key)) attributes[`lk.telemetry.${key}`] = delta;
+      if (delta || always.includes(key)) attributes[name] = delta;
     }
     this.reported = { ...this.counters };
     return {
@@ -721,7 +825,18 @@ export class Pipeline {
     try {
       this.storage.clear();
     } catch {
-      // a store that cannot clear keeps what it has; nothing new ever reaches it
+      // The store could not delete everything at once: delete batch by batch, and say so locally
+      // when something stays. Nothing is sent from this launch either way. A host's store must
+      // make `clear()` durable, because the opt-out is not remembered across launches.
+      let left = 0;
+      for (const id of this.listed()) {
+        try {
+          this.storage.remove(id);
+        } catch {
+          left += 1;
+        }
+      }
+      log.warn('telemetry: the cache could not delete every batch at the opt-out', { left });
     }
   }
 

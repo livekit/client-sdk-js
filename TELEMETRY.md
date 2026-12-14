@@ -39,9 +39,30 @@ host SDK that names itself with `setWrapperSdkInfo()` is named the same way in b
 
 A Room sends telemetry only when all of these are true: the server URL is a LiveKit Cloud project
 host over TLS, a token of this Room carried the observability grant under the current connection,
-and the app did not call `disableTelemetry()`. A Room on a self-hosted server, or one without a
-grant of its own, collects nothing and does not poll `getStats()` for telemetry. Another Room's
-grant on the same project never opts a Room in.
+and the app did not call `disableTelemetry()`. The token must be usable: a token that is expired,
+or that the collector refused, opts nothing in. A Room on a self-hosted server, or one without a
+grant of its own, collects nothing: it opens no span, holds no upload, arms no timer and does not
+poll `getStats()` for telemetry. Another Room's grant on the same project never opts a Room in.
+
+Only `*.livekit.cloud` hosts have an ingest. A custom domain in front of a Cloud project collects
+nothing. The SDK cannot tell from the URL that such a host is a Cloud project. It does not send
+records and a token to a host that it cannot name. Support for custom domains needs the server to
+name the ingest host in the join response.
+
+Each record goes to the project of the Room that made it, or nowhere. A capture failure is its
+Room's record. An SDK warning that names no Room is exported only while every Room in a call
+sends to one and the same project. In all other cases the SDK drops it and counts it as
+`dropped.unattributed`. Device state events and the self-report go to the project of the Room
+that connected last.
+
+A disconnect ends the connection for telemetry too. The Room keeps no destination, grant,
+identity or correlation attribute of it. A token refresh that arrives late changes nothing, and
+the next `connect()` starts from nothing. A project that answers 404 stays silent until a
+different usable token arrives.
+
+A collector override (`configureTelemetryHost({ endpoint })`) is for
+local test runs. Records captured under the override go only to the override, without a token.
+Batches that were cached for a Cloud project are never sent to the override.
 
 Exported log records are the SDK's own warn and error lines. Only the message text is exported,
 with credentials masked (a JWT, a bearer value, the user and password of a URL, a secret in a
@@ -51,5 +72,9 @@ that data in the context. Keep this rule when you add a warning. Room name and p
 identity travel in `lk.pii.*` attributes, so that a backend can drop or redact them as a group.
 
 `disableTelemetry()` is in effect when it returns. Nothing more is captured or uploaded, every
-record that was not sent yet is deleted, and no credential is kept. The call is not remembered
-across page loads, so an app calls it on every start before it creates the first Room.
+record that was not sent yet is deleted, no timer of the pipeline stays armed, and no credential
+is kept. The call is not remembered across page loads, so an app calls it on every start before
+it creates the first Room. In a browser the cache is in memory, so nothing outlives the page. A
+host with a persistent store (React Native) must make `clear()` durable: it throws when a batch
+stays, and it finishes the deletion at its next start. If `clear()` throws, the SDK deletes batch
+by batch and writes one local warning with the number of batches that stayed.

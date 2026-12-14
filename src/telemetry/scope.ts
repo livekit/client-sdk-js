@@ -1,10 +1,13 @@
 /**
  * One scope per Room: its trace id and attributes, its spans, its RTC windows and the two app
- * calls. A scope is never ended — a Room's last record is simply its last (SPEC).
+ * calls. A scope outlives its connections: `disconnected()` retires the connection (destination,
+ * grant, identity, correlation attributes), and the Room's next connect starts from nothing.
  */
 import { DisconnectReason, ReconnectReason } from '@livekit/protocol';
 import {
   ATTR_LK_CONNECT_ATTEMPT,
+  ATTR_LK_DEVICE_CAPTURE_DEVICE,
+  ATTR_LK_DEVICE_CAPTURE_REASON,
   ATTR_LK_DISCONNECT_REASON,
   ATTR_LK_LOG_LOGGER,
   ATTR_LK_LOG_SOURCE,
@@ -28,8 +31,10 @@ import {
   CHECKPOINT_JOIN_RECV,
   CHECKPOINT_PC_CREATED,
   CHECKPOINT_SUBSCRIBED,
+  EVENT_LK_DEVICE_CAPTURE_FAILED,
   EVENT_LK_ROOM_DISCONNECTED,
   EVENT_LK_RTC_STATS_SAMPLE,
+  type LkDeviceCaptureDevice,
   LkDisconnectReason,
   LkLogSource,
   SPAN_LK_CONNECT,
@@ -38,6 +43,7 @@ import {
   SPAN_LK_SUBSCRIBE,
 } from '@livekit/protocol/semconv';
 import log from '../logger';
+import { captureFailureReason } from './device';
 import {
   type Attributes,
   type LogRecord,
@@ -49,7 +55,6 @@ import {
   unref,
 } from './otlp';
 import type { Pipeline } from './pipeline';
-import { readToken } from './transport';
 import {
   type Layers,
   type Sample,
@@ -247,6 +252,11 @@ export class TelemetryScope {
   /** A subscribe intent wants the next `getStats()` within a second; the Room's poller listens here. */
   onWake?: () => void;
 
+  /** The opt-out reached this Room: its poller stops now, not at its next timer. */
+  onStop?: () => void;
+
+  private purged = false;
+
   private serverUrl?: string;
 
   identity: RoomIdentity = {};
@@ -260,9 +270,10 @@ export class TelemetryScope {
 
   private reconnectAttempts = 0;
 
+  /** `since`: when the intent began. A stats read that began earlier is not this intent's media. */
   private pending = new Map<
     string,
-    { span: TelemetrySpan; deadline: number; timer: ReturnType<typeof setTimeout> }
+    { span: TelemetrySpan; since: number; deadline: number; timer: ReturnType<typeof setTimeout> }
   >();
 
   private windows = new Map<string, { ref: TrackRef; window: StatsWindow }>();
@@ -288,9 +299,18 @@ export class TelemetryScope {
 
   constructor(private pipeline: Pipeline) {}
 
-  /** Nothing is captured after the opt-out. */
+  /**
+   * Nothing is captured after the opt-out. A Room in a call is purged by the opt-out itself; any
+   * other Room holds no timer, and drops what it still remembers here, at its first call after it.
+   */
   admits(): boolean {
+    if (this.pipeline.disabled && !this.purged) this.purge();
     return !this.pipeline.disabled;
+  }
+
+  /** A Room that is known to have no ingest opens no span, holds no upload and arms no timer. */
+  private get idle(): boolean {
+    return !this.admits() || this.collects === false;
   }
 
   private owner(): Owner {
@@ -322,10 +342,11 @@ export class TelemetryScope {
   setServer(serverUrl: string, token: string) {
     if (!this.admits()) return; // no destination or credential is retained after the opt-out
     this.serverUrl = serverUrl;
-    // A Room collects under a grant of its own only. A refresh may drop the grant (today's SFU
-    // does) without withdrawing it; another Room's grant on the same project never counts.
-    this.granted ||= readToken(token).granted;
+    // A Room collects under a usable grant of its own only: a token that is expired or that the
+    // collector refused opts nothing in, and another Room's grant on the same project never
+    // counts. A refresh may drop the grant (today's SFU does) without withdrawing it.
     this.host = this.pipeline.setServer(serverUrl, token, this, this.granted);
+    this.granted ||= this.host !== undefined;
     this.collects = this.host !== undefined;
     this.inCall = true;
     this.pipeline.activate(this);
@@ -403,8 +424,8 @@ export class TelemetryScope {
       this.owner(),
       parent?.spanId,
     );
-    if (!this.admits()) {
-      span.ended = true; // after the opt-out a span is handed out ended: no hold, no record
+    if (this.idle) {
+      span.ended = true; // opted out or no ingest: handed out ended, so no hold, no buffer, no record
       return guarded(span);
     }
     this.open.add(span);
@@ -436,6 +457,18 @@ export class TelemetryScope {
       host: owner.host,
     };
     this.pipeline.record(record, this, eventName === EVENT_LK_RTC_STATS_SAMPLE, owner);
+  }
+
+  /** A getUserMedia / getDisplayMedia failure of this Room: it goes where the Room's records go, or nowhere. */
+  captureFailed(error: unknown, device: LkDeviceCaptureDevice) {
+    this.emit(
+      EVENT_LK_DEVICE_CAPTURE_FAILED,
+      {
+        [ATTR_LK_DEVICE_CAPTURE_DEVICE]: device,
+        [ATTR_LK_DEVICE_CAPTURE_REASON]: captureFailureReason(error),
+      },
+      'warn',
+    );
   }
 
   /** The open connect or reconnect span: what a publish nests under. */
@@ -517,6 +550,9 @@ export class TelemetryScope {
   connectEnded(outcome: Outcome, error?: unknown) {
     endWith(this.connectSpan, outcome, error);
     this.connectSpan = undefined;
+    // A full reconnect that recovered the initial join ends with it: core reports no `reconnected`
+    // for it, and an open reconnect span would hold uploads for the whole call.
+    this.reconnectEnded(outcome, error);
   }
 
   /** One `lk.reconnect` span per reconnect cycle; a resume that turns into a restart is the same cycle, one attempt later. */
@@ -546,7 +582,7 @@ export class TelemetryScope {
 
   /** The intent to subscribe exists: autoSubscribe at publish or join, or a manual subscribe (SPEC: the core owns `lk.subscribe`). */
   subscribeStarted(track: SpanTrack) {
-    if (!this.admits() || this.pending.has(track.sid)) return;
+    if (this.idle || this.pending.has(track.sid)) return;
     const span = this.start(SPAN_LK_SUBSCRIBE, {
       attributes: {
         [ATTR_LK_TRACK_ID]: track.sid,
@@ -558,6 +594,7 @@ export class TelemetryScope {
     const end = scheduled(() => this.endSubscribe(track.sid, 'error', 'timed_out'));
     this.pending.set(track.sid, {
       span,
+      since: Date.now(),
       deadline: Date.now() + SUBSCRIBE_TIMEOUT_MS,
       timer: unref(setTimeout(end, SUBSCRIBE_TIMEOUT_MS)),
     });
@@ -610,13 +647,14 @@ export class TelemetryScope {
 
   /** A local track was published: its first reading is wanted soon. */
   trackPublished(sid: string) {
-    if (!this.admits()) return;
+    if (this.idle) return;
     this.unread.set(sid, Date.now() + UNREAD_TIMEOUT_MS);
     this.onWake?.();
   }
 
-  recordPeerStats(report: RTCStatsReport, tracks: Map<string, TrackRef>) {
-    if (this.pipeline.disabled) return;
+  /** `readAt`: when the `getStats()` call began. An answer can land long after the read. */
+  recordPeerStats(report: RTCStatsReport, tracks: Map<string, TrackRef>, readAt = Date.now()) {
+    if (this.idle) return;
     const now = Date.now();
     for (const { ref, layers } of peerSamples(report, tracks).values()) {
       const key = `${ref.sid}:${ref.direction}`;
@@ -635,7 +673,8 @@ export class TelemetryScope {
       this.unread.delete(ref.sid);
       if (ref.direction === 'inbound' && (sample.counters[ATTR_LK_RTC_BYTES] ?? 0) > 0) {
         const pending = this.pending.get(ref.sid);
-        if (pending) {
+        // A read that began before the intent shows the earlier subscription's bytes, not this one's.
+        if (pending && readAt >= pending.since) {
           pending.span.step(CHECKPOINT_FIRST_MEDIA);
           this.endSubscribe(ref.sid, 'ok');
         }
@@ -731,11 +770,34 @@ export class TelemetryScope {
     );
     this.inCall = false;
     this.pipeline.forget(this);
+    this.retire();
     this.pipeline.flush().catch(() => {});
+  }
+
+  /**
+   * The connection is over and its last records are queued under its owner. Nothing of it stays
+   * authoritative: a late token refresh finds no server, and an app event between two calls
+   * belongs to the next connection, like one before the first connect. A span that is still open
+   * keeps the identity it had.
+   */
+  private retire() {
+    const attributes = this.attributes();
+    this.open.forEach((span) => {
+      if (span.owner.connection === this.connection) span.owner.attributes = attributes;
+    });
+    this.connection += 1;
+    this.serverUrl = undefined;
+    this.host = undefined;
+    this.collects = undefined;
+    this.granted = false;
+    this.identity = {};
+    this.custom = Object.create(null);
   }
 
   /** The opt-out: every timer stopped, every open span closed and emptied, no identity, destination or attribute retained. */
   purge() {
+    this.purged = true;
+    this.onStop?.();
     for (const pending of this.pending.values()) clearTimeout(pending.timer);
     this.pending.clear();
     clearTimeout(this.windowTimer);

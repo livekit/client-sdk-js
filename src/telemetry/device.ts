@@ -15,13 +15,21 @@ import {
   EVENT_LK_DEVICE_MEMORY_CHANGED,
   EVENT_LK_DEVICE_NETWORK_CHANGED,
   EVENT_LK_DEVICE_THERMAL_CHANGED,
+  LkDeviceAppState,
+  LkDeviceCaptureReason,
+  type LkDeviceMemoryPressure,
+  type LkDeviceThermalState,
 } from '@livekit/protocol/semconv';
 import type { Attributes } from './otlp';
 
 export type NetworkType =
   'wifi' | 'cell' | 'wired' | 'vpn' | 'bluetooth' | 'other' | 'unavailable' | 'unknown';
 
-/** What a host reports about the device; every field optional, reported on change. */
+/**
+ * What a host reports about the device; every field optional, reported on change. The unions are
+ * spelled out so that the published types need no registry import; `changes()` stops compiling
+ * when one of them has a value that the registry does not define.
+ */
 export interface DeviceState {
   appState?: 'foreground' | 'background';
   networkType?: NetworkType;
@@ -36,7 +44,7 @@ export interface DeviceState {
 /** SPEC's cadence table; factors multiply, capped at 4×. */
 export function cadenceFactor(s: DeviceState): number {
   let factor = 1;
-  if (s.appState === 'background') factor *= 2;
+  if (s.appState === LkDeviceAppState.BACKGROUND) factor *= 2;
   if (s.networkConstrained) factor *= 2;
   if (s.lowPower) factor *= 2;
   factor *= { serious: 2, critical: 4 }[s.thermal as string] ?? 1;
@@ -53,7 +61,10 @@ export function changes(prev: DeviceState, next: DeviceState): Array<[string, At
   const changed = (...keys: Array<keyof DeviceState>) =>
     keys.some((k) => next[k] !== undefined && next[k] !== prev[k]);
   if (changed('appState')) {
-    out.push([EVENT_LK_DEVICE_APP_STATE_CHANGED, { [ATTR_LK_DEVICE_APP_STATE]: next.appState }]);
+    out.push([
+      EVENT_LK_DEVICE_APP_STATE_CHANGED,
+      { [ATTR_LK_DEVICE_APP_STATE]: next.appState satisfies LkDeviceAppState | undefined },
+    ]);
   }
   if (changed('networkType', 'networkExpensive', 'networkConstrained')) {
     out.push([
@@ -66,7 +77,10 @@ export function changes(prev: DeviceState, next: DeviceState): Array<[string, At
     ]);
   }
   if (changed('thermal')) {
-    out.push([EVENT_LK_DEVICE_THERMAL_CHANGED, { [ATTR_LK_DEVICE_THERMAL_STATE]: next.thermal }]);
+    out.push([
+      EVENT_LK_DEVICE_THERMAL_CHANGED,
+      { [ATTR_LK_DEVICE_THERMAL_STATE]: next.thermal satisfies LkDeviceThermalState | undefined },
+    ]);
   }
   if (changed('lowPower')) {
     out.push([
@@ -75,7 +89,12 @@ export function changes(prev: DeviceState, next: DeviceState): Array<[string, At
     ]);
   }
   if (changed('memory')) {
-    out.push([EVENT_LK_DEVICE_MEMORY_CHANGED, { [ATTR_LK_DEVICE_MEMORY_PRESSURE]: next.memory }]);
+    out.push([
+      EVENT_LK_DEVICE_MEMORY_CHANGED,
+      {
+        [ATTR_LK_DEVICE_MEMORY_PRESSURE]: next.memory satisfies LkDeviceMemoryPressure | undefined,
+      },
+    ]);
   }
   return out;
 }
@@ -98,7 +117,10 @@ export function observeBrowser(report: (state: DeviceState) => void): () => void
   };
   const update = () =>
     report({
-      appState: document.visibilityState === 'hidden' ? 'background' : 'foreground',
+      appState:
+        document.visibilityState === 'hidden'
+          ? LkDeviceAppState.BACKGROUND
+          : LkDeviceAppState.FOREGROUND,
       networkType:
         navigator.onLine === false ? 'unavailable' : (NETWORK[connection?.type ?? ''] ?? 'unknown'),
       networkExpensive: connection ? connection.type === 'cellular' : undefined,
@@ -118,17 +140,17 @@ export function observeBrowser(report: (state: DeviceState) => void): () => void
 }
 
 /** The getUserMedia failure taxonomy, from a `DOMException` name (SPEC `lk.device.capture.failed`). */
-const CAPTURE_REASONS: Record<string, string> = {
-  NotAllowedError: 'permission_denied',
-  PermissionDeniedError: 'permission_denied',
-  SecurityError: 'permission_denied',
-  NotFoundError: 'not_found',
-  DevicesNotFoundError: 'not_found',
-  OverconstrainedError: 'not_found',
-  NotReadableError: 'in_use',
-  TrackStartError: 'in_use',
-  AbortError: 'in_use',
+const CAPTURE_REASONS: Record<string, LkDeviceCaptureReason> = {
+  NotAllowedError: LkDeviceCaptureReason.PERMISSION_DENIED,
+  PermissionDeniedError: LkDeviceCaptureReason.PERMISSION_DENIED,
+  SecurityError: LkDeviceCaptureReason.PERMISSION_DENIED,
+  NotFoundError: LkDeviceCaptureReason.NOT_FOUND,
+  DevicesNotFoundError: LkDeviceCaptureReason.NOT_FOUND,
+  OverconstrainedError: LkDeviceCaptureReason.NOT_FOUND,
+  NotReadableError: LkDeviceCaptureReason.IN_USE,
+  TrackStartError: LkDeviceCaptureReason.IN_USE,
+  AbortError: LkDeviceCaptureReason.IN_USE,
 };
 
-export const captureFailureReason = (error: unknown) =>
-  (error instanceof Error && CAPTURE_REASONS[error.name]) || 'other';
+export const captureFailureReason = (error: unknown): LkDeviceCaptureReason =>
+  (error instanceof Error && CAPTURE_REASONS[error.name]) || LkDeviceCaptureReason.OTHER;

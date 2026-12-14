@@ -15,11 +15,16 @@ export interface TelemetryStorage {
   pending(): string[];
   read(id: string): Uint8Array | undefined;
   remove(id: string): void;
+  /**
+   * Delete every batch (the opt-out). It must throw when anything stays, and a persistent store
+   * must finish the deletion at its next start: the SDK does not remember the opt-out across
+   * launches, so what survives here is sent by the next launch.
+   */
   clear(): void;
   /**
    * Swap one batch for its parts in a single step, or change nothing and return `false` when they
    * would not fit (a 413 split: nothing else evicted in between). A store without it never splits:
-   * the batch stays whole and waits.
+   * a batch that the collector finds too large is dropped whole and counted.
    */
   replace?(id: string, parts: Array<[string, Uint8Array]>): boolean;
 }
@@ -117,6 +122,11 @@ export class WriteAheadCache implements TelemetryStorage {
 
   read(id: string): Uint8Array | undefined {
     return this.fallback.read(id) ?? this.primary.read(id);
+  }
+
+  /** Whether this batch can ever be split: it is in the memory fallback, or the host's store has a `replace`. */
+  splits(id: string): boolean {
+    return this.primary.replace !== undefined || this.fallback.read(id) !== undefined;
   }
 
   replace(id: string, parts: Array<[string, Uint8Array]>): boolean {
