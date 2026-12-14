@@ -1003,20 +1003,35 @@ describe('pipeline', () => {
     }).not.toThrow();
   });
 
-  test('SDK warnings reach the capture whatever the console level', () => {
-    const captured: Array<[LogLevel, unknown, string | undefined]> = [];
-    setLogCapture((level, msg, _context, name) => captured.push([level, msg, name]));
-    const logger = getLogger('livekit-telemetry-test');
-    setLogLevel('silent', undefined);
-    logger.setLevel('silent');
-    logger.warn(`token ${granted()} leaked`);
-    logger.error('boom');
-    logger.info('quiet');
+  test('a room’s warnings reach the capture whatever the console level; a logger without a room context never does', () => {
+    const captured: unknown[][] = [];
+    setLogCapture((level, msg, context, name, owner) =>
+      captured.push([level, msg, context, name, owner]),
+    );
+    const bare = getLogger('livekit-telemetry-test'); // what the public `getLogger()` hands out
+    bare.setLevel('silent');
+    const owned = getLogger('livekit-telemetry-test', () => ({
+      room: 'r',
+      [LOG_OWNER]: 'owner-1',
+    }));
+    owned.warn(`token ${granted()} leaked`);
+    owned.error('boom', { a: 1 });
+    owned.info('quiet');
+    owned.debug('telemetry: dropped a failing call');
+    bare.warn('pkg warning', { a: 1 });
+    bare.error('pkg error');
     setLogCapture(undefined);
-    logger.warn('after');
-    expect(captured.map(([level]) => level)).toEqual([LogLevel.warn, LogLevel.error]);
-    expect(captured[0][2]).toBe('livekit-telemetry-test');
-    expect(String(captured[0][1])).toContain(granted()); // raw here; masked by the pipeline
+    owned.warn('after');
+    expect(captured).toEqual([
+      [
+        LogLevel.warn,
+        `token ${granted()} leaked`,
+        { room: 'r' },
+        'livekit-telemetry-test',
+        'owner-1',
+      ], // raw here; masked by the pipeline
+      [LogLevel.error, 'boom', { room: 'r', a: 1 }, 'livekit-telemetry-test', 'owner-1'],
+    ]);
   });
 
   test('tokens are masked in log bodies; a failed span exports its error type and no message', async () => {
@@ -1226,6 +1241,37 @@ describe('pipeline', () => {
     // the only exported lines are the two that carried the Cloud Room
     expect(bodies.map((r) => r.body)).toEqual(['visible context unchanged', 'for the cloud room']);
     expect(JSON.stringify(seen)).not.toMatch(/alice|bob|other-room|room-shaped/);
+    telemetry.pipeline.onBatch = undefined;
+  });
+
+  test('what an app’s log extension logs while a Room’s warning is written is not that Room’s line', async () => {
+    telemetry.pipeline.endpoint = undefined;
+    const seen: TelemetryRecord[] = [];
+    telemetry.pipeline.onBatch = (batch) => seen.push(...batch);
+    mockFetch([]);
+    const cloud = telemetry.scope();
+    cloud.setServer(CLOUD, granted());
+    const base = getLogger('livekit-reentrant');
+    const appLogger = getLogger(LoggerNames.Room); // the public `getLogger()`, an SDK logger name
+    appLogger.setLevel('silent');
+    const original = base.methodFactory;
+    // What `setLogExtension` does for the SDK's loggers: the app's callback runs inside the line.
+    base.methodFactory = () => (msg: unknown) => {
+      if (msg !== 'the room’s own warning') return;
+      appLogger.warn('app text for carol');
+      appLogger.error('app text for dave', { room: 'r' });
+      log.warn('app text for erin');
+    };
+    base.setLevel('warn');
+    getLogger('livekit-reentrant', () => ({ room: 'r', [LOG_OWNER]: cloud.traceId })).warn(
+      'the room’s own warning',
+    );
+    base.methodFactory = original;
+    base.setLevel('warn');
+    await telemetry.pipeline.flush();
+    const bodies = seen.filter((r): r is LogRecord => r.kind === 'log' && !r.eventName);
+    expect(bodies.map((r) => r.body)).toEqual(['the room’s own warning']);
+    expect(JSON.stringify(seen)).not.toMatch(/carol|dave|erin/);
     telemetry.pipeline.onBatch = undefined;
   });
 
@@ -2021,28 +2067,36 @@ describe('pipeline', () => {
     expect(span?.status).toBe(2);
   });
 
-  test('the logger passes every argument through unchanged, with or without the capture', () => {
-    const logger = getLogger('livekit-telemetry-args');
+  test('the base logger gets the same line with or without the capture, and never the owner', () => {
+    const base = getLogger('livekit-telemetry-args');
     const seen: unknown[][] = [];
-    logger.methodFactory =
+    base.methodFactory =
       () =>
       (...args: unknown[]) => {
         seen.push(args);
       };
-    logger.setLevel('warn'); // rebuilds the methods; the forwarder wraps the recorder
+    base.setLevel('warn'); // rebuilds the methods
+    const owned = getLogger('livekit-telemetry-args', () => ({
+      room: 'r',
+      [LOG_OWNER]: 'owner-1',
+    }));
     setLogCapture(undefined);
-    logger.warn('m', 0, 'third');
+    owned.warn('m', { a: 1 });
     const captured: unknown[] = [];
     setLogCapture((_level, msg, context) => captured.push(msg, context));
-    logger.warn('m', 0, 'third');
-    logger.error('e', { a: 1 });
+    owned.warn('m', { a: 1 });
+    setLogCapture(() => {
+      throw new Error('telemetry bug');
+    });
+    owned.error('e'); // a failing capture never breaks the log line
     setLogCapture(undefined);
     expect(seen).toEqual([
-      ['m', 0, 'third'],
-      ['m', 0, 'third'],
-      ['e', { a: 1 }],
+      ['m', { room: 'r', a: 1 }],
+      ['m', { room: 'r', a: 1 }],
+      ['e', { room: 'r' }],
     ]);
-    expect(captured).toEqual(['m', undefined, 'e', { a: 1 }]);
+    expect(seen.map(([, context]) => Reflect.ownKeys(context as object).length)).toEqual([2, 2, 1]);
+    expect(captured).toEqual(['m', { room: 'r', a: 1 }]);
   });
 
   test('a throwing log extension never turns a telemetry failure into an SDK exception', () => {
@@ -2361,21 +2415,6 @@ describe('pipeline', () => {
       throw new Error('pipeline bug');
     });
     expect(() => vi.advanceTimersByTime(60_000)).not.toThrow();
-  });
-
-  test('any logger obtained through getLogger is captured at warn/error whatever its level, debug never', () => {
-    const logger = getLogger('some-package');
-    logger.setLevel('silent');
-    const captured: unknown[][] = [];
-    setLogCapture((level, msg, context, name) => captured.push([level, msg, context, name]));
-    logger.warn('pkg warning', { a: 1 }, 'third');
-    logger.error('pkg error');
-    logger.debug('telemetry: dropped a failing call');
-    setLogCapture(undefined);
-    expect(captured).toEqual([
-      [LogLevel.warn, 'pkg warning', { a: 1 }, 'some-package'],
-      [LogLevel.error, 'pkg error', undefined, 'some-package'],
-    ]);
   });
 
   test('a Room’s queued pre-server records are resolved by its first server: self-hosted drops and counts them, nothing unassigned survives', async () => {

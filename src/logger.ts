@@ -50,15 +50,15 @@ livekitLogger.setDefaultLevel(LogLevel.info);
 export default livekitLogger as StructuredLogger;
 
 /**
- * @internal Receives every warn/error line of the SDK's loggers whatever their console level
- * (telemetry). The console gets what it got before; the devtools call site becomes the forwarder.
+ * @internal Receives the warn/error lines that a room's own loggers write, whatever their console
+ * level (telemetry). `owner`: what the room's log context carried under `LOG_OWNER`.
  */
 export type LogCapture = (
   level: LogLevel,
   msg: unknown,
-  context?: object,
-  loggerName?: string,
-  owner?: unknown,
+  context: object | undefined,
+  loggerName: string,
+  owner: unknown,
 ) => void;
 
 let logCapture: LogCapture | undefined;
@@ -70,64 +70,10 @@ let logCapture: LogCapture | undefined;
  */
 export const LOG_OWNER: unique symbol = Symbol('livekit.logOwner');
 
-/** The owner of the line being written right now. Logging is synchronous, so one slot is enough. */
-let lineOwner: unknown;
-
-/**
- * @internal Installed by the `telemetry` extension, never at module load: until the first capture
- * is set no logger is wrapped, so a room without telemetry logs exactly as before.
- */
+/** @internal Installed by the `telemetry` extension, never at module load. */
 export function setLogCapture(capture?: LogCapture) {
   logCapture = capture;
-  if (capture) sdkLoggers.forEach(captureWarnings);
 }
-
-const captured = new WeakSet<log.Logger>();
-
-type CapturedMethod = ((...args: unknown[]) => void) & { lkForwards?: boolean };
-
-function forwarder(logger: log.Logger, method: 'warn' | 'error'): CapturedMethod {
-  const real = logger[method] as CapturedMethod;
-  if (real.lkForwards) return real;
-  const name = (logger as { name?: string }).name;
-  const forward: CapturedMethod = (...args) => {
-    try {
-      const context = typeof args[1] === 'object' && args[1] !== null ? args[1] : undefined;
-      logCapture?.(LogLevel[method], args[0], context, name, lineOwner);
-    } catch {
-      // telemetry never breaks logging
-    }
-    real(...args); // the original call, argument for argument
-  };
-  forward.lkForwards = true;
-  return forward;
-}
-
-// loglevel assigns `warn`/`error` anew on every `setLevel` (a noop below the level), so the
-// forwarder is re-applied after each `setLevel` and runs before whatever loglevel assigned.
-function captureWarnings(logger: log.Logger) {
-  if (captured.has(logger)) return;
-  captured.add(logger);
-  const wrap = () => {
-    logger.warn = forwarder(logger, 'warn');
-    logger.error = forwarder(logger, 'error');
-  };
-  // `setLevel`, `resetLevel` and `rebuild` all reassign the methods.
-  const target = logger as unknown as Record<string, (...args: unknown[]) => unknown>;
-  for (const name of ['setLevel', 'resetLevel', 'rebuild']) {
-    const original = target[name];
-    if (typeof original !== 'function') continue;
-    target[name] = (...args: unknown[]) => {
-      const result = original.apply(logger, args);
-      wrap();
-      return result;
-    };
-  }
-  wrap();
-}
-
-/** Every SDK logger, so a capture set later reaches the ones that already exist. loglevel keeps them for the page's life anyway. */
-const sdkLoggers = new Set<log.Logger>(livekitLoggers);
 
 /**
  * Get a named logger. When `ctxFn` is supplied, every log call
@@ -142,15 +88,17 @@ const sdkLoggers = new Set<log.Logger>(livekitLoggers);
 export function getLogger(name: string, ctxFn?: ContextProvider) {
   const logger = log.getLogger(name);
   logger.setDefaultLevel(livekitLogger.getLevel());
-  sdkLoggers.add(logger);
-  if (logCapture) captureWarnings(logger);
   if (!ctxFn) {
     return logger as StructuredLogger;
   }
-  return wrapWithContext(logger as StructuredLogger, ctxFn);
+  return wrapWithContext(logger as StructuredLogger, ctxFn, name);
 }
 
-function wrapWithContext(base: StructuredLogger, ctxFn: ContextProvider): StructuredLogger {
+function wrapWithContext(
+  base: StructuredLogger,
+  ctxFn: ContextProvider,
+  name: string,
+): StructuredLogger {
   type LogMethod = 'trace' | 'debug' | 'info' | 'warn' | 'error';
   // Resolve the underlying method on every call so that later
   // setLogExtension installations (which replace the base logger's
@@ -159,13 +107,19 @@ function wrapWithContext(base: StructuredLogger, ctxFn: ContextProvider): Struct
     const ctx = ctxFn();
     const merged: Record<symbol, unknown> | undefined =
       ctx || extra ? { ...ctx, ...extra } : undefined;
-    lineOwner = merged?.[LOG_OWNER];
+    const owner = merged?.[LOG_OWNER];
     if (merged) delete merged[LOG_OWNER];
-    try {
-      base[method](msg, merged);
-    } finally {
-      lineOwner = undefined;
+    // Telemetry takes the line here, in the logger that the room itself holds, and before the
+    // base logger runs. A log extension of the app runs inside the base logger. What it logs
+    // from there, through any public logger, is the app's text and never reaches the capture.
+    if (owner !== undefined && logCapture && (method === 'warn' || method === 'error')) {
+      try {
+        logCapture(LogLevel[method], msg, merged, name, owner);
+      } catch {
+        // telemetry never breaks logging
+      }
     }
+    base[method](msg, merged);
   };
 
   const proxy = Object.create(base) as StructuredLogger;

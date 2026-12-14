@@ -87,7 +87,9 @@ loggers. Such a line carries its Room, and it goes to the project of that Room. 
 stays local, and so does every line below warn. That includes a line from a module logger that
 names no Room (the data track and device manager modules, for example). It also includes a line
 from a room without telemetry. The name of a logger proves nothing: the public `getLogger()`
-gives an app the named loggers of the SDK too. The SDK drops and counts
+gives an app the named loggers of the SDK too. The SDK takes a line in the logger that the Room
+holds, before the console and before a log extension of the app. A line that a log extension
+writes from inside its callback is the app's line, and it stays local. The SDK drops and counts
 (`dropped.unattributed`) a line of a Room that is not in a call.
 
 The SDK exports only the message text, cut to 1024 bytes, with credentials masked: a JWT, a

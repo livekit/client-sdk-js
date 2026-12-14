@@ -48,16 +48,15 @@ const MAX_LOG_BODY_BYTES = 1024;
 function onLog(
   level: LogLevel,
   message: unknown,
-  context?: object,
-  logger?: string,
-  carried?: unknown,
+  _context: object | undefined,
+  logger: string,
+  carried: unknown,
 ) {
-  if (pipeline.disabled || level < LogLevel.warn) return;
-  // Only a line that a Room with telemetry wrote through its own loggers is exported: it carries
-  // the Room. A line without that stays local, whatever its logger's name. The public
-  // `getLogger()` hands an app the SDK's named loggers too, and a room without telemetry uses them,
-  // so the name does not say that the SDK wrote the text or which Room it is about.
-  if (carried === undefined) return;
+  // Only a warning or error that a Room with telemetry wrote through its own loggers gets here:
+  // the logger hands over a line that carries the Room, before any log extension of the app runs.
+  // The public `getLogger()` hands an app the SDK's named loggers too, and a room without
+  // telemetry uses them. Such a line carries no Room and stays local.
+  if (pipeline.disabled) return;
   // The body is the message when it is text: the SDK's messages are fixed templates
   // (`log-messages.test.ts` keeps them so). Anything else, an error object for example, exports
   // its type name only. The local log keeps the full line.
@@ -68,7 +67,7 @@ function onLog(
   // only a Room in a call has a scope to find. A line from a Room that is not in a call is
   // nobody's: dropped and counted.
   const owner = Array.from(pipeline.scopes).find((scope) => scope.traceId === carried);
-  if (owner) owner.log(severity, body, logger ?? 'livekit');
+  if (owner) owner.log(severity, body, logger);
   else pipeline.count('dropped.unattributed');
 }
 
