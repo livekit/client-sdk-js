@@ -10,6 +10,7 @@ import log, {
   setLogCapture,
   setLogLevel,
 } from '../logger';
+import { ConnectionError } from '../room/errors';
 import { setWrapperSdkInfo } from '../room/utils';
 import { version } from '../version';
 import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';
@@ -1050,11 +1051,24 @@ describe('pipeline', () => {
     await pipeline.flush();
     expect(records[0].attributes['error.type']).toBe('TypeError');
     expect(JSON.stringify(records[0])).not.toContain('alice'); // an exception's text stays local
-    // A name that is not shaped like a type name is text that someone put there: never exported.
-    expect(records[1].attributes['error.type']).toBe('unknown');
+    // The `name` of an ordinary error is text that anyone can put there: never exported.
+    expect(records[1].attributes['error.type']).toBe('Error');
     expect(errorType('a thrown string about alice')).toBe('unknown');
-    expect(errorType(Object.assign(new Error('x'), { name: 'N'.repeat(129) }))).toBe('unknown');
+    expect(errorType({ name: 'alice' })).toBe('unknown');
+    // Even a name with the shape of an identifier is not a category: the type of the error is.
+    expect(errorType(Object.assign(new Error('x'), { name: 'alice_smith' }))).toBe('Error');
+    expect(errorType(Object.assign(new RangeError('x'), { name: 'alice_smith' }))).toBe(
+      'RangeError',
+    );
+    class AliceSmithError extends Error {
+      name = 'alice_smith';
+    }
+    expect(errorType(new AliceSmithError('x'))).toBe('Error');
+    // An SDK error and a platform exception name their own category.
+    expect(errorType(ConnectionError.cancelled('x'))).toBe('ConnectionError');
     expect(errorType(new DOMException('x', 'NotAllowedError'))).toBe('NotAllowedError');
+    expect(errorType(new DOMException('x', 'text about alice'))).toBe('unknown');
+    expect(errorType(new DOMException('x', 'N'.repeat(129)))).toBe('unknown');
     // the SDK logger path, through the installed pipeline
     const installed = telemetry.pipeline;
     const seen: TelemetryRecord[] = [];

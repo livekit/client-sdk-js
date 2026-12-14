@@ -46,6 +46,7 @@ import {
   SPAN_LK_SUBSCRIBE,
 } from '@livekit/protocol/semconv';
 import log from '../logger';
+import { LivekitError } from '../room/errors';
 import { captureFailureReason } from './device';
 import {
   type Attributes,
@@ -97,14 +98,25 @@ const MAX_ATTRIBUTES = 64;
 const utf8 = (text: string) => new TextEncoder().encode(text).length;
 const validValue = (value: unknown) => typeof value === 'string' && utf8(value) <= MAX_VALUE_BYTES;
 
+/** The built-in error types. The runtime names them, not the thrown value. */
+const BUILT_IN = [TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError];
+
 /**
- * `error.type`: a type name of at most 128 bytes, never a message (SPEC). Only an `Error` has one,
- * and only a name that is shaped like an identifier counts: a thrown string or a name that someone
- * filled with text is `unknown`.
+ * `error.type`: a known error category of at most 128 bytes, never a message (SPEC). An SDK error
+ * and a platform `DOMException` name their category themselves, and only a name that is shaped
+ * like an identifier counts. A built-in error is named by its type. Every other `Error` is
+ * `Error`, whatever its `name` says: an app or a library can put any text there. A thrown string
+ * and every other value are `unknown`.
  */
 export const errorType = (error: unknown) => {
-  const name = error instanceof Error ? error.name : '';
-  return /^[\w$.]{1,128}$/.test(name) ? name : 'unknown';
+  if (
+    error instanceof LivekitError ||
+    (typeof DOMException !== 'undefined' && error instanceof DOMException)
+  ) {
+    return /^[\w$.]{1,128}$/.test(error.name) ? error.name : 'unknown';
+  }
+  if (!(error instanceof Error)) return 'unknown';
+  return BUILT_IN.find((type) => error instanceof type)?.name ?? 'Error';
 };
 
 /** A telemetry failure is reported at debug level — and a throwing log extension is swallowed too. */

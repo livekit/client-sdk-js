@@ -103,9 +103,11 @@ method, a track or topic name, a payload. `log-messages.test.ts` reads every war
 in the source. It fails for a message that is built at run time and is not in its reviewed list.
 A message that is not text, an error object for example, exports its type name only.
 
-A failed span exports `error.type`, a type name of at most 128 bytes, and no message. Only the
-name of an `Error` counts, and only a name with the shape of an identifier. A thrown string and
-every other value export `unknown`.
+A failed span exports `error.type`, a known error category of at most 128 bytes, and no message.
+An SDK error and a platform `DOMException` export their own name, and only a name with the shape
+of an identifier. A built-in error exports the name of its type, `TypeError` for example. Every
+other `Error` exports `Error`, whatever its `name` says. A thrown string and every other value
+export `unknown`.
 
 A subscribe ends with its first media only on a reading of its own subscription. The read began
 after the track was attached, and the bytes grew past the totals of an earlier receiver. The SDK
