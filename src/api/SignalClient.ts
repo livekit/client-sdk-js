@@ -4,7 +4,6 @@ import {
   AudioTrackFeature,
   ClientInfo,
   ClientInfo_Capability,
-  ClientInfo_SDK,
   type ConnectionQualityUpdate,
   ConnectionSettings,
   type DataTrackSubscriberHandles,
@@ -63,7 +62,7 @@ import type { DataTrackSid } from '../room/data-track/types';
 import { ConnectionError, ConnectionErrorReason } from '../room/errors';
 import CriticalTimers from '../room/timers';
 import type { LoggerOptions } from '../room/types';
-import { getClientInfo, isCompressionStreamSupported, sleep } from '../room/utils';
+import { clientSdkParams, getClientInfo, isCompressionStreamSupported, sleep } from '../room/utils';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import { AsyncQueue } from '../utils/AsyncQueue';
 import { abortSignalTimeout } from '../utils/abort-signal-polyfill';
@@ -1422,9 +1421,9 @@ function createConnectionParams(
   params.set('auto_subscribe', opts.autoSubscribe ? '1' : '0');
 
   // ClientInfo
-  // the server expects the enum name lowercased without underscores, e.g. 'js', 'reactnative', 'unityweb'
-  params.set('sdk', ClientInfo_SDK[info.sdk!].toLowerCase().replace(/_/g, ''));
-  params.set('version', info.version!);
+  const { sdk, version } = clientSdkParams(info);
+  params.set('sdk', sdk);
+  params.set('version', version);
   params.set('protocol', info.protocol!.toString());
   params.set('client_protocol', info.clientProtocol!.toString());
   if (info.deviceModel) {

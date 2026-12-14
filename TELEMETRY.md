@@ -16,22 +16,26 @@ room built with `createRoom()` from `livekit-client/core` collects nothing unles
 Every fixed name and enum value comes from the generated `@livekit/protocol/semconv`. A unit test
 pins what the pipeline sends to that registry.
 
-| File | Role |
-|---|---|
-| `extension.ts` | the `telemetry` room extension: maps diagnostics and engine events to the scope, owns the stats poller, adds `emitTelemetryEvent()` and `setTelemetryAttribute()` to the room |
-| `index.ts` | starts the pipeline with the first Room that installs the extension; `disableTelemetry()`; the host hook; SDK warn/error capture |
-| `scope.ts` | one per Room: trace id, Room attributes, `lk.connect` / `lk.reconnect` / `lk.publish` / `lk.subscribe`, RTC windows, the two app calls |
-| `pipeline.ts` | queue → write-ahead cache → one request in flight; projects, tokens, holds, budget, the answer table, the self-report, opt-out |
-| `transport.ts` | Cloud URL rules, token claims, answer classification, Retry-After, backoff, the request |
-| `otlp.ts` | record shapes and a protobuf writer for the two OTLP export requests |
-| `webrtc.ts`, `poller.ts` | one `getStats()` per peer connection → SPEC readings → windows |
-| `storage.ts`, `device.ts` | the cache interface and memory store; device state → events, cadence, holds |
+| File                      | Role                                                                                                                                                                          |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `extension.ts`            | the `telemetry` room extension: maps diagnostics and engine events to the scope, owns the stats poller, adds `emitTelemetryEvent()` and `setTelemetryAttribute()` to the room |
+| `index.ts`                | starts the pipeline with the first Room that installs the extension; `disableTelemetry()`; the host hook; SDK warn/error capture                                              |
+| `scope.ts`                | one per Room: trace id, Room attributes, `lk.connect` / `lk.reconnect` / `lk.publish` / `lk.subscribe`, RTC windows, the two app calls                                        |
+| `pipeline.ts`             | queue → write-ahead cache → one request in flight; projects, tokens, holds, budget, the answer table, the self-report, opt-out                                                |
+| `transport.ts`            | Cloud URL rules, token claims, answer classification, Retry-After, backoff, the request                                                                                       |
+| `otlp.ts`                 | record shapes and a protobuf writer for the two OTLP export requests                                                                                                          |
+| `webrtc.ts`, `poller.ts`  | one `getStats()` per peer connection → SPEC readings → windows                                                                                                                |
+| `storage.ts`, `device.ts` | the cache interface and memory store; device state → events, cadence, holds                                                                                                   |
 
 Tests: `telemetry.test.ts` and `extension.test.ts` (unit, mock fetch) and
 `telemetry.browser.test.ts` (the whole story in Chromium against `livekit-server --dev` and a
 local collector; see the PR for the commands).
 
 ## What a Room sends, and when it sends nothing
+
+Both ingest URLs carry `?sdk=<name>&version=<version>`, the same pair that the signal connection
+sends (`clientSdkParams()` in `src/room/utils.ts`), so that the collector can filter by SDK. A
+host SDK that names itself with `setWrapperSdkInfo()` is named the same way in both places.
 
 A Room sends telemetry only when all of these are true: the server URL is a LiveKit Cloud project
 host over TLS, a token of this Room carried the observability grant under the current connection,

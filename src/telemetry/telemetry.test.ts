@@ -3,6 +3,8 @@ import * as semconv from '@livekit/protocol/semconv';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { configureTelemetryHost, disableTelemetry, runtime as telemetry } from '.';
 import log, { LOG_OWNER, LogLevel, getLogger, setLogCapture, setLogLevel } from '../logger';
+import { setWrapperSdkInfo } from '../room/utils';
+import { version } from '../version';
 import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';
 import { encode, mask, rejectedRecords } from './otlp';
 import { FLUSH_INTERVAL_MS, Pipeline } from './pipeline';
@@ -16,7 +18,7 @@ import {
   encodeBatch,
   parseBatchId,
 } from './storage';
-import { backoffMs, classify, cloudHost, parseRetryAfter, readToken } from './transport';
+import { backoffMs, classify, cloudHost, ingestUrl, parseRetryAfter, readToken } from './transport';
 import { foldLayers, peerSamples } from './webrtc';
 
 /**
@@ -311,10 +313,22 @@ describe('pipeline', () => {
     const ungranted = connectedScope(pipeline, jwt({ exp: future }), 'wss://other.livekit.cloud');
     ungranted.emit('custom.never');
     await flushed(pipeline);
+    // Both routes name the client as the signal connection does (`sdk` and `version`).
     expect(calls.map((c) => c.url).sort()).toEqual([
-      'https://proj-abc.livekit.cloud/observability/client/logs/otlp/v0',
-      'https://proj-abc.livekit.cloud/observability/client/traces/otlp/v0',
+      `https://proj-abc.livekit.cloud/observability/client/logs/otlp/v0?sdk=js&version=${version}`,
+      `https://proj-abc.livekit.cloud/observability/client/traces/otlp/v0?sdk=js&version=${version}`,
     ]);
+    // A host SDK that names itself to the server is named the same way to the ingest.
+    setWrapperSdkInfo({ sdk: 'REACT_NATIVE', version: '9.8.7' });
+    try {
+      for (const kind of ['logs', 'traces'] as const) {
+        expect(new URL(ingestUrl('proj-abc.livekit.cloud', kind)).search).toBe(
+          '?sdk=reactnative&version=9.8.7',
+        );
+      }
+    } finally {
+      setWrapperSdkInfo(undefined);
+    }
     expect(calls[0].headers.Authorization).toBe(`Bearer ${granted()}`);
     expect(calls[0].headers.Priority).toBe('u=7');
     expect(pipeline.stats()).toMatchObject({ 'uploads.sent': 2, cached: 0, queued: 0 });
@@ -914,6 +928,9 @@ describe('pipeline', () => {
     expect(mask(`Authorization: Bearer ${granted()} and bearer abc.def-ghi`)).toBe(
       'Authorization: Bearer <jwt> and bearer <token>',
     );
+    expect(mask('failed: wss://user:pass@host/rtc?room=a&access_token=abc123&api_key=k1 (x)')).toBe(
+      'failed: wss://<redacted>@host/rtc?room=a&access_token=<redacted>&api_key=<redacted> (x)',
+    );
     const records: TelemetryRecord[] = [];
     pipeline.onBatch = (batch) => records.push(...batch);
     const scope = connectedScope(pipeline);
@@ -928,9 +945,6 @@ describe('pipeline', () => {
     const room = telemetry.scope(); // installs the pipeline (and the log capture)
     installed.endpoint = 'http://127.0.0.1:1';
     room.setServer('ws://localhost:7880', 'no-token');
-    expect(mask('failed: wss://user:pass@host/rtc?room=a&access_token=abc123&api_key=k1 (x)')).toBe(
-      'failed: wss://<redacted>@host/rtc?room=a&access_token=<redacted>&api_key=<redacted> (x)',
-    );
     room.setRoom({ sid: 'RM', name: 'masked' });
     const ownLogger = getLogger('livekit-room', () => ({ room: 'masked', [LOG_OWNER]: room }));
     ownLogger.warn(`token ${granted()} leaked`);

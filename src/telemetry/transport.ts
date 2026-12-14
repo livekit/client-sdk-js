@@ -3,6 +3,7 @@
  * points telemetry to, what a token says about that project, the request, and what each answer means.
  */
 import { decodeJwt } from 'jose';
+import { clientSdkParams } from '../room/utils';
 
 const CLOUD_SUFFIX = '.livekit.cloud';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -25,8 +26,12 @@ export function cloudHost(serverUrl: string): string | undefined {
   return url.hostname.endsWith(CLOUD_SUFFIX) ? url.hostname : undefined;
 }
 
+/**
+ * The project's ingest. `sdk` and `version` name the client exactly as the signal connection does
+ * (`js`, or `reactnative` and the like for a host SDK), so that the collector can filter by SDK.
+ */
 export const ingestUrl = (host: string, kind: 'logs' | 'traces') =>
-  `https://${host}/observability/client/${kind}/otlp/v0`;
+  `https://${host}/observability/client/${kind}/otlp/v0?${new URLSearchParams(clientSdkParams())}`;
 
 export interface TokenClaims {
   /** `observability.write` or `observability.clientWrite`. */
