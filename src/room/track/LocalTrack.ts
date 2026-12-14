@@ -568,7 +568,7 @@ export default abstract class LocalTrack<
         // an event listener may have unpublished the track: `unpublishTrack`
         // clears the sender synchronously, before its first await, so the
         // clear takes effect inside the emit above
-        this.log.warn('the track was unpublished from an UpstreamPaused listener', this.logContext);
+        this.log.info('the track was unpublished from an UpstreamPaused listener', this.logContext);
         return;
       }
       if (!supportsPauseUpstream()) {
@@ -599,7 +599,7 @@ export default abstract class LocalTrack<
         // an event listener may have unpublished the track: `unpublishTrack`
         // clears the sender synchronously, before its first await, so the
         // clear takes effect inside the emit above
-        this.log.warn(
+        this.log.info(
           'the track was unpublished from an UpstreamResumed listener',
           this.logContext,
         );
