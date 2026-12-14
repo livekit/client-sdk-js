@@ -5,26 +5,26 @@
  */
 import {
   ATTR_LK_TELEMETRY_CACHE_BATCHES,
-  ATTR_LK_TELEMETRY_CACHE_DELETE_ERRORS,
-  ATTR_LK_TELEMETRY_CACHE_LIST_ERRORS,
-  ATTR_LK_TELEMETRY_CACHE_READ_ERRORS,
-  ATTR_LK_TELEMETRY_CACHE_WRITE_ERRORS,
-  ATTR_LK_TELEMETRY_DROPPED_CACHE_ERROR,
-  ATTR_LK_TELEMETRY_DROPPED_CACHE_FULL,
-  ATTR_LK_TELEMETRY_DROPPED_CORRUPT,
-  ATTR_LK_TELEMETRY_DROPPED_EXPIRED,
-  ATTR_LK_TELEMETRY_DROPPED_INVALID,
-  ATTR_LK_TELEMETRY_DROPPED_OVERSIZED,
-  ATTR_LK_TELEMETRY_DROPPED_QUEUE_FULL,
-  ATTR_LK_TELEMETRY_DROPPED_RATE_LIMITED,
-  ATTR_LK_TELEMETRY_DROPPED_REJECTED,
-  ATTR_LK_TELEMETRY_DROPPED_UNATTRIBUTED,
-  ATTR_LK_TELEMETRY_HOLDS_CAPPED,
-  ATTR_LK_TELEMETRY_UPLOADS_BYTES,
-  ATTR_LK_TELEMETRY_UPLOADS_FAILED,
-  ATTR_LK_TELEMETRY_UPLOADS_SENT,
-  ATTR_LK_TELEMETRY_UPLOADS_TIMEOUTS,
-  ATTR_LK_TELEMETRY_UPLOADS_UNAUTHORIZED,
+  type ATTR_LK_TELEMETRY_CACHE_DELETE_ERRORS,
+  type ATTR_LK_TELEMETRY_CACHE_LIST_ERRORS,
+  type ATTR_LK_TELEMETRY_CACHE_READ_ERRORS,
+  type ATTR_LK_TELEMETRY_CACHE_WRITE_ERRORS,
+  type ATTR_LK_TELEMETRY_DROPPED_CACHE_ERROR,
+  type ATTR_LK_TELEMETRY_DROPPED_CACHE_FULL,
+  type ATTR_LK_TELEMETRY_DROPPED_CORRUPT,
+  type ATTR_LK_TELEMETRY_DROPPED_EXPIRED,
+  type ATTR_LK_TELEMETRY_DROPPED_INVALID,
+  type ATTR_LK_TELEMETRY_DROPPED_OVERSIZED,
+  type ATTR_LK_TELEMETRY_DROPPED_QUEUE_FULL,
+  type ATTR_LK_TELEMETRY_DROPPED_RATE_LIMITED,
+  type ATTR_LK_TELEMETRY_DROPPED_REJECTED,
+  type ATTR_LK_TELEMETRY_DROPPED_UNATTRIBUTED,
+  type ATTR_LK_TELEMETRY_HOLDS_CAPPED,
+  type ATTR_LK_TELEMETRY_UPLOADS_BYTES,
+  type ATTR_LK_TELEMETRY_UPLOADS_FAILED,
+  type ATTR_LK_TELEMETRY_UPLOADS_SENT,
+  type ATTR_LK_TELEMETRY_UPLOADS_TIMEOUTS,
+  type ATTR_LK_TELEMETRY_UPLOADS_UNAUTHORIZED,
   EVENT_LK_TELEMETRY_REPORT,
 } from '@livekit/protocol/semconv';
 import log from '../logger';
@@ -75,29 +75,55 @@ const MAX_DELETING = 2 * MAX_CACHE_BATCHES;
 const MAX_BATCHES_PER_UPLOAD = 4;
 const HOLD_CAP_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** The self-report: each local counter and the registry attribute it is reported as. */
-const REPORTED: Record<string, string> = {
-  'cache.delete_errors': ATTR_LK_TELEMETRY_CACHE_DELETE_ERRORS,
-  'cache.list_errors': ATTR_LK_TELEMETRY_CACHE_LIST_ERRORS,
-  'cache.read_errors': ATTR_LK_TELEMETRY_CACHE_READ_ERRORS,
-  'cache.write_errors': ATTR_LK_TELEMETRY_CACHE_WRITE_ERRORS,
-  'dropped.cache_error': ATTR_LK_TELEMETRY_DROPPED_CACHE_ERROR,
-  'dropped.cache_full': ATTR_LK_TELEMETRY_DROPPED_CACHE_FULL,
-  'dropped.corrupt': ATTR_LK_TELEMETRY_DROPPED_CORRUPT,
-  'dropped.expired': ATTR_LK_TELEMETRY_DROPPED_EXPIRED,
-  'dropped.invalid': ATTR_LK_TELEMETRY_DROPPED_INVALID,
-  'dropped.oversized': ATTR_LK_TELEMETRY_DROPPED_OVERSIZED,
-  'dropped.queue_full': ATTR_LK_TELEMETRY_DROPPED_QUEUE_FULL,
-  'dropped.rate_limited': ATTR_LK_TELEMETRY_DROPPED_RATE_LIMITED,
-  'dropped.rejected': ATTR_LK_TELEMETRY_DROPPED_REJECTED,
-  'dropped.unattributed': ATTR_LK_TELEMETRY_DROPPED_UNATTRIBUTED,
-  'holds.capped': ATTR_LK_TELEMETRY_HOLDS_CAPPED,
-  'uploads.bytes': ATTR_LK_TELEMETRY_UPLOADS_BYTES,
-  'uploads.failed': ATTR_LK_TELEMETRY_UPLOADS_FAILED,
-  'uploads.sent': ATTR_LK_TELEMETRY_UPLOADS_SENT,
-  'uploads.timeouts': ATTR_LK_TELEMETRY_UPLOADS_TIMEOUTS,
-  'uploads.unauthorized': ATTR_LK_TELEMETRY_UPLOADS_UNAUTHORIZED,
-};
+/**
+ * The self-report: the local counters that the registry names. A counter `key` is reported as
+ * the attribute `lk.telemetry.key`.
+ */
+const REPORTED = [
+  'cache.delete_errors',
+  'cache.list_errors',
+  'cache.read_errors',
+  'cache.write_errors',
+  'dropped.cache_error',
+  'dropped.cache_full',
+  'dropped.corrupt',
+  'dropped.expired',
+  'dropped.invalid',
+  'dropped.oversized',
+  'dropped.queue_full',
+  'dropped.rate_limited',
+  'dropped.rejected',
+  'dropped.unattributed',
+  'holds.capped',
+  'uploads.bytes',
+  'uploads.failed',
+  'uploads.sent',
+  'uploads.timeouts',
+  'uploads.unauthorized',
+] as const;
+/** The generated registry names of those attributes: a derived name that is not one of them fails the build. */
+type Reported =
+  | typeof ATTR_LK_TELEMETRY_CACHE_DELETE_ERRORS
+  | typeof ATTR_LK_TELEMETRY_CACHE_LIST_ERRORS
+  | typeof ATTR_LK_TELEMETRY_CACHE_READ_ERRORS
+  | typeof ATTR_LK_TELEMETRY_CACHE_WRITE_ERRORS
+  | typeof ATTR_LK_TELEMETRY_DROPPED_CACHE_ERROR
+  | typeof ATTR_LK_TELEMETRY_DROPPED_CACHE_FULL
+  | typeof ATTR_LK_TELEMETRY_DROPPED_CORRUPT
+  | typeof ATTR_LK_TELEMETRY_DROPPED_EXPIRED
+  | typeof ATTR_LK_TELEMETRY_DROPPED_INVALID
+  | typeof ATTR_LK_TELEMETRY_DROPPED_OVERSIZED
+  | typeof ATTR_LK_TELEMETRY_DROPPED_QUEUE_FULL
+  | typeof ATTR_LK_TELEMETRY_DROPPED_RATE_LIMITED
+  | typeof ATTR_LK_TELEMETRY_DROPPED_REJECTED
+  | typeof ATTR_LK_TELEMETRY_DROPPED_UNATTRIBUTED
+  | typeof ATTR_LK_TELEMETRY_HOLDS_CAPPED
+  | typeof ATTR_LK_TELEMETRY_UPLOADS_BYTES
+  | typeof ATTR_LK_TELEMETRY_UPLOADS_FAILED
+  | typeof ATTR_LK_TELEMETRY_UPLOADS_SENT
+  | typeof ATTR_LK_TELEMETRY_UPLOADS_TIMEOUTS
+  | typeof ATTR_LK_TELEMETRY_UPLOADS_UNAUTHORIZED;
+const reportedAs = (key: (typeof REPORTED)[number]): Reported => `lk.telemetry.${key}`;
 /** A server URL's origin, for the local log: never its path, query or credentials. */
 const originOf = (serverUrl: string) => {
   try {
@@ -878,9 +904,9 @@ export class Pipeline {
     };
     const always = ['uploads.sent', 'uploads.bytes', 'uploads.failed'];
     // Only a counter that the registry names is reported. Losses by policy are local only (SPEC).
-    for (const [key, name] of Object.entries(REPORTED)) {
+    for (const key of REPORTED) {
       const delta = (this.counters[key] ?? 0) - (this.reported[key] ?? 0);
-      if (delta || always.includes(key)) attributes[name] = delta;
+      if (delta || always.includes(key)) attributes[reportedAs(key)] = delta;
     }
     this.reported = { ...this.counters };
     return {

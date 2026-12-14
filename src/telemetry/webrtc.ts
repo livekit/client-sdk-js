@@ -4,15 +4,15 @@
  */
 import {
   ATTR_LK_RTC_AUDIO_LEVEL_AVG,
-  ATTR_LK_RTC_AUDIO_LEVEL_MAX,
-  ATTR_LK_RTC_AUDIO_LEVEL_MIN,
+  type ATTR_LK_RTC_AUDIO_LEVEL_MAX,
+  type ATTR_LK_RTC_AUDIO_LEVEL_MIN,
   ATTR_LK_RTC_BYTES,
   ATTR_LK_RTC_CODEC,
   ATTR_LK_RTC_CONCEALED_SAMPLES,
   ATTR_LK_RTC_CONCEALMENT_EVENTS,
   ATTR_LK_RTC_FPS_AVG,
-  ATTR_LK_RTC_FPS_MAX,
-  ATTR_LK_RTC_FPS_MIN,
+  type ATTR_LK_RTC_FPS_MAX,
+  type ATTR_LK_RTC_FPS_MIN,
   ATTR_LK_RTC_FREEZES_DURATION_MS,
   ATTR_LK_RTC_FREEZE_COUNT,
   ATTR_LK_RTC_INTERRUPTIONS_DURATION_MS,
@@ -20,8 +20,8 @@ import {
   ATTR_LK_RTC_JITTER_BUFFER_DELAY_MS,
   ATTR_LK_RTC_JITTER_BUFFER_EMITTED_COUNT,
   ATTR_LK_RTC_JITTER_MS_AVG,
-  ATTR_LK_RTC_JITTER_MS_MAX,
-  ATTR_LK_RTC_JITTER_MS_MIN,
+  type ATTR_LK_RTC_JITTER_MS_MAX,
+  type ATTR_LK_RTC_JITTER_MS_MIN,
   ATTR_LK_RTC_PACKETS,
   ATTR_LK_RTC_PACKETS_LOST,
   ATTR_LK_RTC_PAUSES_DURATION_MS,
@@ -30,8 +30,8 @@ import {
   ATTR_LK_RTC_QUALITY_LIMITATION_CPU_MS,
   ATTR_LK_RTC_QUALITY_LIMITATION_OTHER_MS,
   ATTR_LK_RTC_RTT_MS_AVG,
-  ATTR_LK_RTC_RTT_MS_MAX,
-  ATTR_LK_RTC_RTT_MS_MIN,
+  type ATTR_LK_RTC_RTT_MS_MAX,
+  type ATTR_LK_RTC_RTT_MS_MIN,
   ATTR_LK_RTC_SAMPLES,
   ATTR_LK_RTC_SILENT_CONCEALED_SAMPLES,
   ATTR_LK_RTC_WINDOW_MS,
@@ -40,13 +40,28 @@ import {
 } from '@livekit/protocol/semconv';
 import type { Attributes } from './otlp';
 
-/** The registry names a gauge as three attributes. A reading is filed under the `.avg` name. */
-const GAUGE_MIN_MAX: Record<string, [min: string, max: string]> = {
-  [ATTR_LK_RTC_FPS_AVG]: [ATTR_LK_RTC_FPS_MIN, ATTR_LK_RTC_FPS_MAX],
-  [ATTR_LK_RTC_RTT_MS_AVG]: [ATTR_LK_RTC_RTT_MS_MIN, ATTR_LK_RTC_RTT_MS_MAX],
-  [ATTR_LK_RTC_JITTER_MS_AVG]: [ATTR_LK_RTC_JITTER_MS_MIN, ATTR_LK_RTC_JITTER_MS_MAX],
-  [ATTR_LK_RTC_AUDIO_LEVEL_AVG]: [ATTR_LK_RTC_AUDIO_LEVEL_MIN, ATTR_LK_RTC_AUDIO_LEVEL_MAX],
-};
+/**
+ * The registry names a gauge as three attributes of one stem: `.min`, `.max` and `.avg`. A reading
+ * is filed under the `.avg` name, and the two bounds are named from it.
+ */
+type Avg =
+  | typeof ATTR_LK_RTC_FPS_AVG
+  | typeof ATTR_LK_RTC_RTT_MS_AVG
+  | typeof ATTR_LK_RTC_JITTER_MS_AVG
+  | typeof ATTR_LK_RTC_AUDIO_LEVEL_AVG;
+/** The generated registry names of the bounds: a derived name that is not one of them fails the build. */
+type Bound =
+  | typeof ATTR_LK_RTC_FPS_MIN
+  | typeof ATTR_LK_RTC_FPS_MAX
+  | typeof ATTR_LK_RTC_RTT_MS_MIN
+  | typeof ATTR_LK_RTC_RTT_MS_MAX
+  | typeof ATTR_LK_RTC_JITTER_MS_MIN
+  | typeof ATTR_LK_RTC_JITTER_MS_MAX
+  | typeof ATTR_LK_RTC_AUDIO_LEVEL_MIN
+  | typeof ATTR_LK_RTC_AUDIO_LEVEL_MAX;
+type Stem<A> = A extends `${infer S}avg` ? S : never;
+const bound = (avg: string, end: 'min' | 'max') =>
+  (avg.slice(0, -3) + end) as `${Stem<Avg>}${'min' | 'max'}` satisfies Bound;
 
 /** Durations that each encoder counts for itself: across layers the maximum, not the sum. */
 const PER_ENCODER = new Set<string>([
@@ -227,9 +242,8 @@ export class StatsWindow {
       ...this.counters,
     };
     for (const [avg, gauge] of this.gauges) {
-      const [min, max] = GAUGE_MIN_MAX[avg];
-      attributes[min] = gauge.min;
-      attributes[max] = gauge.max;
+      attributes[bound(avg, 'min')] = gauge.min;
+      attributes[bound(avg, 'max')] = gauge.max;
       attributes[avg] = gauge.sum / gauge.count;
     }
     return attributes;
