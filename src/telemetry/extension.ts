@@ -118,6 +118,9 @@ export const telemetry = {
     });
     /** One span per publish attempt, keyed by the attempt, so overlapping publishes never cross. */
     const publishes = new WeakMap<object, TelemetrySpan>();
+    // Publications whose media arrived. Losing it (the publisher left, or the server moved the
+    // stream) is not a new intent to subscribe: only a subscribe call is.
+    const subscribedOnce = new WeakSet();
 
     const observe = (event: RoomDiagnostic) => {
       switch (event.type) {
@@ -163,14 +166,18 @@ export const telemetry = {
           scope.subscribeStarted(spanTrack(event.publication, event.participant));
           break;
         case 'subscribed':
+          subscribedOnce.add(event.publication);
           scope.subscribed(spanTrack(event.publication, event.participant));
           break;
         case 'subscriptionStatus':
           // A manual `setSubscribed(true)` is an intent; `setSubscribed(false)` before media ends it.
-          if (event.status === TrackPublication.SubscriptionStatus.Desired)
-            scope.subscribeStarted(spanTrack(event.publication, event.participant));
-          else if (event.status === TrackPublication.SubscriptionStatus.Unsubscribed)
+          if (event.status === TrackPublication.SubscriptionStatus.Desired) {
+            if (!subscribedOnce.has(event.publication))
+              scope.subscribeStarted(spanTrack(event.publication, event.participant));
+          } else if (event.status === TrackPublication.SubscriptionStatus.Unsubscribed) {
+            subscribedOnce.delete(event.publication);
             scope.trackEnded(event.publication.trackSid);
+          }
           break;
         case 'subscribeFailed':
           scope.subscribeFailed(

@@ -9,6 +9,7 @@ import { telemetry } from './extension';
 import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';
 
 /** What core reports reaches telemetry only through the extension: the room's own diagnostics. */
+import type { TelemetryScope } from './scope';
 const diagnose = (room: { localParticipant: { diagnose?: (event: RoomDiagnostic) => void } }) =>
   room.localParticipant.diagnose!;
 
@@ -112,9 +113,31 @@ describe('telemetry extension', () => {
       report({ type: 'subscribeFailed', trackSid: 'TR_remote', error: 2 });
     });
     const subscribes = records.filter(
+      // A subscribed track that plays, then its publisher leaves: the media goes (the status falls
+      // back to Desired), then the publication. That is no new intent, so no second span.
+      const left = {
+        ...subscription,
+        publication: { ...publication, trackSid: 'TR_left' } as never,
+      };
+      report({ type: 'subscribed', publication: left.publication, participant: left.participant });
+      (room.logOwner as WeakRef<TelemetryScope>)
+        .deref()!
+        .recordPeerStats(
+          new Map([['in', { type: 'inbound-rtp', trackIdentifier: 'media', bytesReceived: 1 }]]),
+          new Map([['media', { sid: 'TR_left', kind: 'video', direction: 'inbound' }]]),
+        );
+      report({ type: 'trackEnded', trackSid: 'TR_left', desired: true });
+      report({ ...left, status: Desired });
+      report({ type: 'trackEnded', trackSid: 'TR_left' });
       (r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe',
     );
-    expect(subscribes.map((span) => span.attributes['lk.outcome'])).toEqual(['cancelled', 'error']);
+    expect(
+      subscribes.map((span) => [span.attributes['lk.track_id'], span.attributes['lk.outcome']]),
+    ).toEqual([
+      ['TR_remote', 'cancelled'],
+      ['TR_remote', 'error'],
+      ['TR_left', 'ok'],
+    ]);
     expect(subscribes[1].attributes).toMatchObject({
       'lk.track_id': 'TR_remote',
       'lk.track_source': 'SOURCE_CAMERA',
