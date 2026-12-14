@@ -1,5 +1,6 @@
 import { describe, expect, inject, test, vi } from 'vitest';
 import { configureTelemetryHost, disableTelemetry, runtime as telemetry } from '.';
+import { SignalClientEvent } from '../api/SignalClient';
 import { getLogger } from '../logger';
 import { Room } from '../room/Room';
 import { RoomEvent } from '../room/events';
@@ -111,7 +112,7 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
 
     // a refreshed token, through the path the SFU's own refresh takes (it arrives minutes later)
     const servers = setServer.mock.calls.length;
-    publisher.engine.client.onTokenRefresh?.(publisherToken);
+    publisher.engine.client.emit(SignalClientEvent.TokenRefresh, publisherToken);
     expect(setServer.mock.calls.length).toBe(servers + 1);
 
     // the app's event, an SDK warning, and the device state a browser cannot see
