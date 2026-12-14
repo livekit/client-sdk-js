@@ -45,7 +45,7 @@ A Room sends telemetry under three conditions, and it needs all of them:
 - The app did not call `disableTelemetry()`.
 
 Until the server answers the join, the join token is text that nobody verified. Records from
-before that answer wait in memory. After the answer they go to the project like every other
+before that answer wait in memory. That includes records and spans from before `connect()`. After the answer they go to the project like every other
 record, and the token can become the bearer of the project. A join that fails sends them under
 its own token only, never under the token of another Room, and that connection collects nothing
 more. A cached batch of this kind has an upper-case kind letter in its id. A process that does
@@ -63,7 +63,8 @@ name the ingest host in the join response.
 Each record goes to the project of the Room that made it, or nowhere. A capture failure is its
 Room's record, under the connection that was open at the start of the capture. The SDK drops and
 counts a failure of a capture that began before the previous connection of the Room ended.
-Device state events and the self-report go to the project of the Room that connected last.
+Device state events and the self-report go to the project of the Room whose join the server
+accepted last.
 
 A disconnect ends the connection for telemetry too. The Room keeps no destination, grant,
 identity or correlation attribute of it. A token refresh that arrives late changes nothing, and

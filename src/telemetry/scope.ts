@@ -376,6 +376,7 @@ export class TelemetryScope {
       if (owner.collects !== undefined) return;
       owner.host = this.host;
       owner.collects = this.collects;
+      owner.pin = this.pin;
     };
     this.open.forEach((span) => adopt(span.owner));
     this.onWake?.(); // a grant that arrives with a refresh starts the stats polling

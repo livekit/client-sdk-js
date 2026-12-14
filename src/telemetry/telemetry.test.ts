@@ -1381,7 +1381,7 @@ describe('pipeline', () => {
       new Map(
         streams.map(([ssrc, bytesReceived]) => [
           `in${ssrc}`,
-          { type: 'inbound-rtp', trackIdentifier: 'media', ssrc, bytesReceived },
+          { id: `in${ssrc}`, type: 'inbound-rtp', trackIdentifier: 'media', ssrc, bytesReceived },
         ]),
       ) as unknown as RTCStatsReport;
     const steps = () =>
@@ -1458,6 +1458,8 @@ describe('pipeline', () => {
     // A token whose claims name the grant, and that lives longer than the bearer. Nobody verified it.
     const forged = jwt({ exp: future + 3600, observability: { write: true }, jti: 'forged' });
     const refusedJoin = new TelemetryScope(pipeline);
+    refusedJoin.emit('custom.before-connect'); // waits for the Room's first server
+    const early = refusedJoin.start('lk.publish'); // a publish from before `connect()`
     refusedJoin.connectStarted(CLOUD, forged);
     refusedJoin.emit('custom.before-join');
     sibling.emit('custom.sibling-2');
@@ -1465,15 +1467,17 @@ describe('pipeline', () => {
     // Nothing of the join left yet, and its token did not become the bearer.
     expect(calls).toHaveLength(2);
     expect(calls[1].headers.Authorization).toBe(`Bearer ${valid}`);
-    expect(await textOf(calls[1])).not.toContain('custom.before-join');
+    expect(await textOf(calls[1])).not.toMatch(/custom\.before-(join|connect)/);
     refusedJoin.connectEnded('error', 'ConnectionError'); // the server refused the join
     refusedJoin.emit('custom.after-refusal'); // nothing more is collected for this connection
+    early.fail(new TypeError('no connection')); // ends after the refusal: dropped
     await flushed(pipeline);
     const own = calls.slice(2);
     expect(own.length).toBeGreaterThan(0);
     expect(own.every((call) => call.headers.Authorization === `Bearer ${forged}`)).toBe(true);
     const sentUnderOwn = (await Promise.all(own.map(textOf))).join();
     expect(sentUnderOwn).toContain('custom.before-join');
+    expect(sentUnderOwn).toContain('custom.before-connect');
     expect(sentUnderOwn).not.toContain('custom.after-refusal');
     // The collector refused the token (the mock answered 401 to its first request): what is left of the
     // join is dropped, and the sibling goes on under its own bearer.
@@ -1482,7 +1486,9 @@ describe('pipeline', () => {
     await flushed(pipeline);
     const later = calls.slice(before);
     expect(later.every((call) => call.headers.Authorization === `Bearer ${valid}`)).toBe(true);
-    expect((await Promise.all(later.map(textOf))).join()).toContain('custom.sibling-3');
+    const underSibling = (await Promise.all(later.map(textOf))).join();
+    expect(underSibling).toContain('custom.sibling-3');
+    expect(underSibling).not.toContain('lk.publish'); // the early publish of the refused join
     expect(pipeline.stats().cached).toBe(0);
     // A store from another launch can hold a pinned batch without its token: it never goes out.
     const orphan = batchId(
@@ -1505,6 +1511,18 @@ describe('pipeline', () => {
     expect(calls.slice(sent).every((c) => c.headers.Authorization === `Bearer ${valid}`)).toBe(
       true,
     );
+  });
+
+  test('a join that the server did not accept yet names no project for the records of the process', async () => {
+    const calls = mockFetch([]);
+    connectedScope(pipeline); // a Room in a call on its project
+    const joining = new TelemetryScope(pipeline);
+    joining.connectStarted('wss://proj-other.livekit.cloud', granted({ jti: 'other' }));
+    pipeline.deviceState({ lowPower: true }); // a record of the process, during that join
+    await pipeline.flush(true);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((call) => call.url.includes('proj-abc.livekit.cloud'))).toBe(true);
+    expect((await Promise.all(calls.map(textOf))).join()).toContain('lk.device.low_power.changed');
   });
 
   test('a join that the server accepted releases its records to the project, and its token can be the bearer', async () => {
@@ -1570,8 +1588,17 @@ describe('pipeline', () => {
     const sent = calls.length;
     const again = connectedScope(pipeline, jwt({ exp: later, observability: { write: true } }));
     again.emit('custom.b');
-    await flushed(pipeline);
-    expect(calls.slice(sent).filter((call) => call.url.includes('proj-abc'))).toHaveLength(0);
+    const control = connectedScope(
+      pipeline,
+      jwt({ exp: later, observability: { write: true }, jti: 'control' }),
+      'wss://p-control.livekit.cloud',
+    );
+    control.emit('custom.control');
+    await pipeline.flush(true); // forced: no in-call allowance decides what goes out here
+    await pipeline.flush(true);
+    const urls = calls.slice(sent).map((call) => call.url);
+    expect(urls.some((url) => url.includes('p-control'))).toBe(true); // uploads do go out …
+    expect(urls.filter((url) => url.includes('proj-abc'))).toEqual([]); // … but not to that project
   });
 
   test('a reconnect that recovers the initial join ends with the connect and holds nothing after it', async () => {

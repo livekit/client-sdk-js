@@ -388,7 +388,7 @@ export class Pipeline {
       this.adopt(scope, undefined);
       return undefined;
     }
-    this.adopt(scope, host);
+    this.adopt(scope, host, confirmed ? undefined : token);
     this.wake();
     return host;
   }
@@ -397,9 +397,11 @@ export class Pipeline {
    * A Room's records captured before it had a server are resolved by its first one (SPEC): a Cloud
    * project takes them, a self-hosted server has no ingest so they are dropped and counted now —
    * nothing unassigned outlives the first resolution. Process records take the latest project.
+   * `pin`: the join token while the server did not accept it. The Room's records take it with the
+   * project, and such a join names no project for the process.
    */
-  private adopt(scope: TelemetryScope | undefined, host: string | undefined) {
-    if (host !== undefined) this.latestHost = host;
+  private adopt(scope: TelemetryScope | undefined, host: string | undefined, pin?: string) {
+    if (host !== undefined && !pin) this.latestHost = host;
     this.queue = this.queue.filter((entry) => {
       if (entry.record.host !== undefined) return true;
       if (scope !== undefined && entry.owner === scope.traceId) {
@@ -408,7 +410,8 @@ export class Pipeline {
           return false;
         }
         entry.record.host = host;
-      } else if (entry.owner === undefined && host !== undefined) {
+        entry.pin = pin;
+      } else if (entry.owner === undefined && host !== undefined && !pin) {
         entry.record.host = host;
       }
       return true;
