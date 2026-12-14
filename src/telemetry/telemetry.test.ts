@@ -1037,7 +1037,7 @@ describe('pipeline', () => {
     plain.setLevel('silent');
     const before = telemetry.pipeline.stats()['dropped.unattributed'] ?? 0;
     const policy = telemetry.pipeline.stats()['policy.no_ingest'] ?? 0;
-    // the console and log extensions see the context as before: the scope is not enumerable
+    // the console and log extensions see the context as before: the owner is not in it
     const contexts: object[] = [];
     const probe = getLogger('livekit-ctx-probe');
     probe.methodFactory =
@@ -1051,8 +1051,7 @@ describe('pipeline', () => {
       roomID: undefined,
       [LOG_OWNER]: cloud,
     })).warn('visible context unchanged');
-    expect(Object.keys(contexts[0])).toEqual(['room', 'roomID']);
-    expect(Object.getOwnPropertyDescriptor(contexts[0], LOG_OWNER)?.enumerable).toBe(false);
+    expect(Reflect.ownKeys(contexts[0])).toEqual(['room', 'roomID']);
     ownedBy(cloud).warn('for the cloud room');
     const weak = telemetry.carrier(cloud);
     expect(weak).toBeInstanceOf(WeakRef);

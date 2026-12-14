@@ -10,7 +10,7 @@ import {
   ATTR_LK_DEVICE_CAPTURE_REASON,
   EVENT_LK_DEVICE_CAPTURE_FAILED,
 } from '@livekit/protocol/semconv';
-import { LOG_OWNER, LogLevel, setLogCapture } from '../logger';
+import { LogLevel, setLogCapture } from '../logger';
 import { getBrowser } from '../utils/browserParser';
 import { version } from '../version';
 import { type DeviceState, captureFailureReason, observeBrowser } from './device';
@@ -48,11 +48,16 @@ let host: TelemetryHost = {};
 let installed = false;
 let stopDevice: (() => void) | undefined;
 
-function onLog(level: LogLevel, message: unknown, context?: object, logger?: string) {
+function onLog(
+  level: LogLevel,
+  message: unknown,
+  context?: object,
+  logger?: string,
+  carried?: unknown,
+) {
   if (pipeline.disabled || level < LogLevel.warn) return;
   const body = mask(String(message));
   const severity = level === LogLevel.error ? 'error' : 'warn';
-  const carried = (context as Record<symbol, unknown> | undefined)?.[LOG_OWNER];
   // Hermes builds without `WeakRef` exist: the name alone must not throw.
   const owner =
     typeof WeakRef !== 'undefined' && carried instanceof WeakRef ? carried.deref() : carried;

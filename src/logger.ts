@@ -58,15 +58,20 @@ export type LogCapture = (
   msg: unknown,
   context?: object,
   loggerName?: string,
+  owner?: unknown,
 ) => void;
 
 let logCapture: LogCapture | undefined;
 
 /**
- * @internal The object a line is about (a Room's telemetry scope), carried through the structured
- * context without being enumerable: the console and log extensions see the context as before.
+ * @internal The key under which a log context provider names the object its lines are about (a
+ * Room's telemetry scope). The logger takes it out before the line is written, so the console and
+ * log extensions see the context as before: Chrome's console lists even a non-enumerable key.
  */
 export const LOG_OWNER: unique symbol = Symbol('livekit.logOwner');
+
+/** The owner of the line being written right now. Logging is synchronous, so one slot is enough. */
+let lineOwner: unknown;
 
 /**
  * @internal Installed by the `telemetry` extension, never at module load: until the first capture
@@ -74,7 +79,7 @@ export const LOG_OWNER: unique symbol = Symbol('livekit.logOwner');
  */
 export function setLogCapture(capture?: LogCapture) {
   logCapture = capture;
-  if (capture) loggers.forEach(captureWarnings);
+  if (capture) sdkLoggers.forEach(captureWarnings);
 }
 
 const captured = new WeakSet<log.Logger>();
@@ -88,11 +93,7 @@ function forwarder(logger: log.Logger, method: 'warn' | 'error'): CapturedMethod
   const forward: CapturedMethod = (...args) => {
     try {
       const context = typeof args[1] === 'object' && args[1] !== null ? args[1] : undefined;
-      // Whatever path a context took here, the console never lists the owner.
-      if (context && Object.getOwnPropertyDescriptor(context, LOG_OWNER)?.enumerable) {
-        Object.defineProperty(context, LOG_OWNER, { enumerable: false });
-      }
-      logCapture?.(LogLevel[method], args[0], context, name);
+      logCapture?.(LogLevel[method], args[0], context, name, lineOwner);
     } catch {
       // telemetry never breaks logging
     }
@@ -126,7 +127,7 @@ function captureWarnings(logger: log.Logger) {
 }
 
 /** Every SDK logger, so a capture set later reaches the ones that already exist. loglevel keeps them for the page's life anyway. */
-const loggers = new Set<log.Logger>(livekitLoggers);
+const sdkLoggers = new Set<log.Logger>(livekitLoggers);
 
 /**
  * Get a named logger. When `ctxFn` is supplied, every log call
@@ -141,7 +142,7 @@ const loggers = new Set<log.Logger>(livekitLoggers);
 export function getLogger(name: string, ctxFn?: ContextProvider) {
   const logger = log.getLogger(name);
   logger.setDefaultLevel(livekitLogger.getLevel());
-  loggers.add(logger);
+  sdkLoggers.add(logger);
   if (logCapture) captureWarnings(logger);
   if (!ctxFn) {
     return logger as StructuredLogger;
@@ -156,11 +157,15 @@ function wrapWithContext(base: StructuredLogger, ctxFn: ContextProvider): Struct
   // methods via loglevel's methodFactory) are picked up.
   const wrap = (method: LogMethod) => (msg: string, extra?: object) => {
     const ctx = ctxFn();
-    const merged = ctx || extra ? { ...ctx, ...extra } : undefined;
-    const owner = (ctx as Record<symbol, unknown> | undefined)?.[LOG_OWNER];
-    if (merged && owner)
-      Object.defineProperty(merged, LOG_OWNER, { value: owner, enumerable: false });
-    base[method](msg, merged);
+    const merged: Record<symbol, unknown> | undefined =
+      ctx || extra ? { ...ctx, ...extra } : undefined;
+    lineOwner = merged?.[LOG_OWNER];
+    if (merged) delete merged[LOG_OWNER];
+    try {
+      base[method](msg, merged);
+    } finally {
+      lineOwner = undefined;
+    }
   };
 
   const proxy = Object.create(base) as StructuredLogger;
