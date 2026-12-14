@@ -44,6 +44,8 @@ export default async function setup({ provide }: TestProject) {
     endpoint,
     unavailable,
     publisherToken: await createToken({ room, identity: 'publisher', ttlSeconds: 3600 }),
+    // a different token for the same participant, as the server's own refresh sends
+    refreshedToken: await createToken({ room, identity: 'publisher', ttlSeconds: 7200 }),
     subscriberToken: await createToken({ room, identity: 'subscriber', ttlSeconds: 3600 }),
   });
 }
@@ -55,6 +57,7 @@ declare module 'vitest' {
       endpoint: string;
       unavailable: string;
       publisherToken: string;
+      refreshedToken: string;
       subscriberToken: string;
     };
   }

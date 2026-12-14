@@ -10,19 +10,85 @@ import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';
 /**
  * The telemetry story, end to end in a real Chromium: a publisher and a subscriber on a real
  * `livekit-server --dev`, every batch sent to a real OTLP collector (the local LGTM stack when it
- * runs), and the records inspected as they are cached. Skips when either service is unreachable
- * (see `telemetrySetup.ts`).
+ * runs). The records are inspected twice: as they are cached, and as the collector got them (the
+ * request bytes, read back, with the collector's own answer). Skips when either service is
+ * unreachable (see `telemetrySetup.ts`).
  *
  *   pnpm test:e2e                                           # with the signal e2e suite
  *   pnpm vitest run --config vitest.telemetry.config.mts    # this story alone
  */
-const { url, unavailable, publisherToken, subscriberToken } = inject('telemetry');
+const { url, unavailable, publisherToken, refreshedToken, subscriberToken } = inject('telemetry');
 // the collector, proxied through the page's origin by vitest.e2e.config.mts
 const endpoint = `${location.origin}/__otlp`;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const once = (room: Room, event: RoomEvent) =>
   new Promise<void>((resolve) => room.once(event, () => resolve()));
+
+/** The fields of a protobuf message: varints as numbers, length-delimited fields as bytes. */
+function* fields(bytes: Uint8Array): Generator<[number, number | Uint8Array]> {
+  let at = 0;
+  const varint = () => {
+    let value = 0;
+    for (let shift = 0; ; shift += 7) {
+      const byte = bytes[at++];
+      value += (byte & 0x7f) * 2 ** shift;
+      if (byte < 0x80) return value;
+    }
+  };
+  while (at < bytes.length) {
+    const tag = varint();
+    const type = tag % 8;
+    if (type === 0) yield [tag >> 3, varint()];
+    else if (type === 2) {
+      const length = varint();
+      yield [tag >> 3, bytes.subarray(at, (at += length))];
+    } else if (type === 1) at += 8;
+    else if (type === 5) at += 4;
+    else return;
+  }
+}
+
+interface WireRecord {
+  traceId: string;
+  attributes: Record<string, unknown>;
+}
+
+/**
+ * One OTLP request as the collector got it: each log record or span with its trace id and
+ * attributes, read from the request bytes. Doubles are skipped: the story compares none.
+ */
+function readOtlp(body: Uint8Array, kind: 'logs' | 'traces'): WireRecord[] {
+  const text = (value: number | Uint8Array) => new TextDecoder().decode(value as Uint8Array);
+  const [traceField, attributeField] = kind === 'logs' ? [9, 6] : [1, 9];
+  const out: WireRecord[] = [];
+  for (const [, resource] of fields(body)) {
+    for (const [scopeField, scope] of fields(resource as Uint8Array)) {
+      if (scopeField !== 2) continue;
+      for (const [recordField, record] of fields(scope as Uint8Array)) {
+        if (recordField !== 2) continue;
+        const read: WireRecord = { traceId: '', attributes: {} };
+        for (const [field, value] of fields(record as Uint8Array)) {
+          if (field === traceField) {
+            read.traceId = Array.from(value as Uint8Array, (b) =>
+              b.toString(16).padStart(2, '0'),
+            ).join('');
+          }
+          if (field !== attributeField) continue;
+          let key = '';
+          for (const [part, inner] of fields(value as Uint8Array)) {
+            if (part === 1) key = text(inner);
+            else
+              for (const [type, any] of fields(inner as Uint8Array))
+                read.attributes[key] = type === 1 ? text(any) : type === 2 ? any === 1 : any;
+          }
+        }
+        out.push(read);
+      }
+    }
+  }
+  return out;
+}
 
 /** A canvas and an oscillator: media that flows without a camera, a microphone or a permission. */
 function mockMedia() {
@@ -76,6 +142,23 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     const setServer = vi.spyOn(telemetry.pipeline, 'setServer');
     const marker = `e2e-${Date.now()}`;
 
+    // The wire: every request to the collector, read back from its bytes, with the collector's answer.
+    const wire: Array<{ status: number; records: WireRecord[] }> = [];
+    const send = window.fetch.bind(window);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await send(input, init);
+      const target = String(input);
+      if (target.startsWith(endpoint) && init?.body) {
+        const sent = new Blob([init.body as BlobPart]).stream();
+        const gzip = (init.headers as Record<string, string>)['Content-Encoding'] === 'gzip';
+        const plain = gzip ? sent.pipeThrough(new DecompressionStream('gzip')) : sent;
+        const body = new Uint8Array(await new Response(plain).arrayBuffer());
+        const kind = target.endsWith('/logs') ? 'logs' : 'traces';
+        wire.push({ status: response.status, records: readOtlp(body, kind) });
+      }
+      return response;
+    });
+
     // connect, with a correlation attribute set before the first record
     const publisher = new Room();
     publisher.setTelemetryAttribute('app.call_id', marker);
@@ -110,10 +193,14 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     }
     await settle('both reconnect spans', () => spans('lk.reconnect').length >= 2);
 
-    // a refreshed token, through the path the SFU's own refresh takes (it arrives minutes later)
+    // a refreshed token, a different one, through the path the SFU's own refresh takes (it
+    // arrives minutes later). The collector override sends no bearer, so the token on the wire is
+    // covered by the unit tests and by the runs against a Cloud project.
     const servers = setServer.mock.calls.length;
-    publisher.engine.client.emit(SignalClientEvent.TokenRefresh, publisherToken);
+    expect(refreshedToken).not.toBe(publisherToken);
+    publisher.engine.client.emit(SignalClientEvent.TokenRefresh, refreshedToken);
     expect(setServer.mock.calls.length).toBe(servers + 1);
+    expect(setServer.mock.calls[servers][1]).toBe(refreshedToken);
 
     // the app's event, an SDK warning, and the device state a browser cannot see
     publisher.emitTelemetryEvent('e2e.checkpoint', { step: 'reconnected' });
@@ -144,6 +231,10 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     });
 
     // hang up: the open windows ship, the session summary goes with the last upload
+    const publisherTrace = publisher.logOwner!;
+    await sleep(1500); // one reading of the republished tracks, so that a window is open
+    await telemetry.pipeline.flush(true);
+    const sentBefore = wire.length;
     await publisher.disconnect();
     await subscriber.disconnect();
     media.stop();
@@ -253,6 +344,40 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
       'lk.device.capture.device': 'camera',
       'lk.device.capture.reason': 'permission_denied',
     });
+
+    // The wire. The collector accepted every request, and what it got is what was cached.
+    expect(wire.length).toBeGreaterThanOrEqual(2);
+    expect(wire.map((request) => request.status).filter((status) => status !== 200)).toEqual([]);
+    const received = wire.flatMap((request) => request.records);
+    expect(received).toHaveLength(records.length);
+    // the exact marker, on every record of the publisher's connection and on no other Room's
+    const ofPublisher = received.filter((r) => r.traceId === publisherTrace);
+    expect(ofPublisher.length).toBeGreaterThan(10);
+    expect(ofPublisher.filter((r) => r.attributes['app.call_id'] !== marker)).toEqual([]);
+    expect(
+      received.filter((r) => r.traceId !== publisherTrace && 'app.call_id' in r.attributes),
+    ).toEqual([]);
+    // the disconnect's own uploads: the last window of each published track, shorter than a
+    // whole window, then the disconnect record, all under the connection that just ended
+    const last = wire
+      .slice(sentBefore)
+      .flatMap((request) => request.records)
+      .filter((r) => r.traceId === publisherTrace);
+    const lastWindows = last.filter(
+      (r) =>
+        r.attributes['otel.event.name'] === 'lk.rtc.stats.sample' &&
+        r.attributes['lk.track.direction'] === 'outbound',
+    );
+    expect(new Set(lastWindows.map((w) => w.attributes['lk.track.kind']))).toEqual(
+      new Set(['audio', 'video']),
+    );
+    for (const window of lastWindows) {
+      expect(window.attributes['lk.rtc.samples']).toBeGreaterThanOrEqual(1);
+      expect(window.attributes['lk.rtc.window_ms']).toBeLessThan(telemetry.pipeline.statsWindowMs);
+      expect(window.attributes['lk.pii.participant_identity']).toBe('publisher');
+    }
+    const hangUp = last.filter((r) => r.attributes['otel.event.name'] === 'lk.room.disconnected');
+    expect(hangUp.map((r) => r.attributes['lk.disconnect_reason'])).toEqual(['CLIENT_INITIATED']);
 
     // the collector took everything; the only losses are the two invalid app calls
     const stats = telemetry.pipeline.stats();
