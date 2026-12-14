@@ -554,6 +554,7 @@ export class LocalParticipant extends Participant {
         this.pendingPublishing.add(source);
         let prepared: PreparedPublicationState | undefined;
         let settleReservation: ((error: unknown) => unknown) | undefined;
+        const startedAt = Date.now();
         try {
           switch (source) {
             case Track.Source.Camera:
@@ -586,7 +587,7 @@ export class LocalParticipant extends Participant {
             tr.stop();
           });
           if (e instanceof Error) {
-            this.diagnose?.({ type: 'captureFailed', source, error: e });
+            this.diagnose?.({ type: 'captureFailed', source, error: e, startedAt });
             this.emit(ParticipantEvent.MediaDevicesError, e, sourceToKind(source));
           }
           prepared?.cancel().catch(() => {});

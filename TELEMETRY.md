@@ -44,6 +44,13 @@ A Room sends telemetry under three conditions, and it needs all of them:
   must be usable: a token that is expired, or that the collector refused, opts nothing in.
 - The app did not call `disableTelemetry()`.
 
+Until the server answers the join, the join token is text that nobody verified. Records from
+before that answer wait in memory. After the answer they go to the project like every other
+record, and the token can become the bearer of the project. A join that fails sends them under
+its own token only, never under the token of another Room, and that connection collects nothing
+more. A cached batch of this kind has an upper-case kind letter in its id. A process that does
+not hold the token of such a batch deletes it.
+
 A Room on a self-hosted server, or one without a grant of its own, collects nothing. It opens no
 span, holds no upload, arms no timer and does not poll `getStats()` for telemetry. Another Room's
 grant on the same project never opts a Room in.
@@ -54,7 +61,8 @@ records and a token to a host that it cannot name. Support for custom domains ne
 name the ingest host in the join response.
 
 Each record goes to the project of the Room that made it, or nowhere. A capture failure is its
-Room's record. An SDK warning that names no Room is exported only while every Room in a call
+Room's record, under the connection that was open at the start of the capture. The SDK drops and
+counts a failure of a capture that began before the previous connection of the Room ended. An SDK warning that names no Room is exported only while every Room in a call
 sends to one and the same project. In all other cases the SDK drops it and counts it as
 `dropped.unattributed`. Device state events and the self-report go to the project of the Room
 that connected last.
@@ -62,7 +70,9 @@ that connected last.
 A disconnect ends the connection for telemetry too. The Room keeps no destination, grant,
 identity or correlation attribute of it. A token refresh that arrives late changes nothing, and
 the next `connect()` starts from nothing. A project that answers 404 stays silent until a
-different usable token arrives.
+different usable token arrives. The 404 counts only for the token that the request carried. An
+answer to a request that an earlier token sent changes nothing. The owner's opt-out answer (403)
+holds for the whole process. It also outlives the bearer of the project.
 
 A collector override (`configureTelemetryHost({ endpoint })`) is for
 local test runs. Records captured under the override go only to the override, without a token.
@@ -80,7 +90,13 @@ method, a track or topic name, a payload. `log-messages.test.ts` reads every war
 in the source. It fails for a message that is built at run time and is not in its reviewed list.
 A message that is not text, an error object for example, exports its type name only.
 
-A failed span exports `error.type`, a type name of at most 128 bytes, and no message. Room name
+A failed span exports `error.type`, a type name of at most 128 bytes, and no message. Only the
+name of an `Error` counts, and only a name with the shape of an identifier. A thrown string and
+every other value export `unknown`.
+
+A subscribe ends with its first media only on a reading of its own subscription. The read began
+after the intent and after the track was attached, and the bytes grew past the totals of an
+earlier receiver. Room name
 and participant identity travel in `lk.pii.*` attributes, so that a backend can drop or redact
 them as a group.
 

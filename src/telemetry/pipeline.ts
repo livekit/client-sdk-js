@@ -119,8 +119,6 @@ interface Project {
   expiresAt?: number;
   /** `false` after a first token without the grant: the project never opted in. */
   granted?: boolean;
-  /** Tokens the collector refused → their expiry: never sent again, never forgotten before it. */
-  refused: Map<string, number>;
   pausedUntil: number;
   failures: number;
   /** `process` after the owner's opt-out answer; `token` after a 404, until a different usable token. */
@@ -162,8 +160,21 @@ export class Pipeline {
   /** The opt-out: every capture path reads it, so nothing is registered or captured after it. */
   disabled = false;
 
-  /** `owner` is the trace id of the record's Room, never the Room: a queued record retains nothing. */
-  private queue: Array<{ record: TelemetryRecord; owner?: string }> = [];
+  /**
+   * `owner` is the trace id of the record's Room, never the Room: a queued record retains nothing.
+   * `pin`: the join token of a connection that the server did not accept yet. The record waits
+   * for that answer, and goes out under that token only when the join never gets one.
+   */
+  private queue: Array<{ record: TelemetryRecord; owner?: string; pin?: string }> = [];
+
+  /** Cached batch → the only token it may go out under (a join that the server never accepted). */
+  private pinned = new Map<string, string>();
+
+  /**
+   * Tokens the collector refused → their expiry: never sent again, never forgotten before it. It
+   * is kept apart from the projects, so that forgetting a project never forgets a refusal.
+   */
+  private refusedTokens = new Map<string, number>();
 
   /** At this many markers nothing new is sent: an accepted batch is never forgotten to make room. */
   private markerCap = MAX_DELETING;
@@ -285,7 +296,9 @@ export class Pipeline {
     }
     if (!exempt && !this.floodOk()) return;
     record.host ??= owner ? owner.host : this.latestHost;
-    this.queue.push({ record, owner: scope?.traceId });
+    // The collector override takes no token, so nothing is pinned under it.
+    const pin = this.endpoint === undefined ? owner?.pin : undefined;
+    this.queue.push({ record, owner: scope?.traceId, pin });
     const overflow = this.queue.length - MAX_QUEUE;
     if (overflow > 0) {
       this.queue.splice(0, overflow);
@@ -307,16 +320,18 @@ export class Pipeline {
   private project(host: string): Project {
     const known = this.projects.get(host);
     if (known) return known;
-    // ponytail: at the bound the oldest project without a usable token goes, its pause and silence
-    // with it. A process that talks to more than 32 live projects needs a real reaper.
+    // ponytail: at the bound the oldest project without a usable token goes, its pause with it. A
+    // silenced project always stays: the collector's answer holds for as long as it said (the
+    // owner's opt-out for the process), whatever happens to the bearer. A process that talks to
+    // more than 32 live projects needs a real reaper.
     if (this.projects.size >= MAX_PROJECTS) {
       for (const [old, project] of this.projects) {
-        if (this.usableToken(project)) continue;
+        if (project.silent || this.usableToken(project)) continue;
         this.projects.delete(old);
         break;
       }
     }
-    const fresh: Project = { refused: new Map(), pausedUntil: 0, failures: 0 };
+    const fresh: Project = { pausedUntil: 0, failures: 0 };
     this.projects.set(host, fresh);
     return fresh;
   }
@@ -338,13 +353,16 @@ export class Pipeline {
    * ingest: a server that is not LiveKit Cloud, or a Room without a usable grant of its own.
    * `eligible`: this connection of the Room already had one. A token opts a Room in only when it
    * carries the grant, is not expired and was not refused; another Room's token on the same
-   * project never does.
+   * project never does. `confirmed`: the server accepted the token (the join answered) or issued
+   * it (a refresh). A token's claims are unverified text until then: it opts its own Room in, so
+   * that a failed join is reported, but it never becomes the project's bearer.
    */
   setServer(
     serverUrl: string,
     token: string,
     scope?: TelemetryScope,
     eligible = false,
+    confirmed = true,
   ): string | undefined {
     if (this.disabled) return undefined; // no credential is taken after the opt-out
     if (this.endpoint !== undefined) {
@@ -366,9 +384,9 @@ export class Pipeline {
     }
     const project = this.project(host);
     const claims = readToken(token);
-    const usable = claims.granted && !claims.expired && !this.refused(project, token);
+    const usable = claims.granted && !claims.expired && !this.refused(token);
     project.granted = project.granted || usable;
-    if (usable) {
+    if (usable && confirmed) {
       // One bearer per project. A token that would only end sooner than the one in use does not
       // replace it: a second Room's short-lived token must not cut the first Room's uploads off.
       // A 404 silences the project until a different usable token: the engine re-emits its
@@ -416,6 +434,26 @@ export class Pipeline {
     });
   }
 
+  /** @internal The server accepted the join that presented `token`: its records are the project's now. */
+  confirm(token: string) {
+    for (const entry of this.queue) if (entry.pin === token) entry.pin = undefined;
+  }
+
+  /**
+   * @internal The join that presented `token` ended before the server accepted it. Its records
+   * are cached apart and go out under that token only, so the collector judges the token itself.
+   * They never travel under another Room's bearer.
+   */
+  abandon(token: string) {
+    const own = this.queue.filter((entry) => entry.pin === token);
+    if (own.length === 0) return;
+    this.queue = this.queue.filter((entry) => entry.pin !== token);
+    this.write(
+      own.map((entry) => entry.record).filter((record) => this.allows(record.host)),
+      token,
+    );
+  }
+
   /** The store's listing, or nothing while the store is unavailable (gauges and purges wait). */
   private listed(): string[] {
     try {
@@ -429,7 +467,7 @@ export class Pipeline {
   private usableToken(project: Project): string | undefined {
     const { token, expiresAt } = project;
     const valid =
-      token && !this.refused(project, token) && (expiresAt === undefined || expiresAt > Date.now());
+      token && !this.refused(token) && (expiresAt === undefined || expiresAt > Date.now());
     return valid ? token : undefined;
   }
 
@@ -438,16 +476,15 @@ export class Pipeline {
    * forgotten before that (SPEC). The bound is the number of distinct refused tokens
    * still alive, a few per hour at the SFU's refresh cadence.
    */
-  private refused(project: Project, token: string): boolean {
-    for (const [old, until] of Array.from(project.refused)) {
-      if (until <= Date.now()) project.refused.delete(old);
+  private refused(token: string): boolean {
+    for (const [old, until] of Array.from(this.refusedTokens)) {
+      if (until <= Date.now()) this.refusedTokens.delete(old);
     }
-    return project.refused.has(token);
+    return this.refusedTokens.has(token);
   }
 
-  private refuse(project: Project, token: string) {
-    const until = readToken(token).expiresAt ?? Number.POSITIVE_INFINITY;
-    project.refused.set(token, until);
+  private refuse(token: string) {
+    this.refusedTokens.set(token, readToken(token).expiresAt ?? Number.POSITIVE_INFINITY);
   }
 
   /** A soft hold from a span that owns the uplink (`lk.connect`, `lk.reconnect`). */
@@ -545,6 +582,8 @@ export class Pipeline {
     }
     // A marker whose batch left the store (evicted, or removed behind our back) is spent.
     for (const id of Array.from(this.deleting)) if (!pending.includes(id)) this.deleting.delete(id);
+    for (const id of Array.from(this.pinned.keys()))
+      if (!pending.includes(id)) this.pinned.delete(id);
     for (let i = 0; i < pending.length && budget > 0 && !this.disabled; i += 1) {
       const id = pending[i];
       if (this.deleting.has(id)) {
@@ -574,7 +613,15 @@ export class Pipeline {
       // Each waits in the cache for its own destination, or for its expiry.
       if ((this.endpoint !== undefined) !== (meta.host === '')) continue;
       const project = this.project(meta.host);
-      const token = this.endpoint === undefined ? this.usableToken(project) : undefined;
+      // A pinned batch has one token. Without it (another launch wrote the batch), or once that
+      // token is refused or expired, the batch can never go out: it is dropped and counted.
+      const own = this.pinned.get(id);
+      if (meta.pinned && (!own || this.refused(own) || readToken(own).expired)) {
+        this.discard(id);
+        this.count('dropped.unattributed', meta.records);
+        continue;
+      }
+      const token = this.endpoint === undefined ? (own ?? this.usableToken(project)) : undefined;
       const paused = project.silent || !token || project.pausedUntil > Date.now();
       if (this.endpoint === undefined && paused) continue;
       let records: TelemetryRecord[];
@@ -606,36 +653,48 @@ export class Pipeline {
   }
 
   private persist(force = false) {
-    const groups = new Map<string, TelemetryRecord[]>();
+    const ready: TelemetryRecord[] = [];
     const waiting: typeof this.queue = [];
     for (const entry of this.queue) {
       // Only the owner stamped at capture routes a record; a Room's records wait for its first
       // project, a non-Cloud Room's are dropped at the door.
+      // A record of a join that the server did not answer yet waits for that answer.
       const { host } = entry.record;
-      if (host === undefined) {
-        waiting.push(entry);
-        continue;
-      }
-      const project = this.projects.get(host);
-      if (project?.granted === false || project?.silent === 'process') continue; // never opted in, or opted out
-      const key = `${host}|${entry.record.kind === 'span' ? 'traces' : 'logs'}`;
-      groups.set(key, [...(groups.get(key) ?? []), entry.record]);
+      if (host === undefined || entry.pin !== undefined) waiting.push(entry);
+      else if (this.allows(host)) ready.push(entry.record); // else: never opted in, or opted out
     }
     this.queue = waiting;
     // The self-report rides in the next logs batch, never a request of its own — except the
     // session summary at shutdown (SPEC).
     if (this.reportDue) {
-      const logsKey = Array.from(groups.keys()).find((key) => key.endsWith('|logs'));
-      const host = this.endpoint !== undefined ? '' : this.latestHost;
-      if (logsKey) groups.get(logsKey)!.push(this.report());
-      else if (force && host !== undefined) groups.set(`${host}|logs`, [this.report()]);
+      const fallback = this.endpoint !== undefined ? '' : this.latestHost;
+      const host =
+        ready.find((record) => record.kind === 'log')?.host ?? (force ? fallback : undefined);
+      if (host !== undefined) ready.push({ ...this.report(), host });
     }
-    for (const [key, records] of groups) {
+    this.write(ready);
+  }
+
+  private allows(host?: string): boolean {
+    const project = host === undefined ? undefined : this.projects.get(host);
+    return project?.granted !== false && project?.silent !== 'process';
+  }
+
+  /** Caches records batch by batch, one project and kind each; `pin`: the only token they may go out under. */
+  private write(records: TelemetryRecord[], pin?: string) {
+    const groups = new Map<string, TelemetryRecord[]>();
+    for (const record of records) {
+      const key = `${record.host}|${record.kind === 'span' ? 'traces' : 'logs'}`;
+      groups.set(key, [...(groups.get(key) ?? []), record]);
+    }
+    for (const [key, group] of groups) {
       const [host, kind] = key.split('|') as [string, BatchMeta['kind']];
-      for (let i = 0; i < records.length; i += MAX_BATCH) {
-        const batch = records.slice(i, i + MAX_BATCH);
+      for (let i = 0; i < group.length; i += MAX_BATCH) {
+        const batch = group.slice(i, i + MAX_BATCH);
         this.onBatch?.(batch);
-        this.store({ timeMs: Date.now(), records: batch.length, kind, host }, batch);
+        const meta = { timeMs: Date.now(), records: batch.length, kind, host, pinned: !!pin };
+        const id = this.store(meta, batch);
+        if (id && pin) this.pinned.set(id, pin);
       }
     }
   }
@@ -713,9 +772,9 @@ export class Pipeline {
         this.count('dropped.rejected', records.length);
         break;
       case 'oversized': {
-        if (records.length === 1) {
+        if (records.length === 1 || meta.pinned) {
           this.discard(id);
-          this.count('dropped.oversized', 1);
+          this.count('dropped.oversized', records.length);
           break;
         }
         // One step: both halves take the parent's place, or nothing changes and the parent stays
@@ -750,12 +809,19 @@ export class Pipeline {
       }
       case 'disabled':
       case 'gone':
+        // A 404 is about the token that asked. When the project got another bearer while the
+        // request was in flight, that bearer gets its own answer: nothing is purged or silenced.
+        // A pinned batch never speaks for the project.
+        if (answer.kind === 'gone' && token !== project.token) {
+          if (meta.pinned) this.discard(id);
+          break;
+        }
         this.purgeProject(meta.host);
         project.silent = answer.kind === 'disabled' ? 'process' : 'token';
         project.silentToken = token;
         break;
       case 'unauthorized':
-        if (token) this.refuse(project, token);
+        if (token) this.refuse(token);
         this.count('uploads.unauthorized');
         break;
       default:
@@ -775,6 +841,7 @@ export class Pipeline {
 
   /** Deletes a batch, or remembers to: a batch the collector took is never sent twice from this launch. */
   private discard(id: string) {
+    this.pinned.delete(id);
     try {
       this.storage.remove(id);
       this.deleting.delete(id);
@@ -822,6 +889,8 @@ export class Pipeline {
     this.scopes.clear();
     this.deleting.clear();
     this.projects.clear();
+    this.pinned.clear();
+    this.refusedTokens.clear();
     try {
       this.storage.clear();
     } catch {

@@ -37,6 +37,9 @@ import {
   type LkDeviceCaptureDevice,
   LkDisconnectReason,
   LkLogSource,
+  type LkOutcome,
+  type LkReconnectMode,
+  type LkTrackKind,
   SPAN_LK_CONNECT,
   SPAN_LK_PUBLISH,
   SPAN_LK_RECONNECT,
@@ -50,8 +53,6 @@ import {
   type SeverityName,
   SpanKind,
   type SpanRecord,
-  clip,
-  mask,
   randomHex,
   unref,
 } from './otlp';
@@ -65,7 +66,8 @@ import {
   peerSamples,
 } from './webrtc';
 
-export type Outcome = 'ok' | 'error' | 'cancelled';
+/** The registry's `lk.outcome` values: a literal that the registry does not name does not compile. */
+export type Outcome = LkOutcome;
 
 export interface RoomIdentity {
   sid?: string;
@@ -76,7 +78,7 @@ export interface RoomIdentity {
 
 export interface SpanTrack {
   sid: string;
-  kind: 'audio' | 'video';
+  kind: LkTrackKind;
   /** A registry value: `SOURCE_CAMERA`, `SOURCE_MICROPHONE`, … */
   source?: string;
   remoteIdentity?: string;
@@ -95,9 +97,15 @@ const MAX_ATTRIBUTES = 64;
 const utf8 = (text: string) => new TextEncoder().encode(text).length;
 const validValue = (value: unknown) => typeof value === 'string' && utf8(value) <= MAX_VALUE_BYTES;
 
-/** `error.type`: a type name of at most 128 bytes, never a message (SPEC). */
-export const errorType = (error: unknown) =>
-  clip(mask((error instanceof Error && error.name) || 'unknown'), 128);
+/**
+ * `error.type`: a type name of at most 128 bytes, never a message (SPEC). Only an `Error` has one,
+ * and only a name that is shaped like an identifier counts: a thrown string or a name that someone
+ * filled with text is `unknown`.
+ */
+export const errorType = (error: unknown) => {
+  const name = error instanceof Error ? error.name : '';
+  return /^[\w$.]{1,128}$/.test(name) ? name : 'unknown';
+};
 
 /** A telemetry failure is reported at debug level — and a throwing log extension is swallowed too. */
 export function diagnose(context: object) {
@@ -154,6 +162,8 @@ export interface Owner {
   collects?: boolean;
   connection: number;
   attributes: Attributes;
+  /** The join token while the server did not accept it yet: the record waits, or goes out under this token only. */
+  pin?: string;
 }
 
 export class TelemetrySpan {
@@ -228,13 +238,6 @@ export class TelemetrySpan {
   }
 }
 
-function endWith(span: TelemetrySpan | undefined, outcome: Outcome, error?: unknown) {
-  if (!span) return;
-  if (outcome !== 'error') span.end(outcome);
-  else if (typeof error === 'string') span.end('error', error);
-  else span.fail(error);
-}
-
 export class TelemetryScope {
   readonly traceId = randomHex(16);
 
@@ -246,6 +249,12 @@ export class TelemetryScope {
 
   /** This Room had a token with the observability grant under its current connection. */
   private granted = false;
+
+  /** The join token until the server accepts it: its claims are unverified text until then. */
+  private pin?: string;
+
+  /** When the previous connection of this Room ended: what began before that is not this connection's. */
+  private epoch = 0;
 
   /** Has a server and has not disconnected: the pipeline meters uploads while any Room is in a call. */
   inCall = false;
@@ -271,10 +280,19 @@ export class TelemetryScope {
 
   private reconnectAttempts = 0;
 
-  /** `since`: when the intent began. A stats read that began earlier is not this intent's media. */
+  /**
+   * `since`: when the intent began. A stats read that began earlier is not this intent's media.
+   * `before`: the bytes of each layer that an earlier subscription's receiver showed.
+   */
   private pending = new Map<
     string,
-    { span: TelemetrySpan; since: number; deadline: number; timer: ReturnType<typeof setTimeout> }
+    {
+      span: TelemetrySpan;
+      since: number;
+      before: Map<string, number>;
+      deadline: number;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
 
   private windows = new Map<string, { ref: TrackRef; window: StatsWindow }>();
@@ -320,6 +338,7 @@ export class TelemetryScope {
       collects: this.collects,
       connection: this.connection,
       attributes: this.attributes(),
+      pin: this.pin,
     };
   }
 
@@ -346,7 +365,7 @@ export class TelemetryScope {
     // A Room collects under a usable grant of its own only: a token that is expired or that the
     // collector refused opts nothing in, and another Room's grant on the same project never
     // counts. A refresh may drop the grant (today's SFU does) without withdrawing it.
-    this.host = this.pipeline.setServer(serverUrl, token, this, this.granted);
+    this.host = this.pipeline.setServer(serverUrl, token, this, this.granted, !this.pin);
     this.granted ||= this.host !== undefined;
     this.collects = this.host !== undefined;
     this.inCall = true;
@@ -362,8 +381,41 @@ export class TelemetryScope {
     this.onWake?.(); // a grant that arrives with a refresh starts the stats polling
   }
 
+  /** A token that the server issued: the join was accepted. */
   refreshToken(token: string) {
-    if (this.serverUrl) this.setServer(this.serverUrl, token);
+    if (!this.serverUrl) return;
+    this.accepted();
+    this.setServer(this.serverUrl, token);
+  }
+
+  /** The server accepted the join token: what the join recorded is the project's, and the token can be its bearer. */
+  private accepted() {
+    const { pin } = this;
+    if (!pin) return;
+    this.pin = undefined;
+    this.open.forEach((span) => {
+      if (span.owner.pin === pin) span.owner.pin = undefined;
+    });
+    this.pipeline.confirm(pin);
+    if (this.serverUrl) this.setServer(this.serverUrl, pin);
+  }
+
+  /**
+   * The join ended before the server accepted its token. What it recorded goes out under that
+   * token only, and this connection collects nothing more: no later record of it can travel
+   * under another Room's bearer.
+   */
+  private abandon() {
+    const { pin } = this;
+    if (!pin) return;
+    this.pin = undefined;
+    this.pipeline.abandon(pin);
+    this.open.forEach((span) => {
+      if (span.owner.pin === pin) span.owner.collects = false;
+    });
+    this.host = undefined;
+    this.collects = false;
+    this.granted = false;
   }
 
   setRoom(identity: RoomIdentity, replace = false) {
@@ -460,8 +512,16 @@ export class TelemetryScope {
     this.pipeline.record(record, this, eventName === EVENT_LK_RTC_STATS_SAMPLE, owner);
   }
 
-  /** A getUserMedia / getDisplayMedia failure of this Room: it goes where the Room's records go, or nowhere. */
-  captureFailed(error: unknown, device: LkDeviceCaptureDevice) {
+  /**
+   * A getUserMedia / getDisplayMedia failure of this Room: it goes where the Room's records go, or
+   * nowhere. `startedAt`: when the capture began. A permission prompt can outlive a connection, and
+   * a capture that began before the previous connection ended is not this connection's failure.
+   */
+  captureFailed(error: unknown, device: LkDeviceCaptureDevice, startedAt = Date.now()) {
+    if (startedAt <= this.epoch) {
+      this.pipeline.count('dropped.unattributed');
+      return;
+    }
     this.emit(
       EVENT_LK_DEVICE_CAPTURE_FAILED,
       {
@@ -516,10 +576,14 @@ export class TelemetryScope {
     this.layers.clear();
     this.unread.clear();
     this.lastCpuMs.clear();
+    this.abandon();
+    if (this.inCall) this.epoch = Date.now();
     this.connection += 1;
     this.granted = false;
     this.setRoom({}, true);
+    this.pin = token;
     this.setServer(url, token);
+    if (!this.host) this.pin = undefined; // no Cloud project (or the collector override): nothing to pin
     this.connectSpan?.end('cancelled');
     this.reconnectSpan?.end('cancelled'); // a new connection supersedes a reconnect in progress
     this.reconnectSpan = undefined;
@@ -543,21 +607,27 @@ export class TelemetryScope {
       return;
     }
     span.step(name);
-    if (name === CHECKPOINT_JOIN_RECV && span.has(CHECKPOINT_EARLY_PC_CREATED))
-      span.step(CHECKPOINT_PC_CREATED);
+    if (name !== CHECKPOINT_JOIN_RECV) return;
+    this.accepted(); // the server answered the join: it took the token
+    if (span.has(CHECKPOINT_EARLY_PC_CREATED)) span.step(CHECKPOINT_PC_CREATED);
   }
 
-  /** `error` is the thrown value, or a reason name to report as `error.type` (`signal_close`, `reconnect_failed`). */
-  connectEnded(outcome: Outcome, error?: unknown) {
-    endWith(this.connectSpan, outcome, error);
+  /**
+   * `error` is a reason name that telemetry chose, reported as `error.type` (`signal_close`,
+   * `reconnect_failed`, a type name from `errorType`). It is never a thrown value.
+   */
+  connectEnded(outcome: Outcome, error?: string) {
+    if (outcome === 'ok') this.accepted();
+    this.connectSpan?.end(outcome, error);
     this.connectSpan = undefined;
     // A full reconnect that recovered the initial join ends with it: core reports no `reconnected`
     // for it, and an open reconnect span would hold uploads for the whole call.
     this.reconnectEnded(outcome, error);
+    this.abandon();
   }
 
   /** One `lk.reconnect` span per reconnect cycle; a resume that turns into a restart is the same cycle, one attempt later. */
-  reconnectAttempt(mode: 'quick' | 'full', reason?: ReconnectReason) {
+  reconnectAttempt(mode: LkReconnectMode, reason?: ReconnectReason) {
     if (!this.reconnectSpan || this.reconnectSpan.ended) {
       this.reconnectAttempts = 0;
       this.reconnectSpan = this.start(SPAN_LK_RECONNECT, {
@@ -576,8 +646,8 @@ export class TelemetryScope {
     return this.reconnectSpan !== undefined && !this.reconnectSpan.ended;
   }
 
-  reconnectEnded(outcome: Outcome, error?: unknown) {
-    endWith(this.reconnectSpan, outcome, error);
+  reconnectEnded(outcome: Outcome, error?: string) {
+    this.reconnectSpan?.end(outcome, error);
     this.reconnectSpan = undefined;
   }
 
@@ -596,6 +666,13 @@ export class TelemetryScope {
     this.pending.set(track.sid, {
       span,
       since: Date.now(),
+      // What the track's layers showed so far is an earlier subscription's media.
+      before: new Map(
+        Array.from(this.layers.get(`${track.sid}:inbound`) ?? [], ([layer, { reading }]) => [
+          layer,
+          reading.counters[ATTR_LK_RTC_BYTES] ?? 0,
+        ]),
+      ),
       deadline: Date.now() + SUBSCRIBE_TIMEOUT_MS,
       timer: unref(setTimeout(end, SUBSCRIBE_TIMEOUT_MS)),
     });
@@ -659,6 +736,23 @@ export class TelemetryScope {
     const now = Date.now();
     for (const { ref, layers } of peerSamples(report, tracks).values()) {
       const key = `${ref.sid}:${ref.direction}`;
+      const pending = ref.direction === 'inbound' ? this.pending.get(ref.sid) : undefined;
+      if (pending) {
+        // While a subscribe waits for its media, a reading is this subscription's only when the
+        // read began after the intent and after the track was attached. Anything else shows the
+        // earlier subscription's receiver. Its totals are remembered as that, and it changes
+        // nothing: no history, no window, no first media.
+        const bytes = (layer: string) => layers.get(layer)?.counters[ATTR_LK_RTC_BYTES] ?? 0;
+        if (readAt <= pending.since || !pending.span.has(CHECKPOINT_SUBSCRIBED)) {
+          for (const layer of layers.keys()) pending.before.set(layer, bytes(layer));
+          continue;
+        }
+        // A layer that did not grow since then is still the earlier receiver's.
+        for (const layer of Array.from(layers.keys())) {
+          if (bytes(layer) <= (pending.before.get(layer) ?? -1)) layers.delete(layer);
+        }
+        if (layers.size === 0) continue;
+      }
       const known = this.layers.get(key) ?? new Map<string, { reading: Sample; at: number }>();
       for (const [layer, reading] of layers) known.set(layer, { reading, at: now });
       this.layers.set(key, known);
@@ -672,13 +766,10 @@ export class TelemetryScope {
       }
       entry.window.add(sample);
       this.unread.delete(ref.sid);
-      if (ref.direction === 'inbound' && (sample.counters[ATTR_LK_RTC_BYTES] ?? 0) > 0) {
-        const pending = this.pending.get(ref.sid);
-        // A read that began before the intent shows the earlier subscription's bytes, not this one's.
-        if (pending && readAt >= pending.since) {
-          pending.span.step(CHECKPOINT_FIRST_MEDIA);
-          this.endSubscribe(ref.sid, 'ok');
-        }
+      // First media is media of this reading, on a layer that is this subscription's.
+      if (pending && Array.from(layers.values()).some((r) => r.counters[ATTR_LK_RTC_BYTES])) {
+        pending.span.step(CHECKPOINT_FIRST_MEDIA);
+        this.endSubscribe(ref.sid, 'ok');
       }
       const cpuMs = sample.counters[ATTR_LK_RTC_QUALITY_LIMITATION_CPU_MS];
       if (cpuMs !== undefined) {
@@ -782,6 +873,8 @@ export class TelemetryScope {
    * keeps the identity it had.
    */
   private retire() {
+    this.abandon();
+    this.epoch = Date.now();
     const attributes = this.attributes();
     this.open.forEach((span) => {
       if (span.owner.connection === this.connection) span.owner.attributes = attributes;
@@ -814,6 +907,7 @@ export class TelemetryScope {
     this.host = undefined;
     this.collects = undefined;
     this.granted = false;
+    this.pin = undefined;
     this.inCall = false;
     for (const span of this.open) {
       span.purge();

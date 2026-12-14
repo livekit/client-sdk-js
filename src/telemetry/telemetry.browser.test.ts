@@ -52,11 +52,15 @@ function* fields(bytes: Uint8Array): Generator<[number, number | Uint8Array]> {
 interface WireRecord {
   traceId: string;
   attributes: Record<string, unknown>;
+  /** A span's name, and the names of its events in the order of the bytes. */
+  name?: string;
+  events: string[];
 }
 
 /**
- * One OTLP request as the collector got it: each log record or span with its trace id and
- * attributes, read from the request bytes. Doubles are skipped: the story compares none.
+ * One OTLP request as the collector got it: each log record or span with its trace id, its
+ * attributes and (a span) its name and event names, read from the request bytes. Doubles are
+ * skipped: the story compares none.
  */
 function readOtlp(body: Uint8Array, kind: 'logs' | 'traces'): WireRecord[] {
   const text = (value: number | Uint8Array) => new TextDecoder().decode(value as Uint8Array);
@@ -67,8 +71,13 @@ function readOtlp(body: Uint8Array, kind: 'logs' | 'traces'): WireRecord[] {
       if (scopeField !== 2) continue;
       for (const [recordField, record] of fields(scope as Uint8Array)) {
         if (recordField !== 2) continue;
-        const read: WireRecord = { traceId: '', attributes: {} };
+        const read: WireRecord = { traceId: '', attributes: {}, events: [] };
         for (const [field, value] of fields(record as Uint8Array)) {
+          if (kind === 'traces' && field === 5) read.name = text(value);
+          if (kind === 'traces' && field === 11) {
+            for (const [part, name] of fields(value as Uint8Array))
+              if (part === 2) read.events.push(text(name));
+          }
           if (field === traceField) {
             read.traceId = Array.from(value as Uint8Array, (b) =>
               b.toString(16).padStart(2, '0'),
@@ -357,6 +366,25 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     expect(
       received.filter((r) => r.traceId !== publisherTrace && 'app.call_id' in r.attributes),
     ).toEqual([]);
+    // The spans as the collector got them: their names, and their events in order. The publisher
+    // joined once and reconnected twice, a resume and then a restart.
+    const sentSpans = (name: string) => ofPublisher.filter((r) => r.name === name);
+    expect(sentSpans('lk.reconnect').map((span) => span.events)).toEqual(
+      reconnects.map((span) => span.events.map((event) => event.name)),
+    );
+    expect(sentSpans('lk.reconnect')[0].events[0]).toBe('attempt 1 quick');
+    expect(sentSpans('lk.reconnect')[1].events).toEqual(['attempt 1 full']);
+    expect(sentSpans('lk.reconnect').map((span) => span.attributes['lk.outcome'])).toEqual([
+      'ok',
+      'ok',
+    ]);
+    const joined = sentSpans('lk.connect');
+    expect(joined).toHaveLength(1);
+    const steps = ['ws_open', 'signal', 'join_recv', 'pc_created'].map((step) =>
+      joined[0].events.indexOf(step),
+    );
+    expect(steps.every((at, i) => at >= 0 && (i === 0 || at > steps[i - 1]))).toBe(true);
+    expect(sentSpans('lk.publish').length).toBeGreaterThanOrEqual(4);
     // the disconnect's own uploads: the last window of each published track, shorter than a
     // whole window, then the disconnect record, all under the connection that just ended
     const last = wire

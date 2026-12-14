@@ -24,6 +24,9 @@ export class StatsPoller {
 
   private reading = false;
 
+  /** Ends the wait on the `getStats()` in flight: its timeout goes, and the poll sees a stopped poller. */
+  private endRead?: () => void;
+
   private running = false;
 
   /** Bumped by start and stop: a read that returns after either is not this connection's. */
@@ -50,6 +53,7 @@ export class StatsPoller {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.deadline = Number.POSITIVE_INFINITY;
+    this.endRead?.(); // a read in flight is given up now: no timer of it stays
   }
 
   private arm() {
@@ -91,7 +95,11 @@ export class StatsPoller {
           report = await Promise.race([
             pending,
             new Promise<undefined>((resolve) => {
-              timeout = unref(setTimeout(() => resolve(undefined), READ_TIMEOUT_MS));
+              this.endRead = () => {
+                clearTimeout(timeout);
+                resolve(undefined);
+              };
+              timeout = unref(setTimeout(this.endRead, READ_TIMEOUT_MS));
             }),
           ]);
         } catch {

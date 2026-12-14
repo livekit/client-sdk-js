@@ -13,6 +13,7 @@ import {
   CHECKPOINT_SIGNAL,
   CHECKPOINT_WS_OPEN,
   LkDeviceCaptureDevice,
+  type LkTrackKind,
   LkTrackSource,
   SPAN_LK_PUBLISH,
 } from '@livekit/protocol/semconv';
@@ -32,7 +33,14 @@ import type {
 import type RemoteParticipant from '../room/participant/RemoteParticipant';
 import { Track } from '../room/track/Track';
 import { TrackPublication } from '../room/track/TrackPublication';
-import { type SpanTrack, type TelemetrySpan, disconnectReasonName, enumName, safe } from './scope';
+import {
+  type SpanTrack,
+  type TelemetrySpan,
+  disconnectReasonName,
+  enumName,
+  errorType,
+  safe,
+} from './scope';
 import type { TrackRef } from './webrtc';
 
 /** Methods the `telemetry` extension adds to the room. */
@@ -57,7 +65,7 @@ export interface TelemetryRoomApi {
   setTelemetryAttribute(key: string, value: string | null): void;
 }
 
-const kindOf = (kind: string) => (kind === Track.Kind.Audio ? 'audio' : 'video');
+const kindOf = (kind: string): LkTrackKind => (kind === Track.Kind.Audio ? 'audio' : 'video');
 
 /** `Track.Source` → the registry value (`camera` → `SOURCE_CAMERA`). */
 const SOURCES: Record<string, string> = {
@@ -160,7 +168,8 @@ export const telemetry = {
           const { error } = event;
           const cancelled =
             error instanceof ConnectionError && error.reason === ConnectionErrorReason.Cancelled;
-          scope.connectEnded(cancelled ? 'cancelled' : 'error', error);
+          // A thrown value is reported as its type name, never as itself.
+          scope.connectEnded(cancelled ? 'cancelled' : 'error', errorType(error));
           break;
         }
         case 'reconnected':
@@ -222,7 +231,7 @@ export const telemetry = {
         case 'captureFailed': {
           // The Room's own event: it goes to the Room's project, or nowhere.
           const device = CAPTURE_DEVICES[event.source];
-          if (device) scope.captureFailed(event.error, device);
+          if (device) scope.captureFailed(event.error, device, event.startedAt);
           break;
         }
         case 'disconnected': {

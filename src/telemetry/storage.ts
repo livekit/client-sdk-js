@@ -35,27 +35,33 @@ export interface BatchMeta {
   kind: 'logs' | 'traces';
   /** The project the batch belongs to; empty under the collector override. */
   host: string;
+  /** The batch goes out under the token of the join that made it, or not at all. */
+  pinned?: boolean;
 }
 
 /** Ids sort oldest first as plain strings and carry what a store written by an earlier launch needs. */
 export function batchId(meta: BatchMeta, sequence: number): string {
+  const kind = meta.kind === 'logs' ? 'l' : 't';
   return [
     String(meta.timeMs).padStart(15, '0'),
     String(sequence).padStart(6, '0'),
     meta.records,
-    meta.kind === 'logs' ? 'l' : 't',
+    // Upper case: pinned. A launch that does not hold the token (or an older SDK) discards it.
+    meta.pinned ? kind.toUpperCase() : kind,
     meta.host,
   ].join('_');
 }
 
 export function parseBatchId(id: string): BatchMeta | undefined {
-  const [time, , records, kind, ...host] = id.split('_');
+  const [time, , records, flag = '', ...host] = id.split('_');
+  const kind = flag.toLowerCase();
   if (kind !== 'l' && kind !== 't') return undefined;
   return {
     timeMs: Number(time),
     records: Number(records) || 0,
     kind: kind === 'l' ? 'logs' : 'traces',
     host: host.join('_'),
+    pinned: flag !== kind,
   };
 }
 

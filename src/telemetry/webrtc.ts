@@ -35,6 +35,8 @@ import {
   ATTR_LK_RTC_SAMPLES,
   ATTR_LK_RTC_SILENT_CONCEALED_SAMPLES,
   ATTR_LK_RTC_WINDOW_MS,
+  type LkTrackDirection,
+  type LkTrackKind,
 } from '@livekit/protocol/semconv';
 import type { Attributes } from './otlp';
 
@@ -55,8 +57,8 @@ const PER_ENCODER = new Set<string>([
 
 export interface TrackRef {
   sid: string;
-  kind: 'audio' | 'video';
-  direction: 'inbound' | 'outbound';
+  kind: LkTrackKind;
+  direction: LkTrackDirection;
 }
 
 export interface Sample {
