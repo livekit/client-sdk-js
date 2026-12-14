@@ -1051,6 +1051,42 @@ describe('server leave during connect()', () => {
     expect(connected).not.toHaveBeenCalled();
   });
 
+  it('sends a leave for an attempt whose transports time out before failing over', async () => {
+    const { room, outcome, join, elapsePeerConnectionTimeout } = await connectUntilTransportWait();
+    const engine = room.engine;
+    vi.spyOn(engine.client, 'isDisconnected', 'get').mockReturnValue(false);
+    const calls: string[] = [];
+    const sendLeave = vi.spyOn(engine.client, 'sendLeave').mockImplementation(async () => {
+      calls.push('leave');
+    });
+    const close = engine.close.bind(engine);
+    vi.spyOn(engine, 'close').mockImplementation(async (reason) => {
+      calls.push('close');
+      return close(reason);
+    });
+
+    elapsePeerConnectionTimeout();
+
+    await outcome;
+    // the first region timed out and the attempt failed over to the second one
+    expect(join).toHaveBeenCalledTimes(2);
+    expect(sendLeave).toHaveBeenCalledExactlyOnceWith(DisconnectReason.JOIN_FAILURE);
+    expect(calls.slice(0, 2)).toEqual(['leave', 'close']);
+  });
+
+  it('sends no extra leave when disconnect() aborts the transport wait', async () => {
+    const { room, outcome } = await connectUntilTransportWait();
+    const engine = room.engine;
+    vi.spyOn(engine.client, 'isDisconnected', 'get').mockReturnValue(false);
+    const sendLeave = vi.spyOn(engine.client, 'sendLeave').mockResolvedValue();
+
+    await room.disconnect();
+
+    await outcome;
+    // only the leave of disconnect() itself
+    expect(sendLeave).toHaveBeenCalledExactlyOnceWith();
+  });
+
   it('leaves no attempt running when disconnect() follows the leave', async () => {
     const { room, outcome, join, elapsePeerConnectionTimeout } = await connectUntilTransportWait();
 
