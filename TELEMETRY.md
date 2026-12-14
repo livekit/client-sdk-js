@@ -52,7 +52,8 @@ more. The answer to one join attempt releases the records of that attempt only. 
 that presents the same token, to the same host or to another one, keeps its own records. A cached
 batch of this kind has an upper-case kind letter in its id. A process that does not hold the
 token of such a batch deletes it. A batch that is too large splits, and both halves keep the
-token. A 401 for such a batch deletes that batch only. It does not refuse the token at another
+token. If the store cannot take the halves right now, the batch stays whole with its token and
+waits for the backoff of the project. A 401 for such a batch deletes that batch only. It does not refuse the token at another
 host.
 
 A Room on a self-hosted server, or one without a grant of its own, collects nothing. It opens no
@@ -103,22 +104,26 @@ method, a track or topic name, a payload. `log-messages.test.ts` reads every war
 in the source. It fails for a message that is built at run time and is not in its reviewed list.
 A message that is not text, an error object for example, exports its type name only.
 
-A failed span exports `error.type`, a known error category of at most 128 bytes, and no message.
-An SDK error and a platform `DOMException` export their own name, and only a name with the shape
-of an identifier. A built-in error exports the name of its type, `TypeError` for example. Every
-other `Error` exports `Error`, whatever its `name` says. A thrown string and every other value
-export `unknown`.
+A failed span exports `error.type`, one of a fixed list of error categories, and no message. The
+list in `scope.ts` has the names of the SDK error classes, the `DOMException` names of a failed
+capture and of WebRTC calls, and three built-in error types. Every other `Error` exports `Error`,
+whatever its `name` says. That includes an SDK error and a `DOMException` with a name that a
+caller chose. A thrown string and every other value export `unknown`. A unit test reads
+`src/room/errors.ts` and fails for an SDK error name that the list does not have.
 
 A subscribe ends with its first media only on a reading of its own subscription. The read began
 after the track was attached, and the bytes grew past the totals of an earlier receiver. The SDK
 numbers each `getStats()` call at its start. A call that began before the attachment changes
-nothing, however late its answer lands. Room name
+nothing, however late its answer lands. The SDK keeps the totals of the earlier receivers of a
+track when the track ends. So a track that is attached again before the next `getStats()` call
+does not count the old bytes as its first media. The totals go with the connection. Room name
 and participant identity travel in `lk.pii.*` attributes, so that a backend can drop or redact
 them as a group.
 
 After `disableTelemetry()` returns, the opt-out is in effect. Nothing more is captured or
 uploaded. Every record that was not sent yet is deleted. No timer of the pipeline stays armed,
-and no credential is kept. The call is not remembered across page loads, so an app calls it on
+and no credential is kept. A span that the app still holds through a pending publish keeps no
+token and no project host. The call is not remembered across page loads, so an app calls it on
 every start before it creates the first Room. In a browser the cache is in memory, so nothing
 outlives the page. A host with a persistent store (React Native) must make `clear()` durable. If
 a batch stays, `clear()` throws, and the store finishes the deletion at its next start. If

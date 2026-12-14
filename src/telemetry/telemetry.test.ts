@@ -1,5 +1,6 @@
 import { DisconnectReason, ReconnectReason } from '@livekit/protocol';
 import * as semconv from '@livekit/protocol/semconv';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { configureTelemetryHost, disableTelemetry, runtime as telemetry } from '.';
 import log, {
@@ -88,6 +89,23 @@ async function textOf(call: Call) {
   const stream = new Blob([call.body as BlobPart]).stream();
   const plain = encoding ? stream.pipeThrough(new DecompressionStream('gzip')) : stream;
   return new TextDecoder().decode(await new Response(plain).arrayBuffer());
+}
+
+/** Every string that the object graph under `root` holds: own properties, and the entries of maps and sets. */
+function reachableStrings(root: unknown): string[] {
+  const seen = new Set<unknown>();
+  const found: string[] = [];
+  const todo = [root];
+  while (todo.length > 0) {
+    const value = todo.pop();
+    if (typeof value === 'string') found.push(value);
+    if (typeof value !== 'object' || value === null || seen.has(value)) continue;
+    seen.add(value);
+    if (value instanceof Map) todo.push(...value.keys(), ...value.values());
+    if (value instanceof Set) todo.push(...value);
+    todo.push(...Object.values(value));
+  }
+  return found;
 }
 
 async function flushed(pipeline: Pipeline) {
@@ -1044,6 +1062,7 @@ describe('pipeline', () => {
     );
     const records: TelemetryRecord[] = [];
     pipeline.onBatch = (batch) => records.push(...batch);
+    const wire = mockFetch([]);
     const scope = connectedScope(pipeline);
     scope.start('lk.publish').fail(new TypeError(`refused for alice: ${granted()}`));
     const named = Object.assign(new Error('x'), { name: `Bearer ${granted()} ${'é'.repeat(200)}` });
@@ -1055,20 +1074,39 @@ describe('pipeline', () => {
     expect(records[1].attributes['error.type']).toBe('Error');
     expect(errorType('a thrown string about alice')).toBe('unknown');
     expect(errorType({ name: 'alice' })).toBe('unknown');
-    // Even a name with the shape of an identifier is not a category: the type of the error is.
-    expect(errorType(Object.assign(new Error('x'), { name: 'alice_smith' }))).toBe('Error');
-    expect(errorType(Object.assign(new RangeError('x'), { name: 'alice_smith' }))).toBe(
-      'RangeError',
-    );
+    // A known category is exported, whatever class carries it.
+    expect(errorType(ConnectionError.cancelled('x'))).toBe('ConnectionError');
+    expect(errorType(new DOMException('x', 'NotAllowedError'))).toBe('NotAllowedError');
+    expect(errorType(new RangeError('x'))).toBe('RangeError');
+    // A name with the shape of an identifier is still a caller's text, on every class: an
+    // ordinary error, a subclass, an SDK error and a `DOMException` that someone built.
     class AliceSmithError extends Error {
       name = 'alice_smith';
     }
-    expect(errorType(new AliceSmithError('x'))).toBe('Error');
-    // An SDK error and a platform exception name their own category.
-    expect(errorType(ConnectionError.cancelled('x'))).toBe('ConnectionError');
-    expect(errorType(new DOMException('x', 'NotAllowedError'))).toBe('NotAllowedError');
-    expect(errorType(new DOMException('x', 'text about alice'))).toBe('unknown');
-    expect(errorType(new DOMException('x', 'N'.repeat(129)))).toBe('unknown');
+    const forged = [
+      Object.assign(new Error('x'), { name: 'alice_smith' }),
+      Object.assign(new RangeError('x'), { name: 'alice_smith' }),
+      new AliceSmithError('x'),
+      Object.assign(ConnectionError.cancelled('x'), { name: 'alice_smith' }),
+      new DOMException('x', 'alice_smith'),
+      new DOMException('x', 'text about alice'),
+    ];
+    for (const error of forged) expect(errorType(error)).toBe('Error');
+    // … and on the wire: the request bytes of the failed spans never hold the name.
+    for (const error of forged) scope.start('lk.publish').fail(error);
+    await pipeline.flush(true);
+    const sent = (await Promise.all(wire.map(textOf))).join();
+    expect(sent).toContain('lk.publish');
+    expect(sent).not.toContain('alice');
+    // Every name that an SDK error class gives itself is a known category.
+    const names = Array.from(
+      readFileSync('src/room/errors.ts', 'utf8').matchAll(/\bname = '(\w+)'/g),
+      (match) => match[1],
+    );
+    expect(names.length).toBeGreaterThan(10);
+    for (const name of names) {
+      expect(errorType(Object.assign(new Error('x'), { name }))).toBe(name);
+    }
     // the SDK logger path, through the installed pipeline
     const installed = telemetry.pipeline;
     const seen: TelemetryRecord[] = [];
@@ -1500,6 +1538,61 @@ describe('pipeline', () => {
     expect(second.events[1].timeMs - second.startMs).toBe(50);
   });
 
+  test('a track that is attached again with no stats read in between does not count the old receiver’s bytes as first media', async () => {
+    const records: TelemetryRecord[] = [];
+    pipeline.onBatch = (batch) => records.push(...batch);
+    mockFetch([]);
+    const scope = connectedScope(pipeline);
+    const track = { sid: 'TR_1', kind: 'video' as const };
+    const tracks = new Map([['media', { ...track, direction: 'inbound' as const }]]);
+    const report = (...streams: Array<[ssrc: number, bytes: number]>) =>
+      new Map(
+        streams.map(([ssrc, bytesReceived]) => [
+          `in${ssrc}`,
+          { id: `in${ssrc}`, type: 'inbound-rtp', trackIdentifier: 'media', ssrc, bytesReceived },
+        ]),
+      ) as unknown as RTCStatsReport;
+    const subscribes = () =>
+      records.filter((r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe');
+    const windows = (scope as unknown as { windows: Map<string, unknown> }).windows;
+    const layers = (scope as unknown as { layers: Map<string, Map<string, unknown>> }).layers;
+    scope.subscribed(track);
+    scope.recordPeerStats(report([1, 900]), tracks); // the first subscription's media
+    await pipeline.flush();
+    expect(subscribes()).toHaveLength(1);
+    // Unsubscribe, subscribe and attach again, all before the next `getStats()` call.
+    scope.trackEnded('TR_1');
+    scope.subscribed(track);
+    expect(windows.size).toBe(0);
+    // The first read after the attachment still lists the old receiver, with its unchanged total.
+    scope.recordPeerStats(report([1, 900]), tracks);
+    await pipeline.flush();
+    expect(subscribes()).toHaveLength(1); // nothing completed
+    expect(layers.has('TR_1:inbound')).toBe(false); // no history
+    expect(windows.size).toBe(0); // and no stats window
+    scope.recordPeerStats(report([1, 900], [2, 0]), tracks); // the new receiver appears, without media
+    await pipeline.flush();
+    expect(subscribes()).toHaveLength(1);
+    expect(Array.from(layers.get('TR_1:inbound')!.keys())).toEqual(['2']); // only its own layer
+    scope.recordPeerStats(report([1, 900], [2, 400]), tracks); // the new receiver's first media
+    await pipeline.flush();
+    expect(subscribes().map((span) => span.events.map((event) => event.name))).toEqual([
+      ['subscribed', 'first_media'],
+      ['subscribed', 'first_media'],
+    ]);
+    expect(Array.from(layers.get('TR_1:inbound')!.keys())).toEqual(['2']);
+    // The same after a second detach: the totals of both earlier receivers are still known.
+    scope.trackEnded('TR_1');
+    scope.subscribed(track);
+    scope.recordPeerStats(report([1, 900], [2, 400]), tracks);
+    await pipeline.flush();
+    expect(subscribes()).toHaveLength(2);
+    // A new connection has new receivers: nothing of the old ones is remembered.
+    scope.disconnected();
+    expect((scope as unknown as { earlier: Map<string, unknown> }).earlier.size).toBe(0);
+    await pipeline.flush(); // the upload that the disconnect started ends inside this test
+  });
+
   test('a capture that began under an earlier connection is not the next connection’s failure', async () => {
     const calls = mockFetch([]);
     const scope = new TelemetryScope(pipeline);
@@ -1715,6 +1808,61 @@ describe('pipeline', () => {
     const halves = texts.filter((text) => text.includes('custom.e')).slice(1);
     for (let i = 0; i < 4; i += 1) expect(halves.join()).toContain(`custom.e${i}`);
     expect(pipeline.stats().cached).toBe(0);
+    expect(pipeline.stats()['dropped.oversized']).toBeUndefined();
+  });
+
+  test('a store that fails the split of a failed join’s batch for a while keeps the batch and its token', async () => {
+    const calls: Call[] = [];
+    const texts: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit) => {
+        const body = new Uint8Array(await new Response(init.body as BodyInit).arrayBuffer());
+        const call = { url, headers: init.headers as Record<string, string>, body };
+        const text = await textOf(call);
+        calls.push(call);
+        texts.push(text);
+        const whole = text.includes('custom.e0') && text.includes('custom.e3');
+        return new Response('', { status: whole ? 413 : 200 });
+      }),
+    );
+    // A host store that can split, but not right now: its `replace` throws once, then answers
+    // "no room" once, then works.
+    const store = new MemoryStorage(1 << 20, 8);
+    const replace = store.replace.bind(store);
+    let attempts = 0;
+    store.replace = (id, parts) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('store busy');
+      return attempts === 2 ? false : replace(id, parts);
+    };
+    pipeline.storage = store;
+    const token = granted({ jti: 'failed-join' });
+    const failed = new TelemetryScope(pipeline);
+    failed.connectStarted(CLOUD, token);
+    for (let i = 0; i < 4; i += 1) failed.emit(`custom.e${i}`);
+    failed.connectEnded('error', 'ConnectionError');
+    const own = () => calls.filter((_, i) => texts[i].includes('custom.e'));
+    for (const expected of [1, 2]) {
+      await pipeline.flush(true);
+      // The split failed: the parent is whole, still pinned, and nothing was dropped.
+      expect(attempts).toBe(expected);
+      expect(own()).toHaveLength(expected);
+      const kept = pipeline.storage.pending().map(parseBatchId);
+      expect(
+        kept.filter((meta) => meta?.kind === 'logs').map((meta) => [meta?.records, meta?.pinned]),
+      ).toEqual([[4, true]]);
+      expect(pipeline.stats()['dropped.oversized']).toBeUndefined();
+      await pipeline.flush(true);
+      expect(own()).toHaveLength(expected); // not sent again before the backoff ends
+      vi.advanceTimersByTime(5_000); // past the backoff, well inside the life of the token
+    }
+    for (let i = 0; i < 3; i += 1) await pipeline.flush(true);
+    expect(own()).toHaveLength(5); // the whole batch three times, then its two halves
+    expect(own().every((call) => call.headers.Authorization === `Bearer ${token}`)).toBe(true);
+    const halves = texts.filter((text) => text.includes('custom.e')).slice(3);
+    for (let i = 0; i < 4; i += 1) expect(halves.join()).toContain(`custom.e${i}`);
+    expect(pipeline.storage.pending()).toHaveLength(0);
     expect(pipeline.stats()['dropped.oversized']).toBeUndefined();
   });
 
@@ -2029,9 +2177,35 @@ describe('pipeline', () => {
     scope.setAttribute('app.before', 'kept?');
     const span = scope.start('lk.publish', { attributes: { 'lk.track.kind': 'audio' } });
     span.step('early');
+    // A Room whose join did not get an answer yet, with a publish from before `connect()`. The
+    // app still holds the promise of that publish, so the span stays reachable.
+    const joinToken = granted({ jti: 'pending-join' });
+    const joining = new TelemetryScope(pipeline);
+    const prejoin = joining.start('lk.publish');
+    joining.connectStarted(CLOUD, joinToken);
+    const pinOf = (of: TelemetrySpan) => (of as unknown as { owner: { pin?: object } }).owner.pin;
+    expect(pinOf(prejoin)).toEqual({ token: joinToken }); // needed until the server answers
+    // An attempt that got its answer keeps no token, opt-out or not.
+    const answered = new TelemetryScope(pipeline);
+    const early = answered.start('lk.publish');
+    answered.connectStarted(CLOUD, granted({ jti: 'answered' }));
+    answered.connectStep('join_recv');
+    expect(pinOf(early)).toEqual({ accepted: true });
+    const refusedJoin = new TelemetryScope(pipeline);
+    const late = refusedJoin.start('lk.publish');
+    refusedJoin.connectStarted(CLOUD, granted({ jti: 'refused' }));
+    refusedJoin.connectEnded('error', 'ConnectionError');
+    expect(pinOf(late)).toEqual({ accepted: false });
     const peek = () => (pipeline as unknown as { projects: Map<string, unknown> }).projects;
     expect(peek().size).toBe(1);
     pipeline.disable();
+    // No token and no project host is reachable from a span that the app still holds, through
+    // any object.
+    for (const held of [prejoin, early, late, span, preSpan]) {
+      expect(reachableStrings(held).filter((text) => /eyJ|livekit\.cloud/.test(text))).toEqual([]);
+    }
+    expect(pinOf(prejoin)).toEqual({});
+    expect(vi.getTimerCount()).toBe(0); // not even the upload pass that the last `setServer` asked for
     // purged: spans closed and emptied, identity, attributes and credentials gone
     expect(span.ended).toBe(true);
     const buffers = span as unknown as {

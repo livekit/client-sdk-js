@@ -46,8 +46,7 @@ import {
   SPAN_LK_SUBSCRIBE,
 } from '@livekit/protocol/semconv';
 import log from '../logger';
-import { LivekitError } from '../room/errors';
-import { captureFailureReason } from './device';
+import { CAPTURE_REASONS, captureFailureReason } from './device';
 import {
   type Attributes,
   type LogRecord,
@@ -88,6 +87,8 @@ export interface SpanTrack {
 const SUBSCRIBE_TIMEOUT_MS = 30_000;
 /** A layer with no reading for this long is retired, so the per-track state follows what is active. */
 const LAYER_IDLE_MS = 180_000;
+/** The tracks whose earlier receiver totals a Room remembers. */
+const MAX_EARLIER = 1024;
 /** A published track is polled every second for its first reading, for this long at most (the core's bound). */
 const UNREAD_TIMEOUT_MS = 30_000;
 const CPU_LIMITED_MS = 60_000;
@@ -98,25 +99,30 @@ const MAX_ATTRIBUTES = 64;
 const utf8 = (text: string) => new TextEncoder().encode(text).length;
 const validValue = (value: unknown) => typeof value === 'string' && utf8(value) <= MAX_VALUE_BYTES;
 
-/** The built-in error types. The runtime names them, not the thrown value. */
-const BUILT_IN = [TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError];
+/**
+ * The error categories that `error.type` can name: the SDK's error classes, the `DOMException`
+ * names of a failed capture and of WebRTC calls, and the built-in error types that the SDK can
+ * meet. The list is fixed, so no text that a caller puts in a `name` field is exported.
+ */
+const ERROR_TYPES = new Set([
+  ...(
+    'LiveKitError simulated ConnectionError DeviceUnsupportedError TrackInvalidError ' +
+    'UnsupportedServer UnexpectedConnectionState NegotiationError PublishDataError ' +
+    'PublishTrackError SignalRequestError DataStreamError SignalReconnectError ' +
+    'InvalidAccessError InvalidModificationError InvalidStateError NotSupportedError ' +
+    'OperationError TypeError RangeError SyntaxError'
+  ).split(' '),
+  ...Object.keys(CAPTURE_REASONS),
+]);
 
 /**
- * `error.type`: a known error category of at most 128 bytes, never a message (SPEC). An SDK error
- * and a platform `DOMException` name their category themselves, and only a name that is shaped
- * like an identifier counts. A built-in error is named by its type. Every other `Error` is
- * `Error`, whatever its `name` says: an app or a library can put any text there. A thrown string
- * and every other value are `unknown`.
+ * `error.type`: one of the known error categories, never a message (SPEC). Every other `Error` is
+ * `Error`, whatever its `name` says: an app or a library can put any text there, on an SDK error
+ * and on a `DOMException` too. A thrown string and every other value are `unknown`.
  */
 export const errorType = (error: unknown) => {
-  if (
-    error instanceof LivekitError ||
-    (typeof DOMException !== 'undefined' && error instanceof DOMException)
-  ) {
-    return /^[\w$.]{1,128}$/.test(error.name) ? error.name : 'unknown';
-  }
   if (!(error instanceof Error)) return 'unknown';
-  return BUILT_IN.find((type) => error instanceof type)?.name ?? 'Error';
+  return ERROR_TYPES.has(error.name) ? error.name : 'Error';
 };
 
 /** A telemetry failure is reported at debug level — and a throwing log extension is swallowed too. */
@@ -171,10 +177,12 @@ export const disconnectReasonName = (reason = DisconnectReason.UNKNOWN_REASON) =
  * One join attempt, from `connect()` to the server's answer. The scope and every record of the
  * attempt share the object, so the answer reaches them all at once and no other attempt, whatever
  * token and host it presents. `accepted`: unset while the server did not answer, `true` after it
- * accepted the join, `false` after the join ended without that.
+ * accepted the join, `false` after the join ended without that. `token`: only while the attempt
+ * is open. The answer, and the opt-out, take it out of the object, so a span that an app still
+ * holds keeps no credential.
  */
 export interface Pin {
-  token: string;
+  token?: string;
   accepted?: boolean;
 }
 
@@ -258,6 +266,7 @@ export class TelemetrySpan {
     this.events = [];
     this.attributes = {};
     this.owner.attributes = {};
+    this.owner.host = undefined;
   }
 }
 
@@ -278,6 +287,12 @@ export class TelemetryScope {
 
   /** Counts the stats reads that began: the logical clock that orders a read and a track's attachment. */
   private reads = 0;
+
+  /**
+   * The bytes that each inbound layer of a track showed under an earlier subscription, by track
+   * sid. A subscribe counts a layer as its own media only above these totals.
+   */
+  private earlier = new Map<string, Map<string, number>>();
 
   /** When the previous connection of this Room ended (`performance.now()`): what began before that is not this connection's. */
   private epoch = -1;
@@ -309,14 +324,12 @@ export class TelemetryScope {
   /**
    * `attached`: the count of stats reads that began before the track was attached. Only a later
    * read can show this subscription's receiver.
-   * `before`: the bytes of each layer that an earlier subscription's receiver showed.
    */
   private pending = new Map<
     string,
     {
       span: TelemetrySpan;
       attached?: number;
-      before: Map<string, number>;
       deadline: number;
       timer: ReturnType<typeof setTimeout>;
     }
@@ -422,7 +435,9 @@ export class TelemetryScope {
     if (!pin) return;
     this.pin = undefined;
     pin.accepted = true; // every record and open span of the attempt shares the object
-    if (this.serverUrl) this.setServer(this.serverUrl, pin.token);
+    const { token } = pin;
+    pin.token = undefined;
+    if (this.serverUrl && token) this.setServer(this.serverUrl, token);
   }
 
   /**
@@ -599,6 +614,7 @@ export class TelemetryScope {
     // in flight is dropped (the poller compares `connection`).
     this.closeWindows();
     this.layers.clear();
+    this.earlier.clear();
     this.unread.clear();
     this.lastCpuMs.clear();
     this.abandon();
@@ -688,15 +704,9 @@ export class TelemetryScope {
       },
     });
     const end = scheduled(() => this.endSubscribe(track.sid, 'error', 'timed_out'));
+    this.keepEarlier(track.sid); // what the track's layers showed so far is an earlier subscription's media
     this.pending.set(track.sid, {
       span,
-      // What the track's layers showed so far is an earlier subscription's media.
-      before: new Map(
-        Array.from(this.layers.get(`${track.sid}:inbound`) ?? [], ([layer, { reading }]) => [
-          layer,
-          reading.counters[ATTR_LK_RTC_BYTES] ?? 0,
-        ]),
-      ),
       deadline: Date.now() + SUBSCRIBE_TIMEOUT_MS,
       timer: unref(setTimeout(end, SUBSCRIBE_TIMEOUT_MS)),
     });
@@ -731,8 +741,25 @@ export class TelemetryScope {
     }
     this.lastCpuMs.delete(sid);
     this.unread.delete(sid);
+    this.keepEarlier(sid); // the track can be attached again before the next stats read
     this.layers.delete(`${sid}:inbound`);
     this.layers.delete(`${sid}:outbound`);
+  }
+
+  /**
+   * Remembers the bytes that the inbound layers of a track show now. They are an earlier
+   * receiver's totals for the next subscription of the track, with or without a stats read
+   * between the two.
+   */
+  private keepEarlier(sid: string) {
+    const earlier = this.earlier.get(sid) ?? new Map<string, number>();
+    for (const [layer, { reading }] of this.layers.get(`${sid}:inbound`) ?? []) {
+      earlier.set(layer, reading.counters[ATTR_LK_RTC_BYTES] ?? 0);
+    }
+    this.earlier.set(sid, earlier);
+    // ponytail: a fixed bound, the track that came first goes first. A Room that sees more
+    // tracks than this in one connection loses the totals of the first ones.
+    if (this.earlier.size > MAX_EARLIER) this.earlier.delete(this.earlier.keys().next().value!);
   }
 
   private endSubscribe(sid: string, outcome: Outcome, error?: string) {
@@ -780,13 +807,14 @@ export class TelemetryScope {
         // totals are remembered as that, and it changes nothing: no history, no window, no
         // first media.
         const bytes = (layer: string) => layers.get(layer)?.counters[ATTR_LK_RTC_BYTES] ?? 0;
+        const earlier = this.earlier.get(ref.sid);
         if (pending.attached === undefined || read <= pending.attached) {
-          for (const layer of layers.keys()) pending.before.set(layer, bytes(layer));
+          for (const layer of layers.keys()) earlier?.set(layer, bytes(layer));
           continue;
         }
         // A layer that did not grow since then is still the earlier receiver's.
         for (const layer of Array.from(layers.keys())) {
-          if (bytes(layer) <= (pending.before.get(layer) ?? -1)) layers.delete(layer);
+          if (bytes(layer) <= (earlier?.get(layer) ?? -1)) layers.delete(layer);
         }
         if (layers.size === 0) continue;
       }
@@ -889,6 +917,7 @@ export class TelemetryScope {
     this.closeWindows();
     this.unread.clear();
     this.layers.clear();
+    this.earlier.clear();
     this.lastCpuMs.clear();
     this.cpuLimitedUntil = 0;
     this.armWindows(); // nothing left to time: the idle timer goes too
@@ -936,6 +965,7 @@ export class TelemetryScope {
     this.cpuLimitedUntil = 0;
     this.windows.clear();
     this.layers.clear();
+    this.earlier.clear();
     this.unread.clear();
     this.lastCpuMs.clear();
     this.custom = Object.create(null);
@@ -944,6 +974,7 @@ export class TelemetryScope {
     this.host = undefined;
     this.collects = undefined;
     this.granted = false;
+    if (this.pin) this.pin.token = undefined; // an open span of the attempt shares the object
     this.pin = undefined;
     this.inCall = false;
     for (const span of this.open) {

@@ -140,7 +140,7 @@ export function observeBrowser(report: (state: DeviceState) => void): () => void
 }
 
 /** The getUserMedia failure taxonomy, from a `DOMException` name (SPEC `lk.device.capture.failed`). */
-const CAPTURE_REASONS: Record<string, LkDeviceCaptureReason> = {
+export const CAPTURE_REASONS: Record<string, LkDeviceCaptureReason> = {
   NotAllowedError: LkDeviceCaptureReason.PERMISSION_DENIED,
   PermissionDeniedError: LkDeviceCaptureReason.PERMISSION_DENIED,
   SecurityError: LkDeviceCaptureReason.PERMISSION_DENIED,

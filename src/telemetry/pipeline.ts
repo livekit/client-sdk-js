@@ -180,6 +180,9 @@ export class Pipeline {
   /** Times the next CPU-limited expiry, so cadence relief never waits for a tick. */
   private relief?: ReturnType<typeof setTimeout>;
 
+  /** The upload pass that `wake()` asked for and that did not run yet. */
+  private waking?: ReturnType<typeof setTimeout>;
+
   private projects = new Map<string, Project>();
 
   private latestHost?: string;
@@ -427,9 +430,12 @@ export class Pipeline {
   abandon(pin: Pin) {
     const own = this.queue.filter((entry) => entry.pin === pin);
     this.queue = this.queue.filter((entry) => entry.pin !== pin);
+    const { token } = pin;
+    pin.token = undefined; // the cached batches keep it by id, the attempt does not
+    if (!token) return;
     this.write(
       own.map((entry) => entry.record).filter((record) => this.allows(record.host)),
-      pin.token,
+      token,
     );
   }
 
@@ -533,8 +539,14 @@ export class Pipeline {
     return Array.from(this.scopes).some((scope) => scope.inCall);
   }
 
+  /** One upload pass soon. A second call before it runs asks for nothing more, and the opt-out cancels it. */
   private wake() {
-    unref(setTimeout(() => this.flush().catch(() => {}), 0));
+    this.waking ??= unref(
+      setTimeout(() => {
+        this.waking = undefined;
+        this.flush().catch(() => {});
+      }, 0),
+    );
   }
 
   /** Cache what is queued, then send what the policy allows; `force` (background, page hide) drains without the budget and the holds. */
@@ -779,15 +791,15 @@ export class Pipeline {
           if (token && meta.pinned) parts.forEach(([partId]) => this.pinned.set(partId, token));
           return parts.map(([partId]) => partId);
         }
-        if (meta.pinned || (this.cache instanceof WriteAheadCache && !this.cache.splits(id))) {
+        if (this.cache instanceof WriteAheadCache && !this.cache.splits(id)) {
           // The host's store cannot split at all, so the same body would get the same 413 on
-          // every retry until it expires: dropped now, and counted. A pinned batch never waits
-          // on the project's backoff either: it does not speak for the project.
+          // every retry until it expires: dropped now, and counted.
           this.discard(id);
           this.count('dropped.oversized', records.length);
           break;
         }
-        // No room for the halves right now: the parent stays whole and waits for the backoff.
+        // No room for the halves right now, or the store failed: the parent stays whole, with
+        // its token when it is a failed join's, and waits for the backoff.
         project.failures += 1;
         project.pausedUntil = Date.now() + backoffMs(project.failures);
         this.count('uploads.failed');
@@ -870,6 +882,8 @@ export class Pipeline {
   disable() {
     this.disabled = true;
     this.stop();
+    clearTimeout(this.waking);
+    this.waking = undefined;
     clearTimeout(this.relief);
     this.queue = [];
     this.holds.clear();
@@ -878,6 +892,7 @@ export class Pipeline {
     this.scopes.clear();
     this.deleting.clear();
     this.projects.clear();
+    this.latestHost = undefined;
     this.pinned.clear();
     this.refusedTokens.clear();
     try {
