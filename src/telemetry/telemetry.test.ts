@@ -1433,6 +1433,25 @@ describe('pipeline', () => {
     expect(bytes.slice(at + key.length, at + key.length + 4)).toEqual([0x12, 0x02, 0x0a, 0x00]);
   });
 
+  test('a non-Cloud server is named locally by its host only, once; the remembered projects are bounded', () => {
+    const info = vi.spyOn(log, 'info').mockImplementation(() => {});
+    connectedScope(pipeline, 'no-token', 'wss://user:pw@self.example.com/rtc?access_token=abc');
+    connectedScope(pipeline, 'no-token', 'wss://self.example.com/other'); // the same host: one line
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info.mock.calls[0][1]).toEqual({ origin: 'self.example.com' });
+    expect(JSON.stringify(info.mock.calls)).not.toMatch(/abc|pw|rtc/);
+    info.mockRestore();
+    // A long-lived process meets many projects: the ones without a usable token go first.
+    connectedScope(pipeline); // proj-abc, with a usable token
+    for (let i = 0; i < 40; i += 1) {
+      connectedScope(pipeline, jwt({ exp: future }), `wss://p${i}.livekit.cloud`).disconnected();
+    }
+    const { projects } = pipeline as unknown as { projects: Map<string, unknown> };
+    expect(projects.size).toBe(32);
+    expect(projects.has('proj-abc.livekit.cloud')).toBe(true);
+    expect(projects.has('p0.livekit.cloud')).toBe(false);
+  });
+
   test('a record keeps its capture-time collection decision, whatever the Room connects to next', async () => {
     const seen: TelemetryRecord[] = [];
     pipeline.onBatch = (batch) => seen.push(...batch);
