@@ -52,8 +52,9 @@ more. The answer to one join attempt releases the records of that attempt only. 
 that presents the same token, to the same host or to another one, keeps its own records. A cached
 batch of this kind has an upper-case kind letter in its id. A process that does not hold the
 token of such a batch deletes it. A batch that is too large splits, and both halves keep the
-token. If the store cannot take the halves right now, the batch stays whole with its token and
-waits for the backoff of the project. A 401 for such a batch deletes that batch only. It does not refuse the token at another
+token. If the store has no room for the halves right now, the batch stays whole with its token. Only
+that batch waits, for 60 seconds. The batches behind it still go out, and that makes room.
+The project is not paused, because the shortage is local. A 401 for such a batch deletes that batch only. It does not refuse the token at another
 host.
 
 A Room on a self-hosted server, or one without a grant of its own, collects nothing. It opens no
@@ -108,15 +109,19 @@ A failed span exports `error.type`, one of a fixed list of error categories, and
 list in `scope.ts` has the names of the SDK error classes, the `DOMException` names of a failed
 capture and of WebRTC calls, and three built-in error types. Every other `Error` exports `Error`,
 whatever its `name` says. That includes an SDK error and a `DOMException` with a name that a
-caller chose. A thrown string and every other value export `unknown`. A unit test reads
+caller chose. A thrown string and every other value export `unknown`. The SDK reads the `name` once, so the
+checked value is the exported value. A unit test reads
 `src/room/errors.ts` and fails for an SDK error name that the list does not have.
 
 A subscribe ends with its first media only on a reading of its own subscription. The read began
 after the track was attached, and the bytes grew past the totals of an earlier receiver. The SDK
 numbers each `getStats()` call at its start. A call that began before the attachment changes
-nothing, however late its answer lands. The SDK keeps the totals of the earlier receivers of a
-track when the track ends. So a track that is attached again before the next `getStats()` call
-does not count the old bytes as its first media. The totals go with the connection. Room name
+nothing, however late its answer lands. A track can be attached more than once in one
+connection. A report can then still show the earlier receiver, with every byte that it got up to
+its end. So such a track takes a baseline for each layer at its first reading after the new
+attachment. Only
+growth past that baseline is its first media. That costs one stats read, about one second. A
+track's first attachment needs no baseline. Room name
 and participant identity travel in `lk.pii.*` attributes, so that a backend can drop or redact
 them as a group.
 

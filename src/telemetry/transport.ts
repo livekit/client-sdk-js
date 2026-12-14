@@ -8,7 +8,7 @@ import { clientSdkParams } from '../room/utils';
 const CLOUD_SUFFIX = '.livekit.cloud';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const THROTTLE_DEFAULT_MS = 60_000;
-const BACKOFF_CAP_MS = 60_000;
+export const BACKOFF_CAP_MS = 60_000;
 const KEEPALIVE_LIMIT = 60 * 1024; // browsers cap all in-flight `keepalive` bodies at 64 KiB together
 const DISABLED_ANSWER = 'data recording is disabled by owner';
 export const EXPORT_TIMEOUT_MS = 10_000;

@@ -52,6 +52,7 @@ import {
 } from './storage';
 import {
   type Answer,
+  BACKOFF_CAP_MS,
   EXPORT_TIMEOUT_MS,
   backoffMs,
   classify,
@@ -179,6 +180,12 @@ export class Pipeline {
 
   /** Times the next CPU-limited expiry, so cadence relief never waits for a tick. */
   private relief?: ReturnType<typeof setTimeout>;
+
+  /**
+   * The batches that the store could not split after a 413, each with the time of its next try.
+   * A local shortage is not an answer about the project, so only that batch waits.
+   */
+  private scarce = new Map<string, number>();
 
   /** The upload pass that `wake()` asked for and that did not run yet. */
   private waking?: ReturnType<typeof setTimeout>;
@@ -573,8 +580,8 @@ export class Pipeline {
     }
     // A marker whose batch left the store (evicted, or removed behind our back) is spent.
     for (const id of Array.from(this.deleting)) if (!pending.includes(id)) this.deleting.delete(id);
-    for (const id of Array.from(this.pinned.keys()))
-      if (!pending.includes(id)) this.pinned.delete(id);
+    for (const map of [this.pinned, this.scarce])
+      for (const id of Array.from(map.keys())) if (!pending.includes(id)) map.delete(id);
     for (let i = 0; i < pending.length && budget > 0 && !this.disabled; i += 1) {
       const id = pending[i];
       if (this.deleting.has(id)) {
@@ -615,6 +622,7 @@ export class Pipeline {
       const token = this.endpoint === undefined ? (own ?? this.usableToken(project)) : undefined;
       const paused = project.silent || !token || project.pausedUntil > Date.now();
       if (this.endpoint === undefined && paused) continue;
+      if ((this.scarce.get(id) ?? 0) > Date.now()) continue; // the batches behind it go out
       let records: TelemetryRecord[];
       let encoded: Uint8Array;
       try {
@@ -772,7 +780,7 @@ export class Pipeline {
         }
         // One step: both halves take the parent's place, or nothing changes and the parent stays
         // whole — nothing else is evicted in between (SPEC). A parent the cache cannot split now
-        // waits for the project's backoff, like a failed upload.
+        // waits alone.
         const half = Math.ceil(records.length / 2);
         const parts = [records.slice(0, half), records.slice(half)].map(
           (part): [string, Uint8Array] => [
@@ -799,9 +807,9 @@ export class Pipeline {
           break;
         }
         // No room for the halves right now, or the store failed: the parent stays whole, with
-        // its token when it is a failed join's, and waits for the backoff.
-        project.failures += 1;
-        project.pausedUntil = Date.now() + backoffMs(project.failures);
+        // its token when it is a failed join's. The shortage is local, so only this batch waits,
+        // for the retry cap. The batches behind it still go out, and that can make the room.
+        this.scarce.set(id, Date.now() + BACKOFF_CAP_MS);
         this.count('uploads.failed');
         break;
       }
@@ -894,6 +902,7 @@ export class Pipeline {
     this.projects.clear();
     this.latestHost = undefined;
     this.pinned.clear();
+    this.scarce.clear();
     this.refusedTokens.clear();
     try {
       this.storage.clear();

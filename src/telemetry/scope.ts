@@ -87,8 +87,8 @@ export interface SpanTrack {
 const SUBSCRIBE_TIMEOUT_MS = 30_000;
 /** A layer with no reading for this long is retired, so the per-track state follows what is active. */
 const LAYER_IDLE_MS = 180_000;
-/** The tracks whose earlier receiver totals a Room remembers. */
-const MAX_EARLIER = 1024;
+/** The tracks of one connection that a Room remembers as attached before. */
+const MAX_SEEN = 1024;
 /** A published track is polled every second for its first reading, for this long at most (the core's bound). */
 const UNREAD_TIMEOUT_MS = 30_000;
 const CPU_LIMITED_MS = 60_000;
@@ -122,7 +122,8 @@ const ERROR_TYPES = new Set([
  */
 export const errorType = (error: unknown) => {
   if (!(error instanceof Error)) return 'unknown';
-  return ERROR_TYPES.has(error.name) ? error.name : 'Error';
+  const { name } = error; // read once: a getter can answer differently the second time
+  return ERROR_TYPES.has(name) ? name : 'Error';
 };
 
 /** A telemetry failure is reported at debug level — and a throwing log extension is swallowed too. */
@@ -288,11 +289,8 @@ export class TelemetryScope {
   /** Counts the stats reads that began: the logical clock that orders a read and a track's attachment. */
   private reads = 0;
 
-  /**
-   * The bytes that each inbound layer of a track showed under an earlier subscription, by track
-   * sid. A subscribe counts a layer as its own media only above these totals.
-   */
-  private earlier = new Map<string, Map<string, number>>();
+  /** The sids of the tracks that were attached in this connection. Each can still show an earlier receiver. */
+  private seen = new Set<string>();
 
   /** When the previous connection of this Room ended (`performance.now()`): what began before that is not this connection's. */
   private epoch = -1;
@@ -324,12 +322,15 @@ export class TelemetryScope {
   /**
    * `attached`: the count of stats reads that began before the track was attached. Only a later
    * read can show this subscription's receiver.
+   * `base`: only after an earlier attachment of the track. The bytes of each layer at its first
+   * reading after this attachment.
    */
   private pending = new Map<
     string,
     {
       span: TelemetrySpan;
       attached?: number;
+      base?: Map<string, number>;
       deadline: number;
       timer: ReturnType<typeof setTimeout>;
     }
@@ -614,7 +615,7 @@ export class TelemetryScope {
     // in flight is dropped (the poller compares `connection`).
     this.closeWindows();
     this.layers.clear();
-    this.earlier.clear();
+    this.seen.clear();
     this.unread.clear();
     this.lastCpuMs.clear();
     this.abandon();
@@ -704,7 +705,6 @@ export class TelemetryScope {
       },
     });
     const end = scheduled(() => this.endSubscribe(track.sid, 'error', 'timed_out'));
-    this.keepEarlier(track.sid); // what the track's layers showed so far is an earlier subscription's media
     this.pending.set(track.sid, {
       span,
       deadline: Date.now() + SUBSCRIBE_TIMEOUT_MS,
@@ -719,6 +719,10 @@ export class TelemetryScope {
     if (!pending) return;
     pending.span.step(CHECKPOINT_SUBSCRIBED);
     pending.attached = this.reads;
+    pending.base = this.seen.has(track.sid) ? new Map() : undefined;
+    this.seen.add(track.sid);
+    // ponytail: a fixed bound, the first track goes first. It is then a new track again.
+    if (this.seen.size > MAX_SEEN) this.seen.delete(this.seen.values().next().value!);
   }
 
   subscribeFailed(sid: string, error: string) {
@@ -741,25 +745,8 @@ export class TelemetryScope {
     }
     this.lastCpuMs.delete(sid);
     this.unread.delete(sid);
-    this.keepEarlier(sid); // the track can be attached again before the next stats read
     this.layers.delete(`${sid}:inbound`);
     this.layers.delete(`${sid}:outbound`);
-  }
-
-  /**
-   * Remembers the bytes that the inbound layers of a track show now. They are an earlier
-   * receiver's totals for the next subscription of the track, with or without a stats read
-   * between the two.
-   */
-  private keepEarlier(sid: string) {
-    const earlier = this.earlier.get(sid) ?? new Map<string, number>();
-    for (const [layer, { reading }] of this.layers.get(`${sid}:inbound`) ?? []) {
-      earlier.set(layer, reading.counters[ATTR_LK_RTC_BYTES] ?? 0);
-    }
-    this.earlier.set(sid, earlier);
-    // ponytail: a fixed bound, the track that came first goes first. A Room that sees more
-    // tracks than this in one connection loses the totals of the first ones.
-    if (this.earlier.size > MAX_EARLIER) this.earlier.delete(this.earlier.keys().next().value!);
   }
 
   private endSubscribe(sid: string, outcome: Outcome, error?: string) {
@@ -803,18 +790,19 @@ export class TelemetryScope {
       if (pending) {
         // While a subscribe waits for its media, a reading is this subscription's only when the
         // read began after the track was attached: the generation is taken at the start of the
-        // read, not at its answer. Anything else shows the earlier subscription's receiver. Its
-        // totals are remembered as that, and it changes nothing: no history, no window, no
-        // first media.
-        const bytes = (layer: string) => layers.get(layer)?.counters[ATTR_LK_RTC_BYTES] ?? 0;
-        const earlier = this.earlier.get(ref.sid);
-        if (pending.attached === undefined || read <= pending.attached) {
-          for (const layer of layers.keys()) earlier?.set(layer, bytes(layer));
-          continue;
-        }
-        // A layer that did not grow since then is still the earlier receiver's.
-        for (const layer of Array.from(layers.keys())) {
-          if (bytes(layer) <= (earlier?.get(layer) ?? -1)) layers.delete(layer);
+        // read, not at its answer. Anything else shows the earlier subscription's receiver, and
+        // it changes nothing: no history, no window, no first media.
+        if (pending.attached === undefined || read <= pending.attached) continue;
+        // After an earlier attachment of the track, a report can still list the earlier receiver,
+        // with every byte that it got up to its end. No total tells the two receivers apart. So
+        // each layer gets a baseline at its first reading after the attachment, and only growth
+        // past that baseline is this subscription's media. A total below the baseline is a new
+        // counter, and it becomes the baseline.
+        for (const [layer, { counters }] of pending.base ? Array.from(layers) : []) {
+          const bytes = counters[ATTR_LK_RTC_BYTES] ?? 0;
+          if (bytes > (pending.base!.get(layer) ?? Infinity)) continue;
+          pending.base!.set(layer, bytes);
+          layers.delete(layer);
         }
         if (layers.size === 0) continue;
       }
@@ -917,7 +905,7 @@ export class TelemetryScope {
     this.closeWindows();
     this.unread.clear();
     this.layers.clear();
-    this.earlier.clear();
+    this.seen.clear();
     this.lastCpuMs.clear();
     this.cpuLimitedUntil = 0;
     this.armWindows(); // nothing left to time: the idle timer goes too
@@ -965,7 +953,7 @@ export class TelemetryScope {
     this.cpuLimitedUntil = 0;
     this.windows.clear();
     this.layers.clear();
-    this.earlier.clear();
+    this.seen.clear();
     this.unread.clear();
     this.lastCpuMs.clear();
     this.custom = Object.create(null);
