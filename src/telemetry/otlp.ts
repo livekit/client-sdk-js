@@ -38,7 +38,6 @@ export interface SpanRecord {
   endMs: number;
   /** OTel status: 0 unset (success and cancellation alike), 2 error. */
   status: 0 | 2;
-  statusMessage?: string;
   attributes: Attributes;
   events: Array<{ name: string; timeMs: number }>;
   host?: string;
@@ -201,7 +200,6 @@ function span(w: Writer, record: SpanRecord) {
   }
   if (record.status) {
     w.message(15, (s) => {
-      if (record.statusMessage) s.string(2, record.statusMessage);
       s.uint(3, record.status);
     });
   }
@@ -265,6 +263,14 @@ export const mask = (text: string) =>
     .replace(/(bearer\s+)[\w.~+/=-]+/gi, '$1<token>')
     .replace(/(:\/\/)[^/\s@]+@/g, '$1<redacted>@')
     .replace(/([?&][\w.-]*(?:token|key|secret|password|signature)=)[^&\s]+/gi, '$1<redacted>');
+
+/** `text` cut to at most `bytes` of UTF-8, at a character boundary. */
+export function clip(text: string, bytes: number): string {
+  const encoded = encoder.encode(text);
+  if (encoded.length <= bytes) return text;
+  // a sequence cut in two decodes to U+FFFD: it goes
+  return new TextDecoder().decode(encoded.subarray(0, bytes)).replace(/\uFFFD+$/, '');
+}
 
 /** A timer that must not keep a Node host (SSR, tests) alive. */
 export function unref<T>(timer: T): T {

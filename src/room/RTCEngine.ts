@@ -510,7 +510,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         // create offer
         if (!this.subscriberPrimary || joinResponse.fastPublish) {
           this.negotiate().catch((err) => {
-            this.log.error(err);
+            this.log.error('negotiation failed', { error: err });
           });
         }
       }
@@ -556,7 +556,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
             return this.join(url, token, opts, abortSignal, useV0Path);
           }
         } else if (e.reason === ConnectionErrorReason.ServiceNotFound) {
-          this.log.warn(`Initial connection failed: ${e.message} – Retrying`);
+          this.log.warn('Initial connection failed, retrying', { error: e });
           if (this.pcManager) {
             this.pcManager.onStateChange = undefined;
             await this.cleanupPeerConnections();
@@ -1094,7 +1094,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       (requirement: MediaSectionsRequirement) => {
         this.addMediaSections(requirement.numAudios, requirement.numVideos);
         this.negotiate().catch((err) => {
-          this.log.error(err);
+          this.log.error('negotiation failed', { error: err });
         });
       },
     );
@@ -1395,7 +1395,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     if (typeof RTCErrorEvent !== 'undefined' && event instanceof RTCErrorEvent && event.error) {
       const { error } = event;
-      this.log.error(`DataChannel error on ${channelKind}: ${error.message}`, {
+      this.log.error(`DataChannel error on ${channelKind}`, {
         error,
         errorDetail: error.errorDetail,
         sctpCauseCode: error.sctpCauseCode,
@@ -1935,7 +1935,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       let message = '';
       if (error instanceof Error) {
         message = error.message;
-        this.log.error(error.message, { error });
+        this.log.error('could not resume the signal connection', { error });
       }
       if (error instanceof ConnectionError && error.reason === ConnectionErrorReason.NotAllowed) {
         throw new UnexpectedConnectionState('could not reconnect, token might be expired');
@@ -2229,7 +2229,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     if (needNegotiation) {
       // start negotiation
       this.negotiate().catch((err) => {
-        this.log.error(err);
+        this.log.error('negotiation failed', { error: err });
       });
     }
 

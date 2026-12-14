@@ -33,16 +33,20 @@ local collector; see the PR for the commands).
 
 ## What a Room sends, and when it sends nothing
 
-Both ingest URLs carry `?sdk=<name>&version=<version>`, the same pair that the signal connection
-sends (`clientSdkParams()` in `src/room/utils.ts`), so that the collector can filter by SDK. A
-host SDK that names itself with `setWrapperSdkInfo()` is named the same way in both places.
+Both ingest URLs carry `?sdk=<name>&version=<version>`, so that the collector can filter by SDK.
+The signal connection sends the same pair (`clientSdkParams()` in `src/room/utils.ts`). A host
+SDK that names itself with `setWrapperSdkInfo()` is named the same way in both places.
 
-A Room sends telemetry only when all of these are true: the server URL is a LiveKit Cloud project
-host over TLS, a token of this Room carried the observability grant under the current connection,
-and the app did not call `disableTelemetry()`. The token must be usable: a token that is expired,
-or that the collector refused, opts nothing in. A Room on a self-hosted server, or one without a
-grant of its own, collects nothing: it opens no span, holds no upload, arms no timer and does not
-poll `getStats()` for telemetry. Another Room's grant on the same project never opts a Room in.
+A Room sends telemetry under three conditions, and it needs all of them:
+
+- The server URL is a LiveKit Cloud project host over TLS.
+- A token of this Room carried the observability grant under the current connection. The token
+  must be usable: a token that is expired, or that the collector refused, opts nothing in.
+- The app did not call `disableTelemetry()`.
+
+A Room on a self-hosted server, or one without a grant of its own, collects nothing. It opens no
+span, holds no upload, arms no timer and does not poll `getStats()` for telemetry. Another Room's
+grant on the same project never opts a Room in.
 
 Only `*.livekit.cloud` hosts have an ingest. A custom domain in front of a Cloud project collects
 nothing. The SDK cannot tell from the URL that such a host is a Cloud project. It does not send
@@ -64,17 +68,27 @@ A collector override (`configureTelemetryHost({ endpoint })`) is for
 local test runs. Records captured under the override go only to the override, without a token.
 Batches that were cached for a Cloud project are never sent to the override.
 
-Exported log records are the SDK's own warn and error lines. Only the message text is exported,
-with credentials masked (a JWT, a bearer value, the user and password of a URL, a secret in a
-query string). The structured log context is never exported. So a warning about the app's own
-data (an identity, an RPC method, a track or topic name, a payload) has a fixed message and puts
-that data in the context. Keep this rule when you add a warning. Room name and participant
-identity travel in `lk.pii.*` attributes, so that a backend can drop or redact them as a group.
+Exported log records are the SDK's own warn and error lines. A line from a logger that is not
+the SDK's stays local, and so does every line below warn. The SDK exports only the message text,
+cut to 1024 bytes, with credentials masked: a JWT, a bearer value, the user and password of a
+URL, and a secret in a query string. The SDK never exports the structured log context.
 
-`disableTelemetry()` is in effect when it returns. Nothing more is captured or uploaded, every
-record that was not sent yet is deleted, no timer of the pipeline stays armed, and no credential
-is kept. The call is not remembered across page loads, so an app calls it on every start before
-it creates the first Room. In a browser the cache is in memory, so nothing outlives the page. A
-host with a persistent store (React Native) must make `clear()` durable: it throws when a batch
-stays, and it finishes the deletion at its next start. If `clear()` throws, the SDK deletes batch
-by batch and writes one local warning with the number of batches that stayed.
+So a message must be a fixed template. It can fill in an SDK enum, a counter or an id that the
+server assigned. Put everything else in the context. That includes the text of an exception and
+a value that a remote peer chooses. It also includes a value of the app: an identity, an RPC
+method, a track or topic name, a payload. `log-messages.test.ts` reads every warn and error call
+in the source. It fails for a message that is built at run time and is not in its reviewed list.
+A message that is not text, an error object for example, exports its type name only.
+
+A failed span exports `error.type`, a type name of at most 128 bytes, and no message. Room name
+and participant identity travel in `lk.pii.*` attributes, so that a backend can drop or redact
+them as a group.
+
+After `disableTelemetry()` returns, the opt-out is in effect. Nothing more is captured or
+uploaded. Every record that was not sent yet is deleted. No timer of the pipeline stays armed,
+and no credential is kept. The call is not remembered across page loads, so an app calls it on
+every start before it creates the first Room. In a browser the cache is in memory, so nothing
+outlives the page. A host with a persistent store (React Native) must make `clear()` durable. If
+a batch stays, `clear()` throws, and the store finishes the deletion at its next start. If
+`clear()` throws, the SDK deletes batch by batch and writes one local warning with the number of
+batches that stayed.

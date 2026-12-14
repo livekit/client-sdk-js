@@ -91,7 +91,7 @@ export class LossyDataChannel extends FlowControlledDataChannel {
       // Preserve prior surface behaviour: a send that fails because the channel is closing is
       // logged, not thrown, so lossy/data-track sends don't reject during teardown windows.
       if (error instanceof TypeError) {
-        log.error(error);
+        log.error('lossy data channel send failed', { error });
       } else {
         throw error;
       }

@@ -42,12 +42,12 @@ describe('telemetry extension', () => {
     expect(typeof listed.setTelemetryAttribute).toBe('function');
     const records = await recorded(() => {
       diagnose(light)({ type: 'connectStarted', url: 'ws://localhost:7880', token: 'light' });
-      diagnose(light)({ type: 'connectEnded', error: new Error('light') });
+      diagnose(light)({ type: 'connectEnded', error: new TypeError('light') });
       diagnose(listed)({ type: 'connectStarted', url: 'ws://localhost:7880', token: 'listed' });
-      diagnose(listed)({ type: 'connectEnded', error: new Error('listed') });
+      diagnose(listed)({ type: 'connectEnded', error: new RangeError('listed') });
     });
     const connects = records.filter((r) => r.kind === 'span' && r.name === 'lk.connect');
-    expect(connects.map((r) => (r as SpanRecord).statusMessage)).toEqual(['listed']);
+    expect(connects.map((r) => r.attributes['error.type'])).toEqual(['RangeError']);
   });
 
   test('a failed screen share is a screen share failure, and overlapping publishes never cross', async () => {

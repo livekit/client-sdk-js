@@ -520,7 +520,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
             this.sendLeave()
               .then(() => this.close(true, reason))
               .catch((e) => {
-                this.log.error(e);
+                this.log.error('could not send leave', { error: e });
                 this.close(true, reason);
               });
           } else {

@@ -226,7 +226,7 @@ export default class RpcClientManager extends (EventEmitter as new () => TypedEm
     try {
       payload = await reader.readAll();
     } catch (e) {
-      this.log.warn(`Error reading RPC response payload: ${e}`);
+      this.log.warn('Error reading RPC response payload', { error: e });
       this.handleIncomingRpcResponseFailure(
         associatedRequestId,
         RpcError.builtIn('APPLICATION_ERROR', 'Error reading RPC response payload', { cause: e }),
@@ -266,7 +266,7 @@ export default class RpcClientManager extends (EventEmitter as new () => TypedEm
       handler.resolve();
       this.pendingAcks.delete(requestId);
     } else {
-      this.log.error(`Ack received for unexpected RPC request: ${requestId}`);
+      this.log.error('Ack received for unexpected RPC request', { requestId });
     }
   }
 

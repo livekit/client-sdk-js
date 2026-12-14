@@ -262,7 +262,8 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
               // NOTE: this shouldn't really ever happen, if this warning is logged then the sender
               // isn't properly abiding by the data streams v2 protocol.
               log.warn(
-                `Data stream ${streamHeader.streamId} received with deflate-raw compression, but this browser does not support deflate-raw decompression. Dropping...`,
+                'Data stream received with deflate-raw compression, but this browser does not support deflate-raw decompression. Dropping...',
+                { streamId: streamHeader.streamId },
               );
               return;
             }
@@ -275,7 +276,8 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
             // NOTE: this shouldn't really ever happen, if this warning is logged then the sender
             // isn't properly abiding by the data streams v2 protocol.
             log.warn(
-              `Data stream ${streamHeader.streamId} received with unknown compression type ${streamHeader.compression}, dropping...`,
+              `Data stream received with unknown compression type ${streamHeader.compression}, dropping...`,
+              { streamId: streamHeader.streamId },
             );
             return;
         }
@@ -391,7 +393,8 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
               // NOTE: this shouldn't really ever happen, if this warning is logged then the sender
               // isn't properly abiding by the data streams v2 protocol.
               log.warn(
-                `Data stream ${streamHeader.streamId} received with deflate-raw compression, but this browser does not support deflate-raw decompression. Dropping...`,
+                'Data stream received with deflate-raw compression, but this browser does not support deflate-raw decompression. Dropping...',
+                { streamId: streamHeader.streamId },
               );
               return;
             }
@@ -404,7 +407,8 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
             // NOTE: this shouldn't really ever happen, if this warning is logged then the sender
             // isn't properly abiding by the data streams v2 protocol.
             log.warn(
-              `Data stream ${streamHeader.streamId} received with unknown compression type ${streamHeader.compression}, dropping...`,
+              `Data stream received with unknown compression type ${streamHeader.compression}, dropping...`,
+              { streamId: streamHeader.streamId },
             );
             return;
         }
@@ -646,9 +650,10 @@ function ensureOrderedChunks(
     transform: (value, controller) => {
       const index = bigIntToNumber(value.chunkIndex);
       if (index <= lastChunkIndex) {
-        log.warn(
-          `ignoring duplicate chunk ${index} ${value.version > 0 ? `(version ${value.version})` : ''} for data stream ${streamId} (last processed: ${lastChunkIndex})`,
-        );
+        log.warn(`ignoring duplicate chunk ${index} (last processed: ${lastChunkIndex})`, {
+          streamId,
+          version: value.version,
+        });
         return;
       }
       if (index > lastChunkIndex + 1) {

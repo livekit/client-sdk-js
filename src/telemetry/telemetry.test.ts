@@ -220,7 +220,6 @@ describe('OTLP encoding', () => {
         startMs: 1_700_000_000_000,
         endMs: 1_700_000_001_000,
         status: 2,
-        statusMessage: 'boom',
         attributes: { 'lk.outcome': 'error' },
         events: [{ name: 'ws_open', timeMs: 1_700_000_000_500 }],
       },
@@ -988,7 +987,7 @@ describe('pipeline', () => {
     expect(String(captured[0][1])).toContain(granted()); // raw here; masked by the pipeline
   });
 
-  test('tokens are masked in log bodies and span statuses', async () => {
+  test('tokens are masked in log bodies; a failed span exports its error type and no message', async () => {
     expect(mask(`Authorization: Bearer ${granted()} and bearer abc.def-ghi`)).toBe(
       'Authorization: Bearer <jwt> and bearer <token>',
     );
@@ -998,9 +997,16 @@ describe('pipeline', () => {
     const records: TelemetryRecord[] = [];
     pipeline.onBatch = (batch) => records.push(...batch);
     const scope = connectedScope(pipeline);
-    scope.start('lk.publish').fail(new Error(`refused: ${granted()}`));
+    scope.start('lk.publish').fail(new TypeError(`refused for alice: ${granted()}`));
+    const named = Object.assign(new Error('x'), { name: `Bearer ${granted()} ${'é'.repeat(200)}` });
+    scope.start('lk.publish').fail(named);
     await pipeline.flush();
-    expect((records[0] as { statusMessage?: string }).statusMessage).toBe('refused: <jwt>');
+    expect(records[0].attributes['error.type']).toBe('TypeError');
+    expect(JSON.stringify(records[0])).not.toContain('alice'); // an exception's text stays local
+    const type = String(records[1].attributes['error.type']);
+    expect(type.startsWith('Bearer <jwt> é')).toBe(true); // masked, then cut at 128 bytes,
+    expect(new TextEncoder().encode(type).length).toBeLessThanOrEqual(128);
+    expect(type.endsWith('é')).toBe(true); // at a character boundary
     // the SDK logger path, through the installed pipeline
     const installed = telemetry.pipeline;
     const seen: TelemetryRecord[] = [];
@@ -1019,6 +1025,18 @@ describe('pipeline', () => {
     const line = seen.find((r) => r.kind === 'log' && r.body?.startsWith('token '));
     expect(line?.body).toBe('token <jwt> leaked');
     expect(line?.attributes['lk.pii.room_name']).toBe('masked');
+    // A message that is not text exports its type name only. A long message is cut to 1024 bytes.
+    ownLogger.error(new RangeError('about bob'));
+    ownLogger.warn(`long ${'ü'.repeat(2000)}`);
+    // A logger that is not the SDK's (the public `getLogger()` makes those too) stays local.
+    getLogger('my-app').error('from the app');
+    await installed.flush();
+    const bodies = seen.filter((r): r is LogRecord => r.kind === 'log').map((r) => r.body ?? '');
+    expect(bodies).toContain('RangeError');
+    expect(bodies.join()).not.toContain('bob');
+    expect(bodies.join()).not.toContain('from the app');
+    const long = bodies.find((body) => body.startsWith('long '))!;
+    expect(new TextEncoder().encode(long).length).toBe(1023); // 5 + 509 two-byte characters
     room.disconnected();
     await installed.flush(); // nothing of this Room is left in flight for the next test
   });
@@ -1097,11 +1115,11 @@ describe('pipeline', () => {
   test('a runtime without WeakRef files a warning under its Room all the same', async () => {
     vi.stubGlobal('WeakRef', undefined); // Hermes builds without it exist
     const installed = telemetry.pipeline;
-    installed.endpoint = 'http://127.0.0.1:1';
     const seen: TelemetryRecord[] = [];
     installed.onBatch = (batch) => seen.push(...batch);
     mockFetch([]);
     const room = telemetry.scope(); // installs the pipeline and the log capture
+    installed.endpoint = 'http://127.0.0.1:1';
     room.setServer('ws://localhost:7880', 'no-token');
     getLogger('livekit-room', () => ({ room: 'r', [LOG_OWNER]: room.traceId })).warn('no WeakRef');
     await installed.flush();

@@ -50,6 +50,7 @@ import {
   type SeverityName,
   SpanKind,
   type SpanRecord,
+  clip,
   mask,
   randomHex,
   unref,
@@ -94,8 +95,9 @@ const MAX_ATTRIBUTES = 64;
 const utf8 = (text: string) => new TextEncoder().encode(text).length;
 const validValue = (value: unknown) => typeof value === 'string' && utf8(value) <= MAX_VALUE_BYTES;
 
-/** `error.type`: a type name, never a message (SPEC). */
-export const errorType = (error: unknown) => (error instanceof Error && error.name) || 'unknown';
+/** `error.type`: a type name of at most 128 bytes, never a message (SPEC). */
+export const errorType = (error: unknown) =>
+  clip(mask((error instanceof Error && error.name) || 'unknown'), 128);
 
 /** A telemetry failure is reported at debug level — and a throwing log extension is swallowed too. */
 export function diagnose(context: object) {
@@ -193,7 +195,7 @@ export class TelemetrySpan {
   }
 
   /** Ending twice is a no-op, as on every other platform. */
-  end(outcome: Outcome = 'ok', error?: string, message?: string) {
+  end(outcome: Outcome = 'ok', error?: string) {
     if (this.ended) return;
     this.ended = true;
     this.scope.finish(this, {
@@ -207,15 +209,14 @@ export class TelemetrySpan {
       endMs: Date.now(),
       // Cancellation is `Unset` like success: only a failure is an error (SPEC).
       status: outcome === 'error' ? 2 : 0,
-      statusMessage: message,
       attributes: { ...this.attributes, [ATTR_LK_OUTCOME]: outcome, 'error.type': error },
       events: this.events,
     });
   }
 
+  /** A failure exports its type name only (SPEC): an exception's text can be anything, the app's data included. */
   fail(error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    this.end('error', mask(errorType(error)), mask(message));
+    this.end('error', errorType(error));
   }
 
   /** @internal The opt-out: closed without a record, every buffer emptied. */

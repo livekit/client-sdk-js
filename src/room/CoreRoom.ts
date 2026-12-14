@@ -347,7 +347,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       this.switchActiveDevice(
         'audiooutput',
         unwrapConstraint(this.options.audioOutput.deviceId),
-      ).catch((e) => this.log.warn(`Could not set audio output: ${e.message}`));
+      ).catch((e) => this.log.warn('Could not set audio output', { error: e }));
     }
 
     if (isWeb()) {
@@ -1003,9 +1003,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       try {
         this.slots.e2eeManager.setSifTrailer(joinResponse.sifTrailer as NonSharedUint8Array);
       } catch (e: any) {
-        this.log.error(e instanceof Error ? e.message : 'Could not set SifTrailer', {
-          error: e,
-        });
+        this.log.error('Could not set SifTrailer', { error: e });
       }
     }
 
@@ -2567,7 +2565,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     if (this.options.audioOutput?.deviceId) {
       participant
         .setAudioOutput(this.options.audioOutput)
-        .catch((e) => this.log.warn(`Could not set audio output: ${e.message}`));
+        .catch((e) => this.log.warn('Could not set audio output', { error: e }));
     }
     return participant;
   }

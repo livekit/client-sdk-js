@@ -5,14 +5,14 @@
  * `disableTelemetry()`, `Room.emitTelemetryEvent()`, `Room.setTelemetryAttribute()`;
  * `configureTelemetryHost()` is the one internal seam React Native wires.
  */
-import { LogLevel, setLogCapture } from '../logger';
+import { LogLevel, LoggerNames, setLogCapture } from '../logger';
 import { getBrowser } from '../utils/browserParser';
 import { version } from '../version';
 import { type DeviceState, observeBrowser } from './device';
-import { mask } from './otlp';
+import { clip, mask } from './otlp';
 import { Pipeline } from './pipeline';
 import { type PeerStatsSource, StatsPoller } from './poller';
-import { TelemetryScope, guarded, safe } from './scope';
+import { TelemetryScope, errorType, guarded, safe } from './scope';
 import type { TelemetryStorage } from './storage';
 
 export type { DeviceState } from './device';
@@ -43,6 +43,9 @@ let host: TelemetryHost = {};
 let installed = false;
 let stopDevice: (() => void) | undefined;
 
+const SDK_LOGGERS = new Set<string>(Object.values(LoggerNames));
+const MAX_LOG_BODY_BYTES = 1024;
+
 function onLog(
   level: LogLevel,
   message: unknown,
@@ -51,7 +54,14 @@ function onLog(
   carried?: unknown,
 ) {
   if (pipeline.disabled || level < LogLevel.warn) return;
-  const body = mask(String(message));
+  // Only the SDK's own lines: a logger of the SDK's named set, or one that a Room made (it
+  // carries the Room). The public `getLogger()` gives an app loggers too, and those stay local.
+  if (carried === undefined && !SDK_LOGGERS.has(logger ?? LoggerNames.Default)) return;
+  // The body is the message when it is text: the SDK's messages are fixed templates
+  // (`log-messages.test.ts` keeps them so). Anything else, an error object for example, exports
+  // its type name only. The local log keeps the full line.
+  const body =
+    typeof message === 'string' ? clip(mask(message), MAX_LOG_BODY_BYTES) : errorType(message);
   const severity = level === LogLevel.error ? 'error' : 'warn';
   // A line is its Room's by identity only: the Room's loggers carry its scope's trace id, and
   // only a Room in a call has a scope to find. A line from a Room that is not in a call, or with a

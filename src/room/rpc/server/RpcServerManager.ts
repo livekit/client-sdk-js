@@ -164,7 +164,7 @@ export default class RpcServerManager extends (EventEmitter as new () => TypedEm
     try {
       payload = await reader.readAll();
     } catch (e) {
-      this.log.warn(`Error reading RPC request payload: ${e}`);
+      this.log.warn('Error reading RPC request payload', { error: e });
       this.publishRpcResponsePacket(
         callerIdentity,
         requestId,
@@ -276,7 +276,8 @@ export default class RpcServerManager extends (EventEmitter as new () => TypedEm
     const responseBytes = byteLength(payload);
     if (responseBytes > MAX_V1_PAYLOAD_BYTES) {
       this.log.warn(
-        `RPC Response payload too large for request ${requestId}. To send larger responses, consider updating the sending client.`,
+        'RPC Response payload too large. To send larger responses, consider updating the sending client.',
+        { requestId },
       );
       this.publishRpcResponsePacket(
         destinationIdentity,

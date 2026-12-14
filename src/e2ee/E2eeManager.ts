@@ -319,7 +319,7 @@ export class E2EEManager
             break;
           }
         }
-        this.log.error(error.message);
+        this.log.error('encryption error', { error });
         this.emit(EncryptionEvent.EncryptionError, error, data.participantIdentity);
         break;
       }
@@ -501,7 +501,7 @@ export class E2EEManager
             CryptorErrorReason.InternalError,
             participant.identity,
           );
-          this.log.error(error.message);
+          this.log.error('failed to set up decryption', { error });
           if (pub.track === track) {
             track.stop();
             pub.setTrack(undefined);

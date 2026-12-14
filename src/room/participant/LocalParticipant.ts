@@ -342,7 +342,9 @@ export class LocalParticipant extends Participant {
     if (this.reconnectFuture) {
       // @throws-transformer ignore - introduced due to adding Throws into Future, investigate this
       // further
-      this.reconnectFuture.promise.catch((e) => this.log.warn(e.message));
+      this.reconnectFuture.promise.catch((e) =>
+        this.log.warn('reconnect attempt was interrupted', { error: e }),
+      );
       this.reconnectFuture?.reject?.(new Error('Got disconnected during reconnection attempt'));
       this.reconnectFuture = undefined;
     }
@@ -1413,7 +1415,7 @@ export class LocalParticipant extends Participant {
             // engine.removeTrack does not reject it again
             engine.removeTrack(track.sender);
           } catch (e) {
-            this.log.error(e);
+            this.log.error('could not remove the track sender', { error: e });
           }
           // as in unpublishTrack: a stopped sender rejects replaceTrack, which mute and
           // restartTrack call
@@ -1681,7 +1683,7 @@ export class LocalParticipant extends Participant {
         try {
           negotiationNeeded = this.engine.removeTrack(trackSender);
         } catch (e) {
-          this.log.warn(e);
+          this.log.warn('could not remove the track sender', { error: e });
           negotiationNeeded = true;
         }
 
@@ -1691,7 +1693,7 @@ export class LocalParticipant extends Participant {
               try {
                 negotiationNeeded = this.engine.removeTrack(trackInfo.sender);
               } catch (e) {
-                this.log.warn(e);
+                this.log.warn('could not remove the track sender', { error: e });
                 negotiationNeeded = true;
               }
               trackInfo.sender = undefined;
