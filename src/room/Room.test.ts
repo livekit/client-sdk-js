@@ -44,6 +44,7 @@ import { EngineEvent, ParticipantEvent, RoomEvent, TrackEvent } from './events';
 import RemoteParticipant from './participant/RemoteParticipant';
 import { RPC_REQUEST_DATA_STREAM_TOPIC, RPC_VERSION_V2, RpcRequestAttrs } from './rpc/utils';
 import LocalAudioTrack from './track/LocalAudioTrack';
+import LocalTrackPublication from './track/LocalTrackPublication';
 import RemoteTrackPublication from './track/RemoteTrackPublication';
 import RemoteVideoTrack from './track/RemoteVideoTrack';
 import { Track } from './track/Track';
@@ -155,6 +156,39 @@ describe('default device change', () => {
     const { run, deviceChanged } = selectDefaultDevices('mic-1');
     await run();
     expect(deviceChanged).not.toHaveBeenCalled();
+  });
+});
+
+describe('local track published', () => {
+  it('does not throw into the publish when a room listener throws', async () => {
+    const room = new Room();
+    const internals = room as unknown as {
+      setupLocalParticipantEvents(): void;
+      log: { warn: (msg: string, ctx?: object) => void };
+    };
+    internals.setupLocalParticipantEvents();
+    const warn = vi.spyOn(internals.log, 'warn');
+    const listenerError = new Error('app listener failed');
+    room.on(RoomEvent.LocalTrackPublished, () => {
+      throw listenerError;
+    });
+    const publication = new LocalTrackPublication(
+      Track.Kind.Audio,
+      new TrackInfo({ sid: 'TR_published' }),
+    );
+
+    // `LocalParticipant.publishTrack` emits this; a throw here would fail the publish
+    expect(() =>
+      room.localParticipant.emit(ParticipantEvent.LocalTrackPublished, publication),
+    ).not.toThrow();
+
+    await vi.waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(
+        'failed to handle local track publication',
+        expect.objectContaining({ error: listenerError }),
+      ),
+    );
+    await room.dispose();
   });
 });
 

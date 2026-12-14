@@ -2885,15 +2885,18 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   };
 
   private onLocalTrackPublished = (pub: LocalTrackPublication) => {
-    pub.track?.on(TrackEvent.TrackProcessorUpdate, this.onTrackProcessorUpdate);
-    pub.track?.on(TrackEvent.Restarted, this.onLocalTrackRestarted);
-    pub.track?.getProcessor()?.onPublish?.(this);
-
-    this.emit(RoomEvent.LocalTrackPublished, pub, this.localParticipant);
-    if (this.pendingInitialTrackSubscriptions.delete(pub.trackSid))
-      this.emitLocalTrackSubscribed(pub);
-
+    // Everything runs inside the caught async operation so that a throwing app listener can't
+    // escape into `LocalParticipant.publishTrack` and fail the publish. The steps before the first
+    // `await` still run synchronously, which the replay of `LocalTrackSubscribed` relies on.
     (async () => {
+      pub.track?.on(TrackEvent.TrackProcessorUpdate, this.onTrackProcessorUpdate);
+      pub.track?.on(TrackEvent.Restarted, this.onLocalTrackRestarted);
+      pub.track?.getProcessor()?.onPublish?.(this);
+
+      this.emit(RoomEvent.LocalTrackPublished, pub, this.localParticipant);
+      if (this.pendingInitialTrackSubscriptions.delete(pub.trackSid))
+        this.emitLocalTrackSubscribed(pub);
+
       if (isLocalAudioTrack(pub.track)) {
         const trackIsSilent = await pub.track.checkForSilence();
         if (trackIsSilent) {
