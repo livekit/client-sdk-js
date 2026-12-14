@@ -96,9 +96,14 @@ export const video = {
     return {
       videoPublisher: createVideoPublisher(room, ctx.log),
       onEngineCreated: (engine) => {
-        engine.on(EngineEvent.SubscribedQualityUpdate, (update) =>
-          handleSubscribedQualityUpdate(room, ctx.log, update),
-        );
+        engine.on(EngineEvent.SubscribedQualityUpdate, (update) => {
+          handleSubscribedQualityUpdate(room, ctx.log, update).catch((error) => {
+            ctx.log.warn('failed to handle subscribed quality update', {
+              trackSid: update.trackSid,
+              error,
+            });
+          });
+        });
       },
       localParticipant: {
         setCameraEnabled: (enabled, options, publishOptions) =>

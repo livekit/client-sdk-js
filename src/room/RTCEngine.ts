@@ -346,8 +346,16 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.dataChannels = new DataChannelManager({
       isEngineClosed: () => this.isClosed,
       isReconnecting: () => this.attemptingReconnect,
-      onDataMessage: (message) => this.handleDataMessage(message),
-      onDataTrackMessage: (message) => this.handleDataTrackMessage(message),
+      onDataMessage: (message) => {
+        this.handleDataMessage(message).catch((error) => {
+          this.log.warn('failed to handle data message', { error });
+        });
+      },
+      onDataTrackMessage: (message) => {
+        this.handleDataTrackMessage(message).catch((error) => {
+          this.log.warn('failed to handle data track message', { error });
+        });
+      },
       onDataError: (event) => this.handleDataError(event),
       onChannelClose: (kind) => this.handleDataChannelClose(kind)(),
       onBufferStatusChanged: (kind, isLow) =>
@@ -915,64 +923,72 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     };
 
     this.pcManager.onDataChannel = this.handleDataChannel;
-    this.pcManager.onStateChange = async (connectionState, publisherState, subscriberState) => {
-      this.log.debug(`primary PC state changed ${connectionState}`);
+    this.pcManager.onStateChange = (connectionState, publisherState, subscriberState) => {
+      try {
+        this.log.debug(`primary PC state changed ${connectionState}`);
 
-      // Record when the primary transport actually entered CONNECTING so
-      // verifyTransport() can bound how long we tolerate it. Deriving it from the
-      // real transition (this handler only fires on state changes) rather than from
-      // observation time keeps it from going stale across peer-connection rebuilds.
-      if (connectionState === PCTransportState.CONNECTING) {
-        this.transportConnectingSince = Date.now();
-      } else {
-        this.transportConnectingSince = undefined;
-      }
-
-      if (['closed', 'disconnected', 'failed'].includes(publisherState)) {
-        // reset publisher connection promise
-        this.publisherConnectionPromise = undefined;
-      }
-      if (connectionState === PCTransportState.CONNECTED) {
-        if (this.joinStartedAt !== undefined) {
-          // Connection setup time is the only network signal there is before the first video
-          // offer. Set synchronously, so it is in place before `room.connect()` resolves and the
-          // app can publish. A full restart joins again and builds new transports, so it is
-          // measured again; a resume keeps its estimator and never restarts the timer.
-          const setupTimeMs = Math.round(performance.now() - this.joinStartedAt);
-          this.joinStartedAt = undefined;
-          this.log.info(`connection setup took ${setupTimeMs} ms`);
-          this.pcManager?.publisher.setConnectionSetupTime(setupTimeMs);
+        // Record when the primary transport actually entered CONNECTING so
+        // verifyTransport() can bound how long we tolerate it. Deriving it from the
+        // real transition (this handler only fires on state changes) rather than from
+        // observation time keeps it from going stale across peer-connection rebuilds.
+        if (connectionState === PCTransportState.CONNECTING) {
+          this.transportConnectingSince = Date.now();
+        } else {
+          this.transportConnectingSince = undefined;
         }
-        const shouldEmit = this.pcState === PCState.New;
-        this.pcState = PCState.Connected;
-        if (shouldEmit) {
-          this.emit(EngineEvent.Connected, this.latestJoinResponse!);
-        }
-      } else if (connectionState === PCTransportState.FAILED) {
-        // on Safari, PeerConnection will switch to 'disconnected' during renegotiation
-        if (this.pcState === PCState.Connected || this.pcState === PCState.Reconnecting) {
-          this.pcState = PCState.Disconnected;
 
-          this.handleDisconnect(
-            'peerconnection failed',
-            subscriberState === 'failed'
-              ? ReconnectReason.RR_SUBSCRIBER_FAILED
-              : ReconnectReason.RR_PUBLISHER_FAILED,
-          );
+        if (['closed', 'disconnected', 'failed'].includes(publisherState)) {
+          // reset publisher connection promise
+          this.publisherConnectionPromise = undefined;
         }
-      }
+        if (connectionState === PCTransportState.CONNECTED) {
+          if (this.joinStartedAt !== undefined) {
+            // Connection setup time is the only network signal there is before the first video
+            // offer. Set synchronously, so it is in place before `room.connect()` resolves and the
+            // app can publish. A full restart joins again and builds new transports, so it is
+            // measured again; a resume keeps its estimator and never restarts the timer.
+            const setupTimeMs = Math.round(performance.now() - this.joinStartedAt);
+            this.joinStartedAt = undefined;
+            this.log.info(`connection setup took ${setupTimeMs} ms`);
+            this.pcManager?.publisher.setConnectionSetupTime(setupTimeMs);
+          }
+          const shouldEmit = this.pcState === PCState.New;
+          this.pcState = PCState.Connected;
+          if (shouldEmit) {
+            this.emit(EngineEvent.Connected, this.latestJoinResponse!);
+          }
+        } else if (connectionState === PCTransportState.FAILED) {
+          // on Safari, PeerConnection will switch to 'disconnected' during renegotiation
+          if (this.pcState === PCState.Connected || this.pcState === PCState.Reconnecting) {
+            this.pcState = PCState.Disconnected;
 
-      // detect cases where both signal client and peer connection are severed and assume that user has lost network connection
-      const isSignalSevered =
-        this.client.isDisconnected ||
-        this.client.currentState === SignalConnectionState.RECONNECTING;
-      const isPCSevered = [
-        PCTransportState.FAILED,
-        PCTransportState.CLOSING,
-        PCTransportState.CLOSED,
-      ].includes(connectionState);
-      if (isSignalSevered && isPCSevered && !this._isClosed) {
-        this.emit(EngineEvent.Offline);
+            this.handleDisconnect(
+              'peerconnection failed',
+              subscriberState === 'failed'
+                ? ReconnectReason.RR_SUBSCRIBER_FAILED
+                : ReconnectReason.RR_PUBLISHER_FAILED,
+            );
+          }
+        }
+
+        // detect cases where both signal client and peer connection are severed and assume that user has lost network connection
+        const isSignalSevered =
+          this.client.isDisconnected ||
+          this.client.currentState === SignalConnectionState.RECONNECTING;
+        const isPCSevered = [
+          PCTransportState.FAILED,
+          PCTransportState.CLOSING,
+          PCTransportState.CLOSED,
+        ].includes(connectionState);
+        if (isSignalSevered && isPCSevered && !this._isClosed) {
+          this.emit(EngineEvent.Offline);
+        }
+      } catch (error) {
+        // a throw here would otherwise surface inside the peer connection state callback
+        this.log.warn('failed to handle primary peer connection state change', {
+          connectionState,
+          error,
+        });
       }
     };
     this.pcManager.onTrack = (ev: RTCTrackEvent) => {
@@ -988,33 +1004,38 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.removeSignalClientCallbacks();
 
     // configure signaling client
-    this.client.on(SignalClientEvent.Answer, async (sd, offerId, midToTrackId) => {
-      if (!this.pcManager) {
+    this.client.on(SignalClientEvent.Answer, (sd, offerId, midToTrackId) => {
+      const { pcManager } = this;
+      if (!pcManager) {
         return;
       }
-      // an answer to an older offer is never applied by the publisher transport, so
-      // neither its mapping nor anything else in it may replace the current answer's state
-      if (this.pcManager.publisher.isStaleAnswer(offerId)) {
-        this.log.warn('ignoring answer for old offer', {
-          offerId,
-          latestOfferId: this.pcManager.publisher.latestOfferId,
+      (async () => {
+        // an answer to an older offer is never applied by the publisher transport, so
+        // neither its mapping nor anything else in it may replace the current answer's state
+        if (pcManager.publisher.isStaleAnswer(offerId)) {
+          this.log.warn('ignoring answer for old offer', {
+            offerId,
+            latestOfferId: pcManager.publisher.latestOfferId,
+          });
+          return;
+        }
+        this.log.debug('received server answer', {
+          RTCSdpType: sd.type,
+          sdp: sd.sdp,
+          midToTrackId,
         });
-        return;
-      }
-      this.log.debug('received server answer', {
-        RTCSdpType: sd.type,
-        sdp: sd.sdp,
-        midToTrackId,
+        // in dual PC mode the publisher answer carries no mapping (the server's publisher
+        // transport has no sending tracks) and must not clobber the subscriber offer mapping.
+        // an empty mapping is decoded as `{}` and would wipe the current one as well, so it is
+        // ignored the same way the Rust SDK does
+        if (pcManager.mode === 'publisher-only' && Object.keys(midToTrackId).length > 0) {
+          this.midToTrackId = midToTrackId;
+        }
+        await pcManager.setPublisherAnswer(sd, offerId);
+        this.emit(EngineEvent.RequestSubscribedCodecRefresh);
+      })().catch((error) => {
+        this.log.warn('failed to apply server answer', { offerId, error });
       });
-      // in dual PC mode the publisher answer carries no mapping (the server's publisher
-      // transport has no sending tracks) and must not clobber the subscriber offer mapping.
-      // an empty mapping is decoded as `{}` and would wipe the current one as well, so it is
-      // ignored the same way the Rust SDK does
-      if (this.pcManager.mode === 'publisher-only' && Object.keys(midToTrackId).length > 0) {
-        this.midToTrackId = midToTrackId;
-      }
-      await this.pcManager.setPublisherAnswer(sd, offerId);
-      this.emit(EngineEvent.RequestSubscribedCodecRefresh);
     });
 
     // add candidate on trickle
@@ -1027,16 +1048,22 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     });
 
     // when server creates an offer for the client
-    this.client.on(SignalClientEvent.Offer, async (sd, offerId, midToTrackId) => {
+    this.client.on(SignalClientEvent.Offer, (sd, offerId, midToTrackId) => {
       this.latestRemoteOfferId = offerId;
       if (!this.pcManager) {
         return;
       }
       this.midToTrackId = midToTrackId;
-      const answer = await this.pcManager.createSubscriberAnswerFromOffer(sd, offerId);
-      if (answer) {
-        this.client.sendAnswer(answer, offerId);
-      }
+      this.pcManager
+        .createSubscriberAnswerFromOffer(sd, offerId)
+        .then((answer) => {
+          if (answer) {
+            return this.client.sendAnswer(answer, offerId);
+          }
+        })
+        .catch((error) => {
+          this.log.warn('failed to answer server offer', { offerId, error });
+        });
     });
 
     this.client.on(SignalClientEvent.LocalTrackPublished, (res: TrackPublishedResponse) => {
@@ -1287,7 +1314,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.dataChannels.createPublisherChannels(this.pcManager, negotiated);
   }
 
-  private handleDataChannel = async ({ channel }: RTCDataChannelEvent) => {
+  private handleDataChannel = ({ channel }: RTCDataChannelEvent) => {
     if (!channel) {
       return;
     }
@@ -2504,30 +2531,34 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.reconnectAttempts = 0;
   }
 
-  private handleBrowserOnLine = async () => {
-    if (!this.url) {
-      return;
-    }
-    const hasNetworkConnection = await fetch(toHttpUrl(this.url!), { method: 'HEAD' })
-      .then((resp) => resp.ok)
-      .catch(() => false);
+  private handleBrowserOnLine = () => {
+    (async () => {
+      if (!this.url) {
+        return;
+      }
+      const hasNetworkConnection = await fetch(toHttpUrl(this.url!), { method: 'HEAD' })
+        .then((resp) => resp.ok)
+        .catch(() => false);
 
-    if (!hasNetworkConnection) {
-      return;
-    }
-    this.log.info('detected network reconnected');
+      if (!hasNetworkConnection) {
+        return;
+      }
+      this.log.info('detected network reconnected');
 
-    if (
-      // in case the engine is currently reconnecting, attempt a reconnect immediately after the browser state has changed to 'onLine'
-      this.client.currentState === SignalConnectionState.RECONNECTING ||
-      // also if the browser went offline before and the engine still thinks it's in a connected state, treat it as a network interruption that we haven't noticed yet
-      (this.isWaitingForNetworkReconnect &&
-        this.client.currentState === SignalConnectionState.CONNECTED)
-    ) {
-      this.clearReconnectTimeout();
-      this.attemptReconnect(ReconnectReason.RR_SIGNAL_DISCONNECTED);
-      this.isWaitingForNetworkReconnect = false;
-    }
+      if (
+        // in case the engine is currently reconnecting, attempt a reconnect immediately after the browser state has changed to 'onLine'
+        this.client.currentState === SignalConnectionState.RECONNECTING ||
+        // also if the browser went offline before and the engine still thinks it's in a connected state, treat it as a network interruption that we haven't noticed yet
+        (this.isWaitingForNetworkReconnect &&
+          this.client.currentState === SignalConnectionState.CONNECTED)
+      ) {
+        this.clearReconnectTimeout();
+        this.attemptReconnect(ReconnectReason.RR_SIGNAL_DISCONNECTED);
+        this.isWaitingForNetworkReconnect = false;
+      }
+    })().catch((error) => {
+      this.log.warn('failed to handle browser online event', { error });
+    });
   };
 
   private handleBrowserOffline = async () => {
