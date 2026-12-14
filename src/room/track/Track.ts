@@ -343,13 +343,19 @@ export abstract class Track<
     // update immediately if it comes back to focus
     if (document.visibilityState === 'hidden') {
       this.backgroundTimeout = setTimeout(
-        () => this.handleAppVisibilityChanged(),
+        () => this.runAppVisibilityChanged(),
         BACKGROUND_REACTION_DELAY,
       );
     } else {
-      this.handleAppVisibilityChanged();
+      this.runAppVisibilityChanged();
     }
   };
+
+  private runAppVisibilityChanged() {
+    this.handleAppVisibilityChanged().catch((error) => {
+      this.log.warn('failed to handle app visibility change', { error });
+    });
+  }
 
   protected async handleAppVisibilityChanged() {
     this.isInBackground = document.visibilityState === 'hidden';

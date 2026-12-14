@@ -515,9 +515,11 @@ export default abstract class LocalTrack<
     await this.pauseUpstream();
   }, 5000);
 
-  private handleTrackUnmuteEvent = async () => {
+  private handleTrackUnmuteEvent = () => {
     this.debouncedTrackMuteHandler.cancel('unmute');
-    await this.resumeUpstream();
+    this.resumeUpstream().catch((error) => {
+      this.log.warn('failed to resume upstream after unmute event', { error });
+    });
   };
 
   private handleEnded = () => {

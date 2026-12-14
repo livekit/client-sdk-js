@@ -1946,7 +1946,13 @@ export class LocalParticipant extends Participant {
     this.unpublishTrack(track.track!);
   };
 
-  private handleTrackEnded = async (track: LocalTrack) => {
+  private handleTrackEnded = (track: LocalTrack) => {
+    this.recoverEndedTrack(track).catch((error) => {
+      this.log.warn('failed to handle ended track', { ...getLogContextFromTrack(track), error });
+    });
+  };
+
+  private async recoverEndedTrack(track: LocalTrack) {
     if (
       track.source === Track.Source.ScreenShare ||
       track.source === Track.Source.ScreenShareAudio
@@ -2001,7 +2007,7 @@ export class LocalParticipant extends Participant {
         await track.mute();
       }
     }
-  };
+  }
 
   /**
    * @internal

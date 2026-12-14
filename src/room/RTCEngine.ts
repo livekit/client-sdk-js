@@ -343,8 +343,16 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.dataChannels = new DataChannelManager({
       isEngineClosed: () => this.isClosed,
       isReconnecting: () => this.attemptingReconnect,
-      onDataMessage: (message) => this.handleDataMessage(message),
-      onDataTrackMessage: (message) => this.handleDataTrackMessage(message),
+      onDataMessage: (message) => {
+        this.handleDataMessage(message).catch((error) => {
+          this.log.warn('failed to handle data message', { error });
+        });
+      },
+      onDataTrackMessage: (message) => {
+        this.handleDataTrackMessage(message).catch((error) => {
+          this.log.warn('failed to handle data track message', { error });
+        });
+      },
       onDataError: (event) => this.handleDataError(event),
       onChannelClose: (kind) => this.handleDataChannelClose(kind)(),
       onBufferStatusChanged: (kind, isLow) =>
@@ -908,7 +916,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     };
 
     this.pcManager.onDataChannel = this.handleDataChannel;
-    this.pcManager.onStateChange = async (connectionState, publisherState, subscriberState) => {
+    this.pcManager.onStateChange = (connectionState, publisherState, subscriberState) => {
       this.log.debug(`primary PC state changed ${connectionState}`);
 
       // Record when the primary transport actually entered CONNECTING so
@@ -981,7 +989,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.removeSignalClientCallbacks();
 
     // configure signaling client
-    this.client.on(SignalClientEvent.Answer, async (sd, offerId, midToTrackId) => {
+    this.client.on(SignalClientEvent.Answer, (sd, offerId, midToTrackId) => {
       if (!this.pcManager) {
         return;
       }
@@ -1006,8 +1014,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (this.pcManager.mode === 'publisher-only' && Object.keys(midToTrackId).length > 0) {
         this.midToTrackId = midToTrackId;
       }
-      await this.pcManager.setPublisherAnswer(sd, offerId);
-      this.emit(EngineEvent.RequestSubscribedCodecRefresh);
+      this.pcManager
+        .setPublisherAnswer(sd, offerId)
+        .then(() => this.emit(EngineEvent.RequestSubscribedCodecRefresh))
+        .catch((error) => {
+          this.log.warn('failed to apply server answer', { offerId, error });
+        });
     });
 
     // add candidate on trickle
@@ -1020,16 +1032,22 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     });
 
     // when server creates an offer for the client
-    this.client.on(SignalClientEvent.Offer, async (sd, offerId, midToTrackId) => {
+    this.client.on(SignalClientEvent.Offer, (sd, offerId, midToTrackId) => {
       this.latestRemoteOfferId = offerId;
       if (!this.pcManager) {
         return;
       }
       this.midToTrackId = midToTrackId;
-      const answer = await this.pcManager.createSubscriberAnswerFromOffer(sd, offerId);
-      if (answer) {
-        this.client.sendAnswer(answer, offerId);
-      }
+      this.pcManager
+        .createSubscriberAnswerFromOffer(sd, offerId)
+        .then((answer) => {
+          if (answer) {
+            return this.client.sendAnswer(answer, offerId);
+          }
+        })
+        .catch((error) => {
+          this.log.warn('failed to answer server offer', { offerId, error });
+        });
     });
 
     this.client.on(SignalClientEvent.LocalTrackPublished, (res: TrackPublishedResponse) => {
@@ -1276,7 +1294,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.dataChannels.createPublisherChannels(this.pcManager, negotiated);
   }
 
-  private handleDataChannel = async ({ channel }: RTCDataChannelEvent) => {
+  private handleDataChannel = ({ channel }: RTCDataChannelEvent) => {
     if (!channel) {
       return;
     }
@@ -2491,30 +2509,34 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.reconnectAttempts = 0;
   }
 
-  private handleBrowserOnLine = async () => {
-    if (!this.url) {
-      return;
-    }
-    const hasNetworkConnection = await fetch(toHttpUrl(this.url!), { method: 'HEAD' })
-      .then((resp) => resp.ok)
-      .catch(() => false);
+  private handleBrowserOnLine = () => {
+    (async () => {
+      if (!this.url) {
+        return;
+      }
+      const hasNetworkConnection = await fetch(toHttpUrl(this.url!), { method: 'HEAD' })
+        .then((resp) => resp.ok)
+        .catch(() => false);
 
-    if (!hasNetworkConnection) {
-      return;
-    }
-    this.log.info('detected network reconnected');
+      if (!hasNetworkConnection) {
+        return;
+      }
+      this.log.info('detected network reconnected');
 
-    if (
-      // in case the engine is currently reconnecting, attempt a reconnect immediately after the browser state has changed to 'onLine'
-      this.client.currentState === SignalConnectionState.RECONNECTING ||
-      // also if the browser went offline before and the engine still thinks it's in a connected state, treat it as a network interruption that we haven't noticed yet
-      (this.isWaitingForNetworkReconnect &&
-        this.client.currentState === SignalConnectionState.CONNECTED)
-    ) {
-      this.clearReconnectTimeout();
-      this.attemptReconnect(ReconnectReason.RR_SIGNAL_DISCONNECTED);
-      this.isWaitingForNetworkReconnect = false;
-    }
+      if (
+        // in case the engine is currently reconnecting, attempt a reconnect immediately after the browser state has changed to 'onLine'
+        this.client.currentState === SignalConnectionState.RECONNECTING ||
+        // also if the browser went offline before and the engine still thinks it's in a connected state, treat it as a network interruption that we haven't noticed yet
+        (this.isWaitingForNetworkReconnect &&
+          this.client.currentState === SignalConnectionState.CONNECTED)
+      ) {
+        this.clearReconnectTimeout();
+        this.attemptReconnect(ReconnectReason.RR_SIGNAL_DISCONNECTED);
+        this.isWaitingForNetworkReconnect = false;
+      }
+    })().catch((error) => {
+      this.log.warn('failed to handle browser online event', { error });
+    });
   };
 
   private handleBrowserOffline = async () => {

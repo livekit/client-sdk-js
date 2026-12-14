@@ -88,7 +88,12 @@ import { Track } from './track/Track';
 import type { TrackPublication } from './track/TrackPublication';
 import type { TrackProcessor } from './track/processor/types';
 import type { AdaptiveStreamSettings } from './track/types';
-import { getNewAudioContext, kindToSource, sourceToKind } from './track/utils';
+import {
+  getLogContextFromTrack,
+  getNewAudioContext,
+  kindToSource,
+  sourceToKind,
+} from './track/utils';
 import { type ChatMessage, type SimulationScenario, type TranscriptionSegment } from './types';
 import {
   Future,
@@ -1296,9 +1301,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
   }
 
-  private onPageLeave = async () => {
+  private onPageLeave = () => {
     this.log.info('Page leave detected, disconnecting');
-    await this.disconnect();
+    this.disconnect().catch((error) => {
+      this.log.warn('failed to disconnect on page leave', { error });
+    });
   };
 
   /**
@@ -1433,6 +1440,13 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       this.handleAudioPlaybackFailed(err);
       throw err;
     }
+  };
+
+  /** `startAudio` reports a failure through `AudioPlaybackStatusChanged`, so here it is only logged. */
+  private onAudioStreamAcquired = () => {
+    this.startAudio().catch((error) => {
+      this.log.warn('could not start audio after acquiring an audio stream', { error });
+    });
   };
 
   startVideo = async () => {
@@ -1582,7 +1596,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       .on(ParticipantEvent.LocalTrackUnpublished, this.onLocalTrackUnpublished)
       .on(ParticipantEvent.ConnectionQualityChanged, this.onLocalConnectionQualityChanged)
       .on(ParticipantEvent.MediaDevicesError, this.onMediaDevicesError)
-      .on(ParticipantEvent.AudioStreamAcquired, this.startAudio)
+      .on(ParticipantEvent.AudioStreamAcquired, this.onAudioStreamAcquired)
       .on(
         ParticipantEvent.ParticipantPermissionsChanged,
         this.onLocalParticipantPermissionsChanged,
@@ -1843,10 +1857,13 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
   };
 
-  private handleSignalRestarted = async (
-    joinResponse: JoinResponse,
-    restartAttempt: AbortSignal,
-  ) => {
+  private handleSignalRestarted = (joinResponse: JoinResponse, restartAttempt: AbortSignal) => {
+    this.completeSignalRestart(joinResponse, restartAttempt).catch((error) => {
+      this.log.warn('failed to complete the full reconnect', { error });
+    });
+  };
+
+  private async completeSignalRestart(joinResponse: JoinResponse, restartAttempt: AbortSignal) {
     this.log.debug(`signal reconnected to server, region ${joinResponse.serverRegion}`, {
       region: joinResponse.serverRegion,
     });
@@ -1891,7 +1908,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.emit(RoomEvent.Reconnected);
     this.registerConnectionReconcile();
     this.emitBufferedEvents();
-  };
+  }
 
   private handleDisconnect(shouldStopTracks = true, reason?: DisconnectReason) {
     this.pendingInitialTrackSubscriptions.clear();
@@ -1951,7 +1968,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         .off(ParticipantEvent.LocalTrackUnpublished, this.onLocalTrackUnpublished)
         .off(ParticipantEvent.ConnectionQualityChanged, this.onLocalConnectionQualityChanged)
         .off(ParticipantEvent.MediaDevicesError, this.onMediaDevicesError)
-        .off(ParticipantEvent.AudioStreamAcquired, this.startAudio)
+        .off(ParticipantEvent.AudioStreamAcquired, this.onAudioStreamAcquired)
         .off(
           ParticipantEvent.ParticipantPermissionsChanged,
           this.onLocalParticipantPermissionsChanged,
@@ -2351,12 +2368,16 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
   }
 
-  private handleDeviceChange = async () => {
-    if (getBrowser()?.os !== 'iOS') {
-      // default devices are non deterministic on iOS, so we don't attempt to select them here
-      await this.selectDefaultDevices();
-    }
-    this.emit(RoomEvent.MediaDevicesChanged);
+  private handleDeviceChange = () => {
+    (async () => {
+      if (getBrowser()?.os !== 'iOS') {
+        // default devices are non deterministic on iOS, so we don't attempt to select them here
+        await this.selectDefaultDevices();
+      }
+      this.emit(RoomEvent.MediaDevicesChanged);
+    })().catch((error) => {
+      this.log.warn('failed to handle media device change', { error });
+    });
   };
 
   private handleRoomUpdate = (room: RoomModel) => {
@@ -2863,7 +2884,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     processor?.onPublish?.(this);
   };
 
-  private onLocalTrackPublished = async (pub: LocalTrackPublication) => {
+  private onLocalTrackPublished = (pub: LocalTrackPublication) => {
     pub.track?.on(TrackEvent.TrackProcessorUpdate, this.onTrackProcessorUpdate);
     pub.track?.on(TrackEvent.Restarted, this.onLocalTrackRestarted);
     pub.track?.getProcessor()?.onPublish?.(this);
@@ -2872,22 +2893,29 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     if (this.pendingInitialTrackSubscriptions.delete(pub.trackSid))
       this.emitLocalTrackSubscribed(pub);
 
-    if (isLocalAudioTrack(pub.track)) {
-      const trackIsSilent = await pub.track.checkForSilence();
-      if (trackIsSilent) {
-        this.emit(RoomEvent.LocalAudioSilenceDetected, pub);
+    (async () => {
+      if (isLocalAudioTrack(pub.track)) {
+        const trackIsSilent = await pub.track.checkForSilence();
+        if (trackIsSilent) {
+          this.emit(RoomEvent.LocalAudioSilenceDetected, pub);
+        }
       }
-    }
-    const deviceId = await pub.track?.getDeviceId(false);
-    const deviceKind = sourceToKind(pub.source);
-    if (
-      deviceKind &&
-      deviceId &&
-      deviceId !== this.localParticipant.activeDeviceMap.get(deviceKind)
-    ) {
-      this.localParticipant.activeDeviceMap.set(deviceKind, deviceId);
-      this.emit(RoomEvent.ActiveDeviceChanged, deviceKind, deviceId);
-    }
+      const deviceId = await pub.track?.getDeviceId(false);
+      const deviceKind = sourceToKind(pub.source);
+      if (
+        deviceKind &&
+        deviceId &&
+        deviceId !== this.localParticipant.activeDeviceMap.get(deviceKind)
+      ) {
+        this.localParticipant.activeDeviceMap.set(deviceKind, deviceId);
+        this.emit(RoomEvent.ActiveDeviceChanged, deviceKind, deviceId);
+      }
+    })().catch((error) => {
+      this.log.warn('failed to handle local track publication', {
+        ...getLogContextFromTrack(pub),
+        error,
+      });
+    });
   };
 
   private onLocalTrackUnpublished = (pub: LocalTrackPublication) => {
@@ -2896,18 +2924,25 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.emit(RoomEvent.LocalTrackUnpublished, pub, this.localParticipant);
   };
 
-  private onLocalTrackRestarted = async (track: LocalTrack) => {
-    const deviceId = await track.getDeviceId(false);
-    const deviceKind = sourceToKind(track.source);
-    if (
-      deviceKind &&
-      deviceId &&
-      deviceId !== this.localParticipant.activeDeviceMap.get(deviceKind)
-    ) {
-      this.log.debug(`local track restarted, setting ${deviceKind} ${deviceId} active`);
-      this.localParticipant.activeDeviceMap.set(deviceKind, deviceId);
-      this.emit(RoomEvent.ActiveDeviceChanged, deviceKind, deviceId);
-    }
+  private onLocalTrackRestarted = (track: LocalTrack) => {
+    (async () => {
+      const deviceId = await track.getDeviceId(false);
+      const deviceKind = sourceToKind(track.source);
+      if (
+        deviceKind &&
+        deviceId &&
+        deviceId !== this.localParticipant.activeDeviceMap.get(deviceKind)
+      ) {
+        this.log.debug(`local track restarted, setting ${deviceKind} ${deviceId} active`);
+        this.localParticipant.activeDeviceMap.set(deviceKind, deviceId);
+        this.emit(RoomEvent.ActiveDeviceChanged, deviceKind, deviceId);
+      }
+    })().catch((error) => {
+      this.log.warn('failed to update the active device after a local track restart', {
+        ...getLogContextFromTrack(track),
+        error,
+      });
+    });
   };
 
   private onLocalConnectionQualityChanged = (quality: ConnectionQuality) => {
