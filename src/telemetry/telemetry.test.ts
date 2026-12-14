@@ -1568,6 +1568,7 @@ describe('pipeline', () => {
     expect(underSibling).toContain('custom.sibling-3');
     expect(underSibling).not.toContain('lk.publish'); // the early publish of the refused join
     expect(pipeline.stats().cached).toBe(0);
+    expect(pipeline.stats().queued).toBe(0); // and it does not wait in memory for an answer either
     // A store from another launch can hold a pinned batch without its token: it never goes out.
     const orphan = batchId(
       {
