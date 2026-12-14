@@ -50,6 +50,7 @@ import type TypedEventEmitter from 'typed-emitter';
 import type { SignalOptions } from '../api/SignalClient';
 import {
   SignalClient,
+  SignalClientEvent,
   SignalConnectionState,
   toProtoSessionDescription,
 } from '../api/SignalClient';
@@ -67,8 +68,10 @@ import type { InternalRoomOptions } from '../options';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import TypedPromise from '../utils/TypedPromise';
 import { TTLMap } from '../utils/ttlmap';
+import { PROTOCOL_NEGOTIATED_DATA_CHANNELS } from '../version';
 import PCTransport, { PCEvents } from './PCTransport';
-import { PCTransportManager, PCTransportState } from './PCTransportManager';
+import { type IceSessions, PCTransportManager, PCTransportState } from './PCTransportManager';
+import { type PreparedPublicationState, reservedSenderCid } from './PreparedPublication';
 import type { ReconnectContext, ReconnectPolicy } from './ReconnectPolicy';
 import { DataChannelManager } from './data-channel/DataChannelManager';
 import type { FlowControlledDataChannel } from './data-channel/FlowControlledDataChannel';
@@ -92,13 +95,14 @@ import type LocalTrackPublication from './track/LocalTrackPublication';
 import type LocalVideoTrack from './track/LocalVideoTrack';
 import type { SimulcastTrackInfo } from './track/LocalVideoTrack';
 import type RemoteTrackPublication from './track/RemoteTrackPublication';
-import type { Track } from './track/Track';
+import { Track } from './track/Track';
 import type { TrackPublishOptions, VideoCodec } from './track/options';
 import { getTrackPublicationInfo } from './track/utils';
 import type { LoggerOptions } from './types';
 import {
   isPublisherOfferWithJoinSupported,
   isReactNative,
+  isStopTransceiverSupportedByServer,
   isVideoCodec,
   isVideoTrack,
   isWeb,
@@ -109,7 +113,11 @@ import {
   toHttpUrl,
 } from './utils';
 
-const minReconnectWait = 2 * 1000;
+/**
+ * How long a resume waits for evidence of a new ICE session before it trusts `connected`. A
+ * heuristic: a far end that went away can keep reporting `connected` for longer than this.
+ */
+const iceRestartEvidenceTimeout = 3 * 1000;
 const leaveReconnect = 'leave-reconnect';
 
 /**
@@ -185,6 +193,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     );
   }
 
+  get serverProtocol(): number | undefined {
+    return this.latestJoinResponse?.serverInfo?.protocol;
+  }
+
   /**
    * Owns the data channels: the three flow-controlled publisher wrappers (engine-lifetime; the
    * RTCDataChannel handles underneath are attached/detached as peer connections come and go, with
@@ -212,6 +224,26 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   private _isNewlyCreated: boolean = true;
 
+  /**
+   * The room's publications whose media is not attached yet. The JOIN carries the ones that exist
+   * when its offer is built; the engine registers the others as soon as the publisher is
+   * negotiated. @internal
+   */
+  preparedPublications: Iterable<PreparedPublicationState> = [];
+
+  private initialOfferId?: number;
+
+  /** AddTrack requests of the reservations that the current JOIN carries. */
+  private initialTrackRequests: AddTrackRequest[] = [];
+
+  /**
+   * Whether the current connection can register prepared publications: undefined until the JOIN
+   * completes, then whether it is an offer-with-join connection without encryption.
+   */
+  private canReserve?: boolean;
+
+  private reservations: Promise<void> = Promise.resolve();
+
   private pendingTrackResolvers: {
     [key: string]: { resolve: (info: TrackInfo) => void; reject: () => void };
   } = {};
@@ -235,6 +267,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   private attemptingReconnect: boolean = false;
 
   private reconnectAbortController?: AbortController;
+
+  /**
+   * the attempt of a full reconnect on one region, handed out with `SignalRestarted`. Aborted when
+   * the next attempt begins, on the next region or in a later restart, and on close
+   */
+  private restartAttemptController?: AbortController;
 
   private reconnectPolicy: ReconnectPolicy;
 
@@ -316,23 +354,34 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         this.emit(EngineEvent.DCBufferStatusChanged, isLow, kind),
     });
 
-    this.client.onParticipantUpdate = (updates) =>
-      this.emit(EngineEvent.ParticipantUpdate, updates);
-    this.client.onConnectionQuality = (update) => {
+    this.client.on(SignalClientEvent.ParticipantUpdate, (updates) =>
+      this.emit(EngineEvent.ParticipantUpdate, updates),
+    );
+    this.client.on(SignalClientEvent.ConnectionQuality, (update) => {
       this.handleLocalConnectionQuality(update);
       this.emit(EngineEvent.ConnectionQualityUpdate, update);
-    };
-    this.client.onRoomUpdate = (update) => this.emit(EngineEvent.RoomUpdate, update);
-    this.client.onSubscriptionError = (resp) => this.emit(EngineEvent.SubscriptionError, resp);
-    this.client.onSubscriptionPermissionUpdate = (update) =>
-      this.emit(EngineEvent.SubscriptionPermissionUpdate, update);
-    this.client.onSpeakersChanged = (update) => this.emit(EngineEvent.SpeakersChanged, update);
-    this.client.onStreamStateUpdate = (update) => this.emit(EngineEvent.StreamStateChanged, update);
-    this.client.onRequestResponse = (response) =>
-      this.emit(EngineEvent.SignalRequestResponse, response);
-    this.client.onParticipantUpdate = (updates) =>
-      this.emit(EngineEvent.ParticipantUpdate, updates);
-    this.client.onJoined = (joinResponse) => this.emit(EngineEvent.Joined, joinResponse);
+    });
+    this.client.on(SignalClientEvent.RoomUpdate, (update) =>
+      this.emit(EngineEvent.RoomUpdate, update),
+    );
+    this.client.on(SignalClientEvent.SubscriptionError, (resp) =>
+      this.emit(EngineEvent.SubscriptionError, resp),
+    );
+    this.client.on(SignalClientEvent.SubscriptionPermissionUpdate, (update) =>
+      this.emit(EngineEvent.SubscriptionPermissionUpdate, update),
+    );
+    this.client.on(SignalClientEvent.SpeakersChanged, (update) =>
+      this.emit(EngineEvent.SpeakersChanged, update),
+    );
+    this.client.on(SignalClientEvent.StreamStateUpdate, (update) =>
+      this.emit(EngineEvent.StreamStateChanged, update),
+    );
+    this.client.on(SignalClientEvent.RequestResponse, (response) =>
+      this.emit(EngineEvent.SignalRequestResponse, response),
+    );
+    this.client.on(SignalClientEvent.Joined, (joinResponse) =>
+      this.emit(EngineEvent.Joined, joinResponse),
+    );
 
     const abortPendingNegotiations = () => {
       // Iterate a copy: each handler removes itself from the set as its negotiation settles.
@@ -390,12 +439,21 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
           // createInitialOffer() defers setLocalDescription (via pendingInitialOffer) until the
           // answer is applied, after updateConfiguration() has set the server's TURN servers.
           await this.configure();
-          this.applyInitialPublisherLayout();
+          // The server protocol is unknown until the join response, so assume negotiated data
+          // channels and fall back to in-band ones below if the server is too old.
+          this.applyInitialPublisherLayout(true);
         }
+        // Reservations made before connect() go into the JOIN, which saves a renegotiation. They
+        // get their CIDs and start bitrates before the initial offer is built and munged.
+        this.initialTrackRequests =
+          !this.e2eeManager && !this.frameMetadataOptions && !opts.e2eeEnabled
+            ? await this.reserveSenders((req) => this.waitForTrackPublished(req))
+            : [];
         const offer = await this.pcManager?.publisher.createInitialOffer();
         if (offer) {
           offerProto = toProtoSessionDescription(offer.offer, offer.offerId);
         }
+        this.initialOfferId = offer?.offerId;
       }
 
       if (abortSignal?.aborted) {
@@ -413,6 +471,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         abortSignal,
         useV0Path,
         offerProto,
+        this.initialTrackRequests,
       );
       if (abortSignal?.aborted) {
         this.log.info('join cancelled after the signal join response');
@@ -425,6 +484,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.subscriberPrimary = joinResponse.subscriberPrimary;
       if (sendOfferWithJoin) {
         this.pcManager?.updateConfiguration(this.makeRTCConfiguration(joinResponse));
+        if (this.dataChannels.publisherChannelsNegotiated && !this.useNegotiatedDataChannels()) {
+          // The SCTP section is already in the offer, so in-band channels can be opened on it
+          // without renegotiation.
+          this.log.debug('server does not support negotiated data channels, using in-band ones');
+          this.createDataChannels(false);
+        }
       } else {
         if (!this.pcManager) {
           // Deferred path (Firefox, and V0): configure with the join response so the PC picks up
@@ -470,8 +535,18 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
           .join(', ')}`,
       );
 
+      // Publications that wait for capture are registered as soon as the JOIN answer is applied.
+      this.canReserve =
+        sendOfferWithJoin && !this.e2eeManager && !this.frameMetadataOptions && !opts.e2eeEnabled;
+      this.reservePublications();
+
       return { joinResponse, serverInfo };
     } catch (e) {
+      if (this.initialTrackRequests.length) {
+        // the reserved senders belong to this attempt's peer connection
+        if (this.pcManager) this.pcManager.onStateChange = undefined;
+        await this.cleanupPeerConnections();
+      }
       if (e instanceof ConnectionError) {
         if (e.reason === ConnectionErrorReason.ServerUnreachable) {
           this.log.warn(
@@ -501,6 +576,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   async close(reason?: string) {
     this.reconnectAbortController?.abort();
     this.reconnectAbortController = undefined;
+    this.restartAttemptController?.abort();
+    this.restartAttemptController = undefined;
     const unlock = await this.closingLock.lock();
     if (this.isClosed) {
       unlock();
@@ -524,6 +601,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   }
 
   async cleanupPeerConnections() {
+    for (const plan of this.preparedPublications) plan.fallback();
+    this.initialTrackRequests = [];
+    this.initialOfferId = undefined;
+    this.canReserve = undefined;
     this.dataChannels.teardown();
 
     await this.pcManager?.close();
@@ -540,7 +621,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   async cleanupClient(reason?: string) {
     await this.client.close(true, reason);
-    this.client.resetCallbacks();
+    this.removeSignalClientCallbacks();
     // Any in-flight addTrack requests are orphaned by the signal reconnect — the new session
     // won't deliver `trackPublishedResponse` for them, so reject the pending resolvers and
     // clear the map. Otherwise a subsequent `addTrack` call with the same client id (e.g. a
@@ -551,7 +632,188 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.pendingTrackResolvers = {};
   }
 
+  /**
+   * Registers the prepared publications that the JOIN did not carry: once the JOIN answer is
+   * applied, add a sender without a track for each, read its CID from a probe offer, send its
+   * AddTrack request and renegotiate. Before the JOIN completes this does nothing; the call after
+   * it registers the waiting ones. On a connection that cannot reserve, they publish as usual once
+   * their media attaches. Calls run one after another so a publication is never registered twice.
+   * @internal
+   */
+  reservePublications() {
+    this.reservations = this.reservations
+      .then(() => this.reserveWaitingPublications())
+      .catch((error) => {
+        this.log.warn('publication reservation failed; publishing after capture', { error });
+        // no publication may wait on a registration that is not coming
+        for (const plan of this.preparedPublications) {
+          if (plan.isWaitingForSender) plan.skipReservation();
+        }
+      });
+    return this.reservations;
+  }
+
+  private async reserveWaitingPublications() {
+    const waiting = () => [...this.preparedPublications].filter((plan) => plan.isWaitingForSender);
+    if (this.canReserve === undefined || !waiting().length) return;
+    const publisher = this.pcManager?.publisher;
+    if (!this.canReserve || !publisher || this.initialOfferId === undefined) {
+      for (const plan of waiting()) plan.skipReservation();
+      return;
+    }
+    if (!(await this.initialOfferAnswered()) || this.pcManager?.publisher !== publisher) return;
+    for (const plan of waiting()) if (!plan.canReserve) plan.skipReservation();
+    const requests = await this.reserveSenders((req) => this.addTrack(req));
+    if (requests.length) await this.negotiate();
+  }
+
+  /**
+   * Resolves true once the answer to the initial offer is applied, so the publisher has a local
+   * description that senders can be added to or removed from. Resolves false without an initial
+   * offer, or when no answer arrives within the peer connection timeout. @internal
+   */
+  async initialOfferAnswered(): Promise<boolean> {
+    const publisher = this.pcManager?.publisher;
+    const initialOfferId = this.initialOfferId;
+    if (!publisher || initialOfferId === undefined) return false;
+    if (publisher.latestAcknowledgedOfferId >= initialOfferId) return true;
+    return new Promise<boolean>((resolve) => {
+      const timeout = setTimeout(() => done(false), this.peerConnectionTimeout);
+      const done = (result: boolean) => {
+        clearTimeout(timeout);
+        publisher.off(PCEvents.OfferAnswered, onAnswered);
+        resolve(result);
+      };
+      const onAnswered = (offerId: number) => {
+        if (offerId >= initialOfferId) done(true);
+      };
+      publisher.on(PCEvents.OfferAnswered, onAnswered);
+    });
+  }
+
+  /**
+   * Adds a sender for each waiting publication that can be reserved, reads their CIDs from a probe
+   * offer and registers them through `register`. Returns the AddTrack requests of the reservations
+   * that succeeded.
+   */
+  private async reserveSenders(register: (req: AddTrackRequest) => Promise<TrackInfo>) {
+    const reservations = await this.addReservedSenders();
+    if (!reservations.length) return [];
+    let sdp = '';
+    try {
+      // the browser keeps a sender's MSID across offers, so the next offer shows the same CID
+      sdp = (await this.pcManager?.publisher.createProbeOffer()) ?? '';
+    } catch (error) {
+      this.log.warn('could not read reserved senders from a probe offer', { error });
+    }
+    // without an offer, every reservation fails its CID lookup and waits for capture
+    return this.claimReservations(reservations, sdp, register);
+  }
+
+  /** Adds a sendonly sender without a track for each waiting publication that can be reserved. */
+  private async addReservedSenders() {
+    const reservations: {
+      plan: PreparedPublicationState;
+      transceiver: RTCRtpTransceiver;
+      stream: string;
+    }[] = [];
+    const publisher = this.pcManager?.publisher;
+    if (!this.pcManager || !publisher) return reservations;
+    for (const plan of this.preparedPublications) {
+      if (!plan.isWaitingForSender || !plan.canReserve) continue;
+      let transceiver: RTCRtpTransceiver | undefined;
+      try {
+        const stream = new MediaStream();
+        transceiver = await this.pcManager.addPublisherTransceiverOfKind(
+          plan.kind === Track.Kind.Audio ? 'audio' : 'video',
+          { direction: 'sendonly', streams: [stream], sendEncodings: plan.encodings },
+        );
+        const mime = `${plan.kind}/${plan.codec}`.toLowerCase();
+        const codecs = RTCRtpSender.getCapabilities(
+          plan.kind === Track.Kind.Audio ? 'audio' : 'video',
+        )!.codecs.filter(
+          (c) =>
+            c.mimeType.toLowerCase() === mime ||
+            (plan.kind === Track.Kind.Audio
+              ? !plan.request.disableRed && c.mimeType.toLowerCase() === 'audio/red'
+              : c.mimeType.toLowerCase() === 'video/rtx'),
+        );
+        publisher.reserveSender(transceiver);
+        transceiver.setCodecPreferences(codecs);
+        reservations.push({ plan, transceiver, stream: stream.id });
+      } catch (error) {
+        // A browser that cannot reserve a sender still joins; the publication waits for capture.
+        this.log.warn('publication reservation failed; publishing after capture', { error });
+        if (transceiver) {
+          publisher.releaseSender(transceiver);
+          transceiver.stop();
+        }
+        plan.skipReservation();
+      }
+    }
+    return reservations;
+  }
+
+  /**
+   * Gives each reserved sender the CID that `sdp` shows for it and registers its AddTrack request
+   * through `register`. When that fails for a reservation, for example because the offer shows no
+   * CID for its sender, the sender is removed and the publication waits for capture.
+   */
+  private claimReservations(
+    reservations: Awaited<ReturnType<RTCEngine['addReservedSenders']>>,
+    sdp: string,
+    register: (req: AddTrackRequest) => Promise<TrackInfo>,
+  ) {
+    const requests: AddTrackRequest[] = [];
+    const publisher = this.pcManager?.publisher;
+    if (!publisher) return requests;
+    for (const { plan, transceiver, stream } of reservations) {
+      try {
+        const cid = reservedSenderCid(sdp, stream);
+        if (!cid) throw new UnexpectedConnectionState('reserved sender has no CID in the offer');
+        plan.request.cid = cid;
+        if (plan.request.simulcastCodecs[0]) plan.request.simulcastCodecs[0].cid = cid;
+        if (plan.startBitrate) {
+          publisher.setTrackCodecBitrate({
+            cid,
+            codec: plan.codec,
+            maxbr: plan.startBitrate / 1000,
+          });
+        }
+        plan.reserve({
+          engine: this,
+          transport: publisher,
+          transceiver,
+          accepted: register(plan.request),
+        });
+        requests.push(plan.request);
+      } catch (error) {
+        if (!plan.isCancelled) {
+          this.log.warn('publication reservation failed; publishing after capture', { error });
+        }
+        if (plan.request.cid) this.cancelPendingTrack(plan.request.cid);
+        publisher.releaseSender(transceiver);
+        transceiver.stop();
+        if (!plan.isCancelled) plan.skipReservation();
+      }
+    }
+    return requests;
+  }
+
   addTrack(req: AddTrackRequest): Promise<TrackInfo> {
+    const accepted = this.waitForTrackPublished(req);
+    this.client.sendAddTrack(req);
+    return accepted;
+  }
+
+  /** Cancels only the waiter belonging to this publication. @internal */
+  cancelPendingTrack(cid: string) {
+    const pending = this.pendingTrackResolvers[cid];
+    delete this.pendingTrackResolvers[cid];
+    pending?.reject();
+  }
+
+  private waitForTrackPublished(req: AddTrackRequest): Promise<TrackInfo> {
     if (this.pendingTrackResolvers[req.cid]) {
       throw new TrackInvalidError('a track with the same ID has already been published');
     }
@@ -572,13 +834,13 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
           reject(new Error('Cancelled publication by calling unpublish'));
         },
       };
-      this.client.sendAddTrack(req);
     });
   }
 
   /**
    * Removes sender from PeerConnection, returning true if it was removed successfully
-   * and a negotiation is necessary
+   * and a negotiation is necessary. If the server supports it, it also stops the transceiver
+   * of sender.
    * @param sender
    * @returns
    */
@@ -591,7 +853,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       delete this.pendingTrackResolvers[sender.track.id];
     }
     try {
-      this.pcManager!.removeTrack(sender);
+      this.pcManager!.removeTrack(sender, isStopTransceiverSupportedByServer(this.serverProtocol));
       return true;
     } catch (e: unknown) {
       this.log.warn('failed to remove track', { error: e });
@@ -624,7 +886,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     if (!joinResponse) {
       const rtcConfig = this.makeRTCConfiguration();
-      this.pcManager = new PCTransportManager('publisher-only', this.loggerOptions, rtcConfig);
+      this.pcManager = new PCTransportManager('publisher-only', this.loggerOptions, {
+        rtcConfig,
+        peerConnectionTimeout: this.peerConnectionTimeout,
+      });
     } else {
       this.participantSid = joinResponse.participant?.sid;
       const rtcConfig = this.makeRTCConfiguration(joinResponse);
@@ -635,7 +900,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
             ? 'subscriber-primary'
             : 'publisher-primary',
         this.loggerOptions,
-        rtcConfig,
+        { rtcConfig, peerConnectionTimeout: this.peerConnectionTimeout },
       );
     }
 
@@ -719,9 +984,21 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   }
 
   private setupSignalClientCallbacks() {
+    // setup runs again for every join and resume, so the previous session's listeners go first
+    this.removeSignalClientCallbacks();
+
     // configure signaling client
-    this.client.onAnswer = async (sd, offerId, midToTrackId) => {
+    this.client.on(SignalClientEvent.Answer, async (sd, offerId, midToTrackId) => {
       if (!this.pcManager) {
+        return;
+      }
+      // an answer to an older offer is never applied by the publisher transport, so
+      // neither its mapping nor anything else in it may replace the current answer's state
+      if (this.pcManager.publisher.isStaleAnswer(offerId)) {
+        this.log.warn('ignoring answer for old offer', {
+          offerId,
+          latestOfferId: this.pcManager.publisher.latestOfferId,
+        });
         return;
       }
       this.log.debug('received server answer', {
@@ -730,25 +1007,27 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         midToTrackId,
       });
       // in dual PC mode the publisher answer carries no mapping (the server's publisher
-      // transport has no sending tracks) and must not clobber the subscriber offer mapping
-      if (this.pcManager.mode === 'publisher-only') {
+      // transport has no sending tracks) and must not clobber the subscriber offer mapping.
+      // an empty mapping is decoded as `{}` and would wipe the current one as well, so it is
+      // ignored the same way the Rust SDK does
+      if (this.pcManager.mode === 'publisher-only' && Object.keys(midToTrackId).length > 0) {
         this.midToTrackId = midToTrackId;
       }
       await this.pcManager.setPublisherAnswer(sd, offerId);
       this.emit(EngineEvent.RequestSubscribedCodecRefresh);
-    };
+    });
 
     // add candidate on trickle
-    this.client.onTrickle = (candidate, target) => {
+    this.client.on(SignalClientEvent.Trickle, (candidate, target) => {
       if (!this.pcManager) {
         return;
       }
       this.log.debug('got ICE candidate from peer', { candidate, target });
       this.pcManager.addIceCandidate(candidate, target);
-    };
+    });
 
     // when server creates an offer for the client
-    this.client.onOffer = async (sd, offerId, midToTrackId) => {
+    this.client.on(SignalClientEvent.Offer, async (sd, offerId, midToTrackId) => {
       this.latestRemoteOfferId = offerId;
       if (!this.pcManager) {
         return;
@@ -758,9 +1037,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (answer) {
         this.client.sendAnswer(answer, offerId);
       }
-    };
+    });
 
-    this.client.onLocalTrackPublished = (res: TrackPublishedResponse) => {
+    this.client.on(SignalClientEvent.LocalTrackPublished, (res: TrackPublishedResponse) => {
       this.log.debug('received trackPublishedResponse', {
         cid: res.cid,
         track: res.track?.sid,
@@ -772,65 +1051,80 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       const { resolve } = this.pendingTrackResolvers[res.cid];
       delete this.pendingTrackResolvers[res.cid];
       resolve(res.track!);
-    };
+    });
 
-    this.client.onLocalTrackUnpublished = (response: TrackUnpublishedResponse) => {
-      this.emit(EngineEvent.LocalTrackUnpublished, response);
-    };
+    this.client.on(
+      SignalClientEvent.LocalTrackUnpublished,
+      (response: TrackUnpublishedResponse) => {
+        this.emit(EngineEvent.LocalTrackUnpublished, response);
+      },
+    );
 
-    this.client.onLocalTrackSubscribed = (trackSid: string) => {
+    this.client.on(SignalClientEvent.LocalTrackSubscribed, (trackSid: string) => {
       this.emit(EngineEvent.LocalTrackSubscribed, trackSid);
-    };
+    });
 
-    this.client.onTokenRefresh = (token: string) => {
+    this.client.on(SignalClientEvent.TokenRefresh, (token: string) => {
       this.token = token;
       this.emit(EngineEvent.TokenRefreshed, token);
-    };
+    });
 
-    this.client.onWebSocketOpen = () => {
+    this.client.on(SignalClientEvent.WebSocketOpen, () => {
       this.emit(EngineEvent.SignalOpened);
-    };
+    });
 
-    this.client.onRemoteMuteChanged = (trackSid: string, muted: boolean) => {
+    this.client.on(SignalClientEvent.RemoteMuteChanged, (trackSid: string, muted: boolean) => {
       this.emit(EngineEvent.RemoteMute, trackSid, muted);
-    };
+    });
 
-    this.client.onSubscribedQualityUpdate = (update: SubscribedQualityUpdate) => {
+    this.client.on(SignalClientEvent.SubscribedQualityUpdate, (update: SubscribedQualityUpdate) => {
       this.emit(EngineEvent.SubscribedQualityUpdate, update);
-    };
+    });
 
-    this.client.onRoomMoved = (res: RoomMovedResponse) => {
+    this.client.on(SignalClientEvent.RoomMoved, (res: RoomMovedResponse) => {
       this.participantSid = res.participant?.sid;
       if (this.latestJoinResponse) {
         this.latestJoinResponse.room = res.room;
       }
       this.emit(EngineEvent.RoomMoved, res);
-    };
+    });
 
-    this.client.onMediaSectionsRequirement = (requirement: MediaSectionsRequirement) => {
-      this.addMediaSections(requirement.numAudios, requirement.numVideos);
-      this.negotiate().catch((err) => {
-        this.log.error(err);
-      });
-    };
+    this.client.on(
+      SignalClientEvent.MediaSectionsRequirement,
+      (requirement: MediaSectionsRequirement) => {
+        this.addMediaSections(requirement.numAudios, requirement.numVideos);
+        this.negotiate().catch((err) => {
+          this.log.error(err);
+        });
+      },
+    );
 
-    this.client.onPublishDataTrackResponse = (event: PublishDataTrackResponse) => {
-      this.emit(EngineEvent.PublishDataTrackResponse, event);
-    };
+    this.client.on(
+      SignalClientEvent.PublishDataTrackResponse,
+      (event: PublishDataTrackResponse) => {
+        this.emit(EngineEvent.PublishDataTrackResponse, event);
+      },
+    );
 
-    this.client.onUnPublishDataTrackResponse = (event: UnpublishDataTrackResponse) => {
-      this.emit(EngineEvent.UnPublishDataTrackResponse, event);
-    };
+    this.client.on(
+      SignalClientEvent.UnpublishDataTrackResponse,
+      (event: UnpublishDataTrackResponse) => {
+        this.emit(EngineEvent.UnPublishDataTrackResponse, event);
+      },
+    );
 
-    this.client.onDataTrackSubscriberHandles = (event: DataTrackSubscriberHandles) => {
-      this.emit(EngineEvent.DataTrackSubscriberHandles, event);
-    };
+    this.client.on(
+      SignalClientEvent.DataTrackSubscriberHandles,
+      (event: DataTrackSubscriberHandles) => {
+        this.emit(EngineEvent.DataTrackSubscriberHandles, event);
+      },
+    );
 
-    this.client.onClose = () => {
+    this.client.on(SignalClientEvent.Close, () => {
       this.handleDisconnect('signal', ReconnectReason.RR_SIGNAL_DISCONNECTED);
-    };
+    });
 
-    this.client.onLeave = (leave: LeaveRequest) => {
+    this.client.on(SignalClientEvent.Leave, (leave: LeaveRequest) => {
       this.log.info(`client leave request received (action=${leave?.action})`, {
         reason: leave?.reason,
       });
@@ -854,7 +1148,27 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         default:
           break;
       }
-    };
+    });
+  }
+
+  /** Removes the listeners `setupSignalClientCallbacks()` adds. */
+  private removeSignalClientCallbacks() {
+    this.client.removeAllListeners(SignalClientEvent.Answer);
+    this.client.removeAllListeners(SignalClientEvent.Trickle);
+    this.client.removeAllListeners(SignalClientEvent.Offer);
+    this.client.removeAllListeners(SignalClientEvent.LocalTrackPublished);
+    this.client.removeAllListeners(SignalClientEvent.LocalTrackUnpublished);
+    this.client.removeAllListeners(SignalClientEvent.LocalTrackSubscribed);
+    this.client.removeAllListeners(SignalClientEvent.TokenRefresh);
+    this.client.removeAllListeners(SignalClientEvent.RemoteMuteChanged);
+    this.client.removeAllListeners(SignalClientEvent.SubscribedQualityUpdate);
+    this.client.removeAllListeners(SignalClientEvent.RoomMoved);
+    this.client.removeAllListeners(SignalClientEvent.MediaSectionsRequirement);
+    this.client.removeAllListeners(SignalClientEvent.PublishDataTrackResponse);
+    this.client.removeAllListeners(SignalClientEvent.UnpublishDataTrackResponse);
+    this.client.removeAllListeners(SignalClientEvent.DataTrackSubscriberHandles);
+    this.client.removeAllListeners(SignalClientEvent.Close);
+    this.client.removeAllListeners(SignalClientEvent.Leave);
   }
 
   private makeRTCConfiguration(
@@ -917,8 +1231,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    * present in that first offer, and the offer-with-join path needs the sections to
    * build a meaningful initial offer. Must be called on a configured pcManager.
    */
-  private applyInitialPublisherLayout() {
-    this.createDataChannels();
+  private applyInitialPublisherLayout(negotiatedDataChannels?: boolean) {
+    this.createDataChannels(negotiatedDataChannels);
     /**
      * Native libwebrtc does not support pre-populating the media sections,
      * so we skip it for React Native.
@@ -947,7 +1261,19 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
   }
 
-  private createDataChannels() {
+  /**
+   * Whether to create the publisher data channels as negotiated (fixed SCTP stream IDs), which
+   * lets the server send on them without waiting for our DCEP OPEN. Only in single peer
+   * connection mode: with dual peer connections the server opens its own channels anyway.
+   */
+  private useNegotiatedDataChannels() {
+    return (
+      this.pcManager?.mode === 'publisher-only' &&
+      (this.latestJoinResponse?.serverInfo?.protocol ?? 0) >= PROTOCOL_NEGOTIATED_DATA_CHANNELS
+    );
+  }
+
+  private createDataChannels(negotiated: boolean = this.useNegotiatedDataChannels()) {
     if (!this.pcManager) {
       return;
     }
@@ -958,7 +1284,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       // them to open.
       this.publisherConnectionPromise = undefined;
     }
-    this.dataChannels.createPublisherChannels(this.pcManager);
+    this.dataChannels.createPublisherChannels(this.pcManager, negotiated);
   }
 
   private handleDataChannel = async ({ channel }: RTCDataChannelEvent) => {
@@ -1298,11 +1624,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       // since the current engine may have inherited a regional url
       this.emit(EngineEvent.TokenRefreshed, this.token);
     }
-    this.reconnectTimeout = CriticalTimers.setTimeout(
-      () =>
-        this.attemptReconnect(disconnectReason).finally(() => (this.reconnectTimeout = undefined)),
-      delay,
-    );
+    this.reconnectTimeout = CriticalTimers.setTimeout(() => {
+      this.reconnectTimeout = undefined;
+      this.attemptReconnect(disconnectReason);
+    }, delay);
   };
 
   /**
@@ -1412,7 +1737,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (fullReconnect) {
         await this.restartConnection(abortController.signal);
       } else {
-        await this.resumeConnection(reason);
+        await this.resumeConnection(abortController.signal, reason);
       }
       if (abortController.signal.aborted) {
         this.log.info('reconnect attempt cancelled, not marking it as succeeded');
@@ -1492,6 +1817,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       }
 
       this.log.info(`reconnecting, attempt: ${this.reconnectAttempts}`);
+      this.restartAttemptController?.abort();
+      const restartAttempt = new AbortController();
+      this.restartAttemptController = restartAttempt;
       this.emit(EngineEvent.Restarting, this.reconnectReason);
 
       if (!this.client.isDisconnected) {
@@ -1539,7 +1867,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       }
 
       this.client.setReconnected();
-      this.emit(EngineEvent.SignalRestarted, joinResponse);
+      this.emit(EngineEvent.SignalRestarted, joinResponse, restartAttempt.signal);
 
       await this.waitForPCReconnected();
       if (abortSignal.aborted) {
@@ -1576,7 +1904,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
   }
 
-  private async resumeConnection(reason?: ReconnectReason): Promise<void> {
+  private async resumeConnection(
+    abortSignal: AbortSignal,
+    reason?: ReconnectReason,
+  ): Promise<void> {
     if (!this.url || !this.token) {
       // permanent failure, don't attempt reconnection
       throw new UnexpectedConnectionState('could not reconnect, url or token not saved');
@@ -1588,6 +1919,13 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     this.log.info(`resuming signal connection, attempt ${this.reconnectAttempts}`);
     this.emit(EngineEvent.Resuming, this.reconnectReason);
+    // before the signal reconnects: the subscriber restart offer can follow its response at once
+    const sessionsBeforeRestart = await this.pcManager.getIceSessions();
+    if (abortSignal.aborted) {
+      // the engine closed during the snapshot; reconnecting now would reopen the signal socket
+      this.log.info('resume cancelled after the ICE session snapshot');
+      return;
+    }
     let res: ReconnectResponse | undefined;
     try {
       this.setupSignalClientCallbacks();
@@ -1625,7 +1963,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     await this.pcManager.triggerIceRestart();
 
-    await this.waitForPCReconnected();
+    await this.waitForPCReconnected(sessionsBeforeRestart);
 
     // re-check signal connection state before setting engine as resumed
     if (this.client.currentState !== SignalConnectionState.CONNECTED) {
@@ -1658,15 +1996,59 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     if (!this.pcManager) {
       throw new UnexpectedConnectionState('PC manager is closed');
     }
-    await this.pcManager.ensurePCTransportConnection(abortController, timeout);
+    // A full reconnect during the initial connection replaces the transports polled below, so its
+    // `Restarted` completes the initial connection too. The engine closing (e.g. giving up) fails it.
+    let restarting = false;
+    const onRestarting = () => {
+      restarting = true;
+    };
+    let onRestarted!: () => void;
+    let onClosing!: () => void;
+    let onAbort!: () => void;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const engineOutcome = new Promise<void>((resolve, reject) => {
+      onRestarted = resolve;
+      onClosing = () => reject(ConnectionError.internal('could not establish pc connection'));
+      onAbort = () => reject(ConnectionError.cancelled('room connection has been cancelled'));
+      this.once(EngineEvent.Restarted, onRestarted);
+      this.once(EngineEvent.Closing, onClosing);
+      // The transport wait below enforces these too, but not once it has resolved.
+      abortController?.signal.addEventListener('abort', onAbort);
+      deadline = CriticalTimers.setTimeout(onClosing, timeout ?? this.peerConnectionTimeout);
+    });
+    this.once(EngineEvent.Restarting, onRestarting);
+    try {
+      await Promise.race([
+        this.pcManager.ensurePCTransportConnection(abortController, timeout),
+        engineOutcome,
+      ]);
+      if (restarting) {
+        // Transports that connected once a restart had begun are about to be closed; follow it.
+        await engineOutcome;
+      }
+    } finally {
+      CriticalTimers.clearTimeout(deadline);
+      abortController?.signal.removeEventListener('abort', onAbort);
+      this.off(EngineEvent.Restarting, onRestarting);
+      this.off(EngineEvent.Restarted, onRestarted);
+      this.off(EngineEvent.Closing, onClosing);
+    }
   }
 
-  private async waitForPCReconnected() {
+  /** a resume passes the ICE sessions from before the restart; a full reconnect starts fresh */
+  private async waitForPCReconnected(sessionsBeforeRestart?: IceSessions) {
     this.pcState = PCState.Reconnecting;
 
     this.log.debug('waiting for peer connection to reconnect');
     try {
-      await sleep(minReconnectWait); // FIXME setTimeout again not ideal for a connection critical path
+      if (sessionsBeforeRestart && this.pcManager) {
+        const start = Date.now();
+        const signals = await this.pcManager.waitForIceRestart(
+          sessionsBeforeRestart,
+          iceRestartEvidenceTimeout,
+        );
+        this.log.debug('ICE restart wait ended', { ...signals, elapsedMs: Date.now() - start });
+      }
       if (!this.pcManager) {
         throw new UnexpectedConnectionState('PC manager is closed');
       }
@@ -1679,21 +2061,27 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
   }
 
-  waitForRestarted = () => {
-    return new Promise<void>((resolve, reject) => {
-      if (this.pcState === PCState.Connected) {
-        resolve();
+  /**
+   * resolves to whether the attempt `SignalRestarted` handed out restarted the connection. Call it
+   * while handling that event, before `Restarted` can fire
+   */
+  waitForRestarted = (restartAttempt: AbortSignal) => {
+    return new Promise<boolean>((resolve) => {
+      if (restartAttempt.aborted) {
+        resolve(false);
+        return;
       }
       const onRestarted = () => {
-        this.off(EngineEvent.Disconnected, onDisconnected);
-        resolve();
+        restartAttempt.removeEventListener('abort', onAborted);
+        resolve(true);
       };
-      const onDisconnected = () => {
+      const onAborted = () => {
+        restartAttempt.removeEventListener('abort', onAborted);
         this.off(EngineEvent.Restarted, onRestarted);
-        reject();
+        resolve(false);
       };
       this.once(EngineEvent.Restarted, onRestarted);
-      this.once(EngineEvent.Disconnected, onDisconnected);
+      restartAttempt.addEventListener('abort', onAborted);
     });
   };
 
@@ -2093,12 +2481,20 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     getInfo(this.dataChannelForKind(DataChannelKind.RELIABLE), SignalTarget.PUBLISHER);
     getInfo(this.dataChannelForKind(DataChannelKind.LOSSY, true), SignalTarget.SUBSCRIBER);
     getInfo(this.dataChannelForKind(DataChannelKind.RELIABLE, true), SignalTarget.SUBSCRIBER);
+    getInfo(this.dataChannelForKind(DataChannelKind.DATA_TRACK_LOSSY), SignalTarget.PUBLISHER);
+    getInfo(
+      this.dataChannelForKind(DataChannelKind.DATA_TRACK_LOSSY, true),
+      SignalTarget.SUBSCRIBER,
+    );
+
     return infos;
   }
 
   private clearReconnectTimeout() {
     if (this.reconnectTimeout) {
       CriticalTimers.clearTimeout(this.reconnectTimeout);
+      // `pendingReconnect` is derived from this handle, so it must not outlive the timer
+      this.reconnectTimeout = undefined;
     }
   }
 
@@ -2167,7 +2563,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   }
 
   getTrackIdForReceiver(receiver: RTCRtpReceiver): string | undefined {
-    const mid = this.pcManager?.getMidForReceiver(receiver);
+    const mid = this.pcManager?.getTransceiverForReceiver(receiver)?.mid;
     if (mid) {
       const match = Object.entries(this.midToTrackId).find(([key]) => key === mid);
       if (match) {
@@ -2185,7 +2581,7 @@ export type EngineEventCallbacks = {
   restarting: (reason?: ReconnectReason) => void;
   restarted: () => void;
   signalResumed: () => void;
-  signalRestarted: (joinResp: JoinResponse) => void;
+  signalRestarted: (joinResp: JoinResponse, restartAttempt: AbortSignal) => void;
   /** @internal */
   signalOpened: () => void;
   closing: () => void;

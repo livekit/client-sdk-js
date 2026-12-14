@@ -1,4 +1,4 @@
-import { Encryption_Type, TrackInfo } from '@livekit/protocol';
+import { Encryption_Type, type ParticipantInfo, TrackInfo } from '@livekit/protocol';
 import { EventEmitter } from 'events';
 import type TypedEventEmitter from 'typed-emitter';
 import type { FrameMetadata } from '../frameMetadata/types';
@@ -16,6 +16,7 @@ import { ConnectionState } from '../room/CoreRoom';
 import type RTCEngine from '../room/RTCEngine';
 import { DeviceUnsupportedError } from '../room/errors';
 import { EngineEvent, ParticipantEvent, RoomEvent } from '../room/events';
+import type Participant from '../room/participant/Participant';
 import type RemoteTrack from '../room/track/RemoteTrack';
 import RemoteVideoTrack from '../room/track/RemoteVideoTrack';
 import type { Track } from '../room/track/Track';
@@ -28,6 +29,7 @@ import {
   isSafariBased,
   isScriptTransformSupportedForWorker,
   isVideoTrack,
+  randomUUID,
 } from '../room/utils';
 import { telemetry } from '../telemetry';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
@@ -50,6 +52,7 @@ import type {
   RatchetRequestMessage,
   RemoveTransformMessage,
   ScriptTransformOptions,
+  SetEncryptedMessage,
   SetKeyMessage,
   SifTrailerMessage,
   UpdateCodecMessage,
@@ -62,10 +65,25 @@ export interface BaseE2EEManager {
   setupEngine(engine: RTCEngine): void;
   isEnabled: boolean;
   isDataChannelEncryptionEnabled: boolean;
-  /** @internal */
+  /**
+   * @internal
+   * @deprecated use `setLocalParticipantCryptorEnabled`
+   */
   setParticipantCryptorEnabled(enabled: boolean, participantIdentity: string): void;
+  /**
+   * Sets whether the local participant encrypts. Optional so that existing managers still
+   * satisfy the interface: without it, `setParticipantCryptorEnabled` is called.
+   * @internal
+   */
+  setLocalParticipantCryptorEnabled?(enabled: boolean): void;
   /** @internal */
   setSifTrailer(trailer: NonSharedUint8Array): void;
+  /**
+   * Runs after the room applied participant updates. Optional so that existing managers still
+   * satisfy the interface.
+   * @internal
+   */
+  handleParticipantUpdates?(infos: ParticipantInfo[]): void;
   encryptData(data: NonSharedUint8Array): Promise<EncryptDataResponseMessage['data']>;
   handleEncryptedData(
     payload: NonSharedUint8Array,
@@ -92,6 +110,11 @@ export class E2EEManager
   private encryptionEnabled: boolean;
 
   private keyProvider: BaseKeyProvider;
+
+  private keysPostedToWorker = new WeakSet<KeyInfo>();
+
+  /** The `participant.isEncrypted` value last sent with `ParticipantEncryptionStatusChanged`. */
+  private reportedEncryption = new WeakMap<Participant, boolean>();
 
   private decryptDataRequests: Map<string, Future<DecryptDataResponseMessage['data'], Error>> =
     new Map();
@@ -243,11 +266,21 @@ export class E2EEManager
   }
 
   /**
+   * Sets whether the local participant encrypts.
    * @internal
    */
-  setParticipantCryptorEnabled(enabled: boolean, participantIdentity: string) {
-    this.log.debug(`set e2ee to ${enabled} for participant ${participantIdentity}`);
-    this.postEnable(enabled, participantIdentity);
+  setLocalParticipantCryptorEnabled(enabled: boolean) {
+    this.log.debug(`set e2ee to ${enabled} for the local participant`);
+    this.postEnable(enabled, this.room?.localParticipant.identity ?? '', true);
+  }
+
+  /**
+   * @internal
+   * @deprecated use `setLocalParticipantCryptorEnabled`. The identity is ignored: this always
+   * sets the state of the local participant.
+   */
+  setParticipantCryptorEnabled(enabled: boolean, _participantIdentity: string) {
+    this.setLocalParticipantCryptorEnabled(enabled);
   }
 
   /**
@@ -264,26 +297,33 @@ export class E2EEManager
   private onWorkerMessage = (ev: MessageEvent<E2EEWorkerMessage>) => {
     const { kind, data } = ev.data;
     switch (kind) {
-      case 'error':
+      case 'error': {
+        const error = new Error(data.error.message);
+        error.name = data.error.name;
+        if (data.error.stack) {
+          // the stack from the worker, which shows where the error started
+          error.stack = data.error.stack;
+        }
         // If error has uuid, it's from an async operation (encrypt/decrypt).
         // Reject the corresponding future and let the caller decide how to log/handle;
         // logging here would duplicate whatever the caller does.
         if (data.uuid) {
           const decryptFuture = this.decryptDataRequests.get(data.uuid);
           if (decryptFuture?.reject) {
-            decryptFuture.reject(data.error);
+            decryptFuture.reject(error);
             break;
           }
 
           const encryptFuture = this.encryptDataRequests.get(data.uuid);
           if (encryptFuture?.reject) {
-            encryptFuture.reject(data.error);
+            encryptFuture.reject(error);
             break;
           }
         }
-        this.log.error(data.error.message);
-        this.emit(EncryptionEvent.EncryptionError, data.error, data.participantIdentity);
+        this.log.error(error.message);
+        this.emit(EncryptionEvent.EncryptionError, error, data.participantIdentity);
         break;
+      }
       case 'initAck':
         if (data.enabled) {
           this.keyProvider.getKeys().forEach((keyInfo) => {
@@ -293,21 +333,15 @@ export class E2EEManager
         break;
 
       case 'enable':
-        if (data.enabled) {
-          this.keyProvider.getKeys().forEach((keyInfo) => {
-            this.postKey(keyInfo, false);
-          });
-        }
-        if (
-          this.encryptionEnabled !== data.enabled &&
-          data.participantIdentity === this.room?.localParticipant.identity
-        ) {
-          this.emit(
-            EncryptionEvent.ParticipantEncryptionStatusChanged,
-            data.enabled,
-            this.room!.localParticipant,
-          );
-          this.encryptionEnabled = data.enabled;
+        if (data.local) {
+          if (this.encryptionEnabled !== data.enabled) {
+            this.emit(
+              EncryptionEvent.ParticipantEncryptionStatusChanged,
+              data.enabled,
+              this.room!.localParticipant,
+            );
+            this.encryptionEnabled = data.enabled;
+          }
         } else if (data.participantIdentity) {
           const participant = this.room?.getParticipantByIdentity(data.participantIdentity);
           if (!participant) {
@@ -315,7 +349,7 @@ export class E2EEManager
               `couldn't set encryption status, participant not found${data.participantIdentity}`,
             );
           }
-          this.emit(EncryptionEvent.ParticipantEncryptionStatusChanged, data.enabled, participant);
+          this.reportEncryptionStatus(participant);
         }
         break;
       case 'ratchetKey':
@@ -382,6 +416,55 @@ export class E2EEManager
     }
   }
 
+  /** Emits `ParticipantEncryptionStatusChanged` if `participant.isEncrypted` changed. */
+  private reportEncryptionStatus(participant: Participant) {
+    const encrypted = participant.isEncrypted;
+    if (this.reportedEncryption.get(participant) === encrypted) {
+      return;
+    }
+    this.reportedEncryption.set(participant, encrypted);
+    this.emit(EncryptionEvent.ParticipantEncryptionStatusChanged, encrypted, participant);
+  }
+
+  /**
+   * A participant update can change the encryption of a publication. Tell the worker for each
+   * subscribed track, so it decrypts exactly the tracks the SDK reports as encrypted, and report
+   * the participant's new state.
+   * @internal
+   */
+  handleParticipantUpdates(infos: ParticipantInfo[]) {
+    for (const info of infos) {
+      const participant = this.room?.remoteParticipants.get(info.identity);
+      if (!participant) {
+        continue;
+      }
+      for (const pub of participant.trackPublications.values()) {
+        const track = pub.track;
+        // A reused receiver keeps the previous track's id until its `TrackSubscribed`, which a
+        // resume can delay, runs `handleReceiver`. That call also sends the current state.
+        if (
+          track?.receiver &&
+          E2EE_TRACK_ID in track.receiver &&
+          track.receiver[E2EE_TRACK_ID] === track.mediaStreamID
+        ) {
+          this.postSetEncrypted(participant.identity, track.mediaStreamID, pub.isEncrypted);
+        }
+      }
+      // the first report comes from the `enable` round trip, which keeps its timing
+      if (this.reportedEncryption.has(participant)) {
+        this.reportEncryptionStatus(participant);
+      }
+    }
+  }
+
+  private postSetEncrypted(participantIdentity: string, trackId: string, encrypted: boolean) {
+    const msg: SetEncryptedMessage = {
+      kind: 'setEncrypted',
+      data: { participantIdentity, trackId, encrypted },
+    };
+    this.worker.postMessage(msg);
+  }
+
   public setupEngine(engine: RTCEngine) {
     engine.on(EngineEvent.RTPVideoMapUpdate, (rtpMap) => {
       this.postRTPMap(rtpMap);
@@ -413,20 +496,33 @@ export class E2EEManager
         this.worker?.postMessage(msg);
       })
       .on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
-        this.setupE2EEReceiver(track, participant.identity, pub.trackInfo);
+        this.setupE2EEReceiver(track, participant.identity, pub.trackInfo).catch((e) => {
+          const error = new CryptorError(
+            `failed to set up decryption for track ${pub.trackSid}: ${e}`,
+            CryptorErrorReason.InternalError,
+            participant.identity,
+          );
+          this.log.error(error.message);
+          if (pub.track === track) {
+            track.stop();
+            pub.setTrack(undefined);
+            pub.setSubscribed(false);
+          }
+          this.emit(EncryptionEvent.EncryptionError, error, participant.identity);
+        });
       })
       .on(RoomEvent.SignalConnected, () => {
         if (!this.room) {
           throw new TypeError(`expected room to be present on signal connect`);
         }
         const latestKeyIndex = keyProvider.getLatestManuallySetKeyIndex();
-        keyProvider.getKeys().forEach((keyInfo) => {
-          this.postKey(keyInfo, latestKeyIndex === (keyInfo.keyIndex ?? 0));
-        });
-        this.setParticipantCryptorEnabled(
-          this.room.localParticipant.isE2EEEnabled,
-          this.room.localParticipant.identity,
-        );
+        keyProvider
+          .getKeys()
+          .filter((keyInfo) => !this.keysPostedToWorker.has(keyInfo))
+          .forEach((keyInfo) => {
+            this.postKey(keyInfo, latestKeyIndex === (keyInfo.keyIndex ?? 0));
+          });
+        this.setLocalParticipantCryptorEnabled(this.room.localParticipant.isE2EEEnabled);
       });
 
     room.localParticipant.on(ParticipantEvent.LocalSenderCreated, async (sender, track) => {
@@ -445,6 +541,7 @@ export class E2EEManager
           codec: mimeTypeToVideoCodecString(publication.trackInfo!.codecs[0].mimeType),
           participantIdentity: this.room!.localParticipant.identity,
           hasPacketTrailer: false,
+          operation: 'encode',
         },
       };
 
@@ -464,7 +561,7 @@ export class E2EEManager
     if (!this.worker) {
       throw Error('could not encrypt data, worker is missing');
     }
-    const uuid = crypto.randomUUID();
+    const uuid = randomUUID();
     const msg: EncryptDataRequestMessage = {
       kind: 'encryptDataRequest',
       data: {
@@ -491,7 +588,7 @@ export class E2EEManager
     if (!this.worker) {
       throw Error('could not handle encrypted data, worker is missing');
     }
-    const uuid = crypto.randomUUID();
+    const uuid = randomUUID();
     const msg: DecryptDataRequestMessage = {
       kind: 'decryptDataRequest',
       data: {
@@ -525,10 +622,11 @@ export class E2EEManager
     this.worker.postMessage(msg);
   }
 
-  private postKey({ key, participantIdentity, keyIndex }: KeyInfo, updateCurrentKeyIndex: boolean) {
+  private postKey(keyInfo: KeyInfo, updateCurrentKeyIndex: boolean) {
     if (!this.worker) {
       throw Error('could not set key, worker is missing');
     }
+    const { key, participantIdentity, keyIndex } = keyInfo;
     const msg: SetKeyMessage = {
       kind: 'setKey',
       data: {
@@ -540,15 +638,17 @@ export class E2EEManager
       },
     };
     this.worker.postMessage(msg);
+    this.keysPostedToWorker.add(keyInfo);
   }
 
-  private postEnable(enabled: boolean, participantIdentity: string) {
+  private postEnable(enabled: boolean, participantIdentity: string, local = false) {
     if (this.worker) {
       const enableMsg: EnableMessage = {
         kind: 'enable',
         data: {
           enabled,
           participantIdentity,
+          local,
         },
       };
       this.worker.postMessage(enableMsg);
@@ -603,29 +703,26 @@ export class E2EEManager
       });
       return;
     }
-    this.setParticipantCryptorEnabled(
-      pub.trackInfo.encryption !== Encryption_Type.NONE,
-      participantIdentity,
-    );
+    this.postEnable(pub.trackInfo.encryption !== Encryption_Type.NONE, participantIdentity);
   }
 
-  private setupE2EEReceiver(track: RemoteTrack, remoteId: string, trackInfo?: TrackInfo) {
+  private async setupE2EEReceiver(track: RemoteTrack, remoteId: string, trackInfo?: TrackInfo) {
     if (!track.receiver) {
       return;
     }
-    if (!trackInfo?.mimeType || trackInfo.mimeType === '') {
-      throw new TypeError('MimeType missing from trackInfo, cannot set up E2EE cryptor');
-    }
-    const hasPacketTrailer =
-      track.kind === 'video' &&
-      !!trackInfo.packetTrailerFeatures &&
-      trackInfo.packetTrailerFeatures.length > 0;
-    this.handleReceiver(
+    // without a codec, the worker falls back to detecting it from the frames
+    const codec =
+      track.kind === 'video' && trackInfo?.mimeType.includes('/')
+        ? mimeTypeToVideoCodecString(trackInfo.mimeType)
+        : undefined;
+    const hasPacketTrailer = track.kind === 'video' && !!trackInfo?.packetTrailerFeatures?.length;
+    return this.handleReceiver(
       track.receiver,
       track.mediaStreamID,
       remoteId,
-      track.kind === 'video' ? mimeTypeToVideoCodecString(trackInfo.mimeType) : undefined,
+      codec,
       hasPacketTrailer,
+      trackInfo?.encryption !== Encryption_Type.NONE,
     );
   }
 
@@ -657,6 +754,7 @@ export class E2EEManager
     participantIdentity: string,
     codec: VideoCodec | undefined,
     hasPacketTrailer: boolean,
+    encrypted: boolean,
   ) {
     if (!this.worker) {
       return;
@@ -669,8 +767,12 @@ export class E2EEManager
         trackId,
         codec,
         hasPacketTrailer,
+        encrypted,
       };
       receiver.transform = new RTCRtpScriptTransform(this.worker, options);
+      // The transform event and later `setEncrypted` messages reach the worker in no fixed
+      // order. This message makes sure that the worker ends with the current state.
+      this.postSetEncrypted(participantIdentity, trackId, encrypted);
     } else {
       if (E2EE_FLAG in receiver && E2EE_TRACK_ID in receiver) {
         // The transceiver is being reused for a new track. We cannot set up a new
@@ -687,6 +789,7 @@ export class E2EEManager
             codec,
             participantIdentity,
             hasPacketTrailer,
+            encrypted,
           },
         };
         this.worker.postMessage(msg);
@@ -718,6 +821,7 @@ export class E2EEManager
           codec,
           participantIdentity: participantIdentity,
           hasPacketTrailer,
+          encrypted,
         },
       };
       this.worker.postMessage(msg, [readable, writable]);

@@ -6,14 +6,20 @@ import {
   UserPacket,
 } from '@livekit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SignalConnectionState, type SignalOptions } from '../api/SignalClient';
+import { SignalClientEvent, SignalConnectionState, type SignalOptions } from '../api/SignalClient';
 import type { DataPacketBuffer } from '../utils/dataPacketBuffer';
 import DefaultReconnectPolicy from './DefaultReconnectPolicy';
+import PCTransport from './PCTransport';
 import { PCTransportState } from './PCTransportManager';
 import RTCEngine, { DataChannelKind } from './RTCEngine';
 import type { ReconnectContext, ReconnectPolicy } from './ReconnectPolicy';
 import { roomOptionDefaults } from './defaults';
-import { ConnectionError, PublishDataError, UnexpectedConnectionState } from './errors';
+import {
+  ConnectionError,
+  ConnectionErrorReason,
+  PublishDataError,
+  UnexpectedConnectionState,
+} from './errors';
 import { EngineEvent } from './events';
 import CriticalTimers from './timers';
 import { Future } from './utils';
@@ -568,6 +574,40 @@ describe('RTCEngine', () => {
 
       internals.dataChannels.lossy.stopThresholdTuning();
     });
+
+    it.each([
+      ['publisher-only', 18, true],
+      ['publisher-only', 17, false],
+      ['publisher-only', undefined, false],
+      ['subscriber-primary', 18, false],
+    ])(
+      'mode %s with server protocol %s creates negotiated channels: %s',
+      (mode, protocol, expected) => {
+        const engine = new RTCEngine(roomOptionDefaults);
+        const pcManager = {
+          mode,
+          createPublisherDataChannel: vi.fn((label: string) =>
+            Object.assign(new FakeDataChannel(), { label }),
+          ),
+        };
+        Object.assign(engine as unknown as Record<string, unknown>, {
+          pcManager,
+          latestJoinResponse: { serverInfo: protocol === undefined ? undefined : { protocol } },
+        });
+        const internals = engine as unknown as {
+          createDataChannels: () => void;
+          dataChannels: {
+            publisherChannelsNegotiated: boolean;
+            lossy: { stopThresholdTuning: () => void };
+          };
+        };
+
+        internals.createDataChannels();
+
+        expect(internals.dataChannels.publisherChannelsNegotiated).toBe(expected);
+        internals.dataChannels.lossy.stopThresholdTuning();
+      },
+    );
   });
 
   describe('handleDataChannelClose', () => {
@@ -849,6 +889,31 @@ describe('RTCEngine', () => {
         await engine.close();
       }
     });
+
+    it('aborts a region attempt when the next attempt begins or the engine closes', async () => {
+      const { engine, internals } = primeEngine();
+      vi.spyOn(engine.client, 'currentState', 'get').mockReturnValue(
+        SignalConnectionState.CONNECTED,
+      );
+      vi.spyOn(engine.client, 'sendLeave').mockResolvedValue();
+      vi.spyOn(internals, 'waitForPCReconnected').mockRejectedValueOnce(new Error('pc failed'));
+      engine.setRegionStrategy({
+        getNextUrl: vi.fn().mockResolvedValueOnce('wss://another-region.livekit.io'),
+        resetAttempts: () => {},
+      });
+      const attempts: AbortSignal[] = [];
+      engine.on(EngineEvent.SignalRestarted, (_joinResponse, attempt) => attempts.push(attempt));
+
+      await internals.attemptReconnect();
+      expect(attempts.map((attempt) => attempt.aborted)).toEqual([true, false]);
+
+      engine.fullReconnectOnNext = true;
+      await internals.attemptReconnect();
+      expect(attempts.map((attempt) => attempt.aborted)).toEqual([true, true, false]);
+
+      await engine.close();
+      expect(attempts[2].aborted).toBe(true);
+    });
   });
 
   describe('reconnect requested mid-attempt', () => {
@@ -860,7 +925,7 @@ describe('RTCEngine', () => {
       attemptingReconnect: boolean;
       clientConfiguration: unknown;
       pcManager: unknown;
-      resumeConnection: (reason?: number) => Promise<void>;
+      resumeConnection: (abortSignal: AbortSignal, reason?: number) => Promise<void>;
       restartConnection: (abortSignal: AbortSignal, regionUrl?: string) => Promise<void>;
       clearPendingReconnect: () => void;
       handleDisconnect: (connection: string, reason?: number) => void;
@@ -957,6 +1022,184 @@ describe('RTCEngine', () => {
 
       // exactly one dispatch (from the catch), not a second one from the finally
       expect(handleDisconnect).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('waitForPCInitialConnection across a full reconnect', () => {
+    // A full reconnect during the initial join (e.g. the server moving a client off dead UDP)
+    // closes the transports the initial wait polls; they never connect, so only abort or timeout end it.
+    function primeEngine() {
+      const engine = new RTCEngine(roomOptionDefaults);
+      const ensurePCTransportConnection = (abortController?: AbortController, timeout?: number) =>
+        new Promise<void>((_, reject) => {
+          setTimeout(
+            () => reject(ConnectionError.internal('could not establish pc connection')),
+            timeout,
+          );
+          abortController?.signal.addEventListener('abort', () =>
+            reject(ConnectionError.cancelled('room connection has been cancelled')),
+          );
+        });
+      (engine as unknown as { pcManager: unknown }).pcManager = { ensurePCTransportConnection };
+      return engine;
+    }
+
+    // Original transports that only connect when the test says so, and enforce no timeout or abort.
+    function primeEngineWithConnectableTransports() {
+      const engine = new RTCEngine(roomOptionDefaults);
+      let connect!: () => void;
+      (engine as unknown as { pcManager: unknown }).pcManager = {
+        ensurePCTransportConnection: () =>
+          new Promise<void>((resolve) => {
+            connect = resolve;
+          }),
+      };
+      return { engine, connectOriginalTransports: () => connect() };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('resolves when the full reconnect succeeds', async () => {
+      const engine = primeEngine();
+      const wait = engine.waitForPCInitialConnection(15_000, new AbortController());
+
+      engine.emit(EngineEvent.Restarting);
+      engine.emit(EngineEvent.Restarted);
+
+      await expect(wait).resolves.toBeUndefined();
+    });
+
+    it('rejects when the engine gives up or closes during the full reconnect', async () => {
+      const engine = primeEngine();
+      const wait = engine.waitForPCInitialConnection(15_000);
+
+      engine.emit(EngineEvent.Restarting);
+      engine.emit(EngineEvent.Closing);
+
+      await expect(wait).rejects.toMatchObject({ reason: ConnectionErrorReason.InternalError });
+    });
+
+    it('follows the full reconnect when the original transports connect after it began', async () => {
+      const { engine, connectOriginalTransports } = primeEngineWithConnectableTransports();
+      const wait = engine.waitForPCInitialConnection(15_000);
+      const failed = expect(wait).rejects.toMatchObject({
+        reason: ConnectionErrorReason.InternalError,
+      });
+
+      engine.emit(EngineEvent.Restarting);
+      connectOriginalTransports();
+      await vi.advanceTimersByTimeAsync(0);
+      engine.emit(EngineEvent.Closing);
+
+      await failed;
+    });
+
+    it('rejects when the timeout runs out after the original transports connected', async () => {
+      const { engine, connectOriginalTransports } = primeEngineWithConnectableTransports();
+      const wait = engine.waitForPCInitialConnection(15_000);
+      const timedOut = expect(wait).rejects.toMatchObject({
+        reason: ConnectionErrorReason.InternalError,
+      });
+
+      engine.emit(EngineEvent.Restarting);
+      connectOriginalTransports();
+      await vi.advanceTimersByTimeAsync(15_000);
+
+      await timedOut;
+    });
+
+    it('rejects as cancelled when aborted after the original transports connected', async () => {
+      const { engine, connectOriginalTransports } = primeEngineWithConnectableTransports();
+      const abortController = new AbortController();
+      const wait = engine.waitForPCInitialConnection(15_000, abortController);
+      const cancelled = expect(wait).rejects.toMatchObject({
+        reason: ConnectionErrorReason.Cancelled,
+      });
+
+      engine.emit(EngineEvent.Restarting);
+      connectOriginalTransports();
+      await vi.advanceTimersByTimeAsync(0);
+      abortController.abort();
+
+      await cancelled;
+    });
+
+    it('rejects when the timeout runs out during the full reconnect', async () => {
+      const engine = primeEngine();
+      const wait = engine.waitForPCInitialConnection(15_000);
+      const timedOut = expect(wait).rejects.toMatchObject({
+        reason: ConnectionErrorReason.InternalError,
+      });
+
+      engine.emit(EngineEvent.Restarting);
+      await vi.advanceTimersByTimeAsync(15_000);
+
+      await timedOut;
+    });
+
+    it('rejects as cancelled when the attempt is aborted during the full reconnect', async () => {
+      const engine = primeEngine();
+      const abortController = new AbortController();
+      const wait = engine.waitForPCInitialConnection(15_000, abortController);
+
+      engine.emit(EngineEvent.Restarting);
+      abortController.abort();
+
+      await expect(wait).rejects.toMatchObject({ reason: ConnectionErrorReason.Cancelled });
+    });
+
+    it('rejects as cancelled when the attempt was aborted before the full reconnect', async () => {
+      const engine = primeEngine();
+      const abortController = new AbortController();
+      const wait = engine.waitForPCInitialConnection(15_000, abortController);
+
+      abortController.abort();
+      engine.emit(EngineEvent.Restarting);
+      engine.emit(EngineEvent.Restarted);
+
+      await expect(wait).rejects.toMatchObject({ reason: ConnectionErrorReason.Cancelled });
+    });
+  });
+
+  describe('pendingReconnect across retries (#2183)', () => {
+    interface RetryInternals {
+      _isClosed: boolean;
+      restartConnection: (abortSignal: AbortSignal, regionUrl?: string) => Promise<void>;
+      handleDisconnect: (connection: string, reason?: number) => void;
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('keeps pendingReconnect set while a retry is scheduled after a failed attempt', async () => {
+      vi.useFakeTimers();
+      const engine = new RTCEngine({
+        ...roomOptionDefaults,
+        reconnectPolicy: { nextRetryDelayInMs: () => 1_000 },
+      });
+      const internals = engine as unknown as RetryInternals;
+      internals._isClosed = false;
+      engine.fullReconnectOnNext = true;
+      internals.restartConnection = vi.fn(async () => {
+        throw new Error('restart failed');
+      });
+
+      internals.handleDisconnect('test');
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(internals.restartConnection).toHaveBeenCalledTimes(1);
+      // the retry is scheduled but hasn't fired yet
+      expect(engine.pendingReconnect).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(internals.restartConnection).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -1068,6 +1311,104 @@ describe('RTCEngine', () => {
       expect(internals.lostQualityTimeout).toBeUndefined();
       vi.advanceTimersByTime(LOST_TIMEOUT_MS);
       expect(handleDisconnect).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('configure', () => {
+    class StubPC {
+      onicecandidate = null;
+
+      onicecandidateerror = null;
+
+      oniceconnectionstatechange = null;
+
+      onsignalingstatechange = null;
+
+      onconnectionstatechange = null;
+
+      ondatachannel = null;
+
+      ontrack = null;
+
+      iceConnectionState = 'new';
+
+      signalingState = 'stable';
+
+      connectionState = 'new';
+
+      getTransceivers() {
+        return [];
+      }
+
+      getSenders() {
+        return [];
+      }
+
+      close() {}
+
+      setConfiguration() {}
+    }
+
+    let originalRTCPeerConnection: unknown;
+
+    beforeEach(() => {
+      originalRTCPeerConnection = (globalThis as unknown as { RTCPeerConnection?: unknown })
+        .RTCPeerConnection;
+      (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection = StubPC;
+    });
+
+    afterEach(() => {
+      (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection =
+        originalRTCPeerConnection;
+    });
+
+    function configure(engine: RTCEngine, joinResponse?: JoinResponse) {
+      return (
+        engine as unknown as {
+          configure: (
+            joinResponse?: JoinResponse,
+            useSinglePeerConnection?: boolean,
+          ) => Promise<void>;
+        }
+      ).configure(joinResponse, true);
+    }
+
+    it.each([
+      ['with a join response', new JoinResponse()],
+      ['without a join response', undefined],
+    ])('passes peerConnectionTimeout to the transport manager %s', async (_label, joinResponse) => {
+      const engine = new RTCEngine(roomOptionDefaults);
+      engine.peerConnectionTimeout = 42_000;
+
+      await configure(engine, joinResponse);
+
+      expect(engine.pcManager?.peerConnectionTimeout).toBe(42_000);
+    });
+
+    it('times out pcManager.negotiate() after the configured peerConnectionTimeout', async () => {
+      vi.useFakeTimers();
+      try {
+        const engine = new RTCEngine(roomOptionDefaults);
+        engine.peerConnectionTimeout = 40_000;
+
+        await configure(engine, new JoinResponse());
+        const pcManager = engine.pcManager!;
+        // A publisher that never produces an answer, so only the deadline can settle the call.
+        vi.spyOn(pcManager.publisher, 'negotiate').mockImplementation(() => {});
+
+        let settled: Error | undefined;
+        pcManager.negotiate(new AbortController()).catch((e: Error) => {
+          settled = e;
+        });
+
+        await vi.advanceTimersByTimeAsync(39_999);
+        expect(settled).toBeUndefined();
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled?.message).toBe('negotiation timed out');
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -1224,5 +1565,207 @@ describe('RTCEngine', () => {
       vi.spyOn(Math, 'random').mockReturnValue(0.5);
       expect(scheduledDelay((context) => defaultPolicy.nextRetryDelayInMs(context))).toBe(250);
     });
+  });
+
+  describe('pendingReconnect (#2183)', () => {
+    // Room buffers events while a reconnect is pending, so the flag must drop as soon as the
+    // scheduled attempt starts and whenever the timer is cancelled.
+    interface PendingInternals {
+      _isClosed: boolean;
+      handleDisconnect: (connection: string, reason?: number) => void;
+      attemptReconnect: (reason?: number) => Promise<void>;
+      clearReconnectTimeout: () => void;
+    }
+
+    function primeEngine() {
+      const engine = new RTCEngine({
+        ...roomOptionDefaults,
+        reconnectPolicy: { nextRetryDelayInMs: () => 100 },
+      });
+      const internals = engine as unknown as PendingInternals;
+      internals._isClosed = false;
+      const attempts: Array<Future<void, Error>> = [];
+      internals.attemptReconnect = vi.fn(() => {
+        const attempt = new Future<void, Error>();
+        attempts.push(attempt);
+        return attempt.promise;
+      });
+      return { engine, internals, attempts };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('is cleared once the scheduled attempt starts', () => {
+      const { engine, internals } = primeEngine();
+      internals.handleDisconnect('signal');
+      expect(engine.pendingReconnect).toBe(true);
+
+      vi.advanceTimersByTime(100);
+
+      expect(internals.attemptReconnect).toHaveBeenCalledTimes(1);
+      expect(engine.pendingReconnect).toBe(false);
+    });
+
+    it('is cleared when the scheduled attempt is cancelled', () => {
+      // e.g. handleBrowserOnLine cancels the timer and reconnects right away
+      const { engine, internals } = primeEngine();
+      internals.handleDisconnect('signal');
+
+      internals.clearReconnectTimeout();
+
+      expect(engine.pendingReconnect).toBe(false);
+    });
+
+    it('keeps a retry scheduled while the previous attempt settles', async () => {
+      const { engine, internals, attempts } = primeEngine();
+      internals.handleDisconnect('signal');
+      vi.advanceTimersByTime(100);
+
+      // the attempt fails and schedules a retry before its promise settles
+      internals.handleDisconnect('signal');
+      attempts[0].resolve?.();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(engine.pendingReconnect).toBe(true);
+    });
+  });
+
+  describe('publisher answer mid mapping', () => {
+    function primeEngine() {
+      const engine = new RTCEngine(roomOptionDefaults);
+      const publisher = { latestOfferId: 0, isStaleAnswer: PCTransport.prototype.isStaleAnswer };
+      const setPublisherAnswer = vi.fn().mockResolvedValue(undefined);
+      const internals = engine as unknown as {
+        pcManager: unknown;
+        setupSignalClientCallbacks: () => void;
+      };
+      internals.pcManager = {
+        mode: 'publisher-only',
+        publisher,
+        setPublisherAnswer,
+        getTransceiverForReceiver: (receiver: { mid: string }) => ({ mid: receiver.mid }),
+      };
+      internals.setupSignalClientCallbacks();
+      const trackIdFor = (mid: string) =>
+        engine.getTrackIdForReceiver({ mid } as unknown as RTCRtpReceiver);
+      return { engine, publisher, setPublisherAnswer, trackIdFor };
+    }
+
+    const answer: RTCSessionDescriptionInit = { type: 'answer', sdp: 'v=0' };
+
+    it('installs the mapping of the answer to the latest offer', async () => {
+      const { engine, publisher, setPublisherAnswer, trackIdFor } = primeEngine();
+      publisher.latestOfferId = 2;
+
+      engine.client.emit(SignalClientEvent.Answer, answer, 2, { '0': 'TR_audio', '1': 'TR_video' });
+
+      expect(setPublisherAnswer).toHaveBeenCalledWith(answer, 2);
+      expect(trackIdFor('1')).toBe('TR_video');
+    });
+
+    it('keeps the current mapping when an answer to an older offer arrives', async () => {
+      const { engine, publisher, trackIdFor } = primeEngine();
+      publisher.latestOfferId = 2;
+      engine.client.emit(SignalClientEvent.Answer, answer, 2, { '0': 'TR_audio', '1': 'TR_video' });
+
+      engine.client.emit(SignalClientEvent.Answer, answer, 1, { '0': 'TR_audio' });
+
+      expect(trackIdFor('0')).toBe('TR_audio');
+      expect(trackIdFor('1')).toBe('TR_video');
+    });
+
+    it('does not apply an answer to an older offer at all', async () => {
+      const { engine, publisher, setPublisherAnswer } = primeEngine();
+      publisher.latestOfferId = 2;
+      const refresh = vi.fn();
+      engine.on(EngineEvent.RequestSubscribedCodecRefresh, refresh);
+
+      engine.client.emit(SignalClientEvent.Answer, answer, 1, { '0': 'TR_audio' });
+
+      expect(setPublisherAnswer).not.toHaveBeenCalled();
+      expect(refresh).not.toHaveBeenCalled();
+    });
+
+    it('keeps the current mapping when the current answer carries an empty one', async () => {
+      const { engine, publisher, setPublisherAnswer, trackIdFor } = primeEngine();
+      publisher.latestOfferId = 2;
+      engine.client.emit(SignalClientEvent.Answer, answer, 2, { '0': 'TR_audio', '1': 'TR_video' });
+
+      publisher.latestOfferId = 3;
+      engine.client.emit(SignalClientEvent.Answer, answer, 3, {});
+
+      expect(setPublisherAnswer).toHaveBeenLastCalledWith(answer, 3);
+      expect(trackIdFor('1')).toBe('TR_video');
+    });
+  });
+});
+
+describe('RTCEngine.resumeConnection', () => {
+  it('does not reconnect the signal client when the engine closed during the ICE snapshot', async () => {
+    const engine = new RTCEngine(roomOptionDefaults);
+    let releaseStats!: () => void;
+    const stats = new Promise<Record<string, never>>((resolve) => {
+      releaseStats = () => resolve({});
+    });
+    const reconnect = vi.fn();
+    const internals = engine as unknown as {
+      url: string;
+      token: string;
+      pcManager: unknown;
+      client: unknown;
+      setupSignalClientCallbacks: () => void;
+      resumeConnection: (abortSignal: AbortSignal) => Promise<void>;
+    };
+    internals.url = 'ws://localhost';
+    internals.token = 'token';
+    internals.pcManager = { getIceSessions: () => stats };
+    internals.client = { reconnect };
+    internals.setupSignalClientCallbacks = () => {};
+    const abort = new AbortController();
+
+    const resume = internals.resumeConnection(abort.signal);
+    // the user leaves while the browser is still collecting the stats
+    abort.abort();
+    releaseStats();
+
+    await expect(resume).resolves.toBeUndefined();
+    expect(reconnect).not.toHaveBeenCalled();
+  });
+});
+
+describe('RTCEngine.waitForPCReconnected', () => {
+  function primeEngine() {
+    const engine = new RTCEngine(roomOptionDefaults);
+    const pcManager = {
+      waitForIceRestart: vi.fn().mockResolvedValue({ publisher: 'new-pair' }),
+      ensurePCTransportConnection: vi.fn().mockResolvedValue(undefined),
+    };
+    const internals = engine as unknown as {
+      pcManager: unknown;
+      waitForPCReconnected: (sessionsBeforeRestart?: unknown) => Promise<void>;
+    };
+    internals.pcManager = pcManager;
+    return { internals, pcManager };
+  }
+
+  it('skips the ICE restart evidence wait on a full reconnect', async () => {
+    const { internals, pcManager } = primeEngine();
+    await internals.waitForPCReconnected();
+    expect(pcManager.waitForIceRestart).not.toHaveBeenCalled();
+    expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for ICE restart evidence on a resume, then for the transports', async () => {
+    const { internals, pcManager } = primeEngine();
+    const sessions = { publisher: { localUfrag: 'a' }, subscriber: {} };
+    await internals.waitForPCReconnected(sessions);
+    expect(pcManager.waitForIceRestart).toHaveBeenCalledWith(sessions, 3000);
+    expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
   });
 });

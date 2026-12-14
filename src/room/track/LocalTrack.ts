@@ -1,16 +1,16 @@
 import { Mutex } from '@livekit/mutex';
-import { getBrowser } from '../../utils/browserParser';
 import DeviceManager from '../DeviceManager';
 import { debounce } from '../debounce';
 import { DeviceUnsupportedError, TrackInvalidError } from '../errors';
 import { TrackEvent } from '../events';
 import type { LoggerOptions } from '../types';
 import {
-  compareVersions,
   isAppleMobile,
+  isChromiumBased,
   isMobile,
   markDeviceAcquisitionFailure,
   sleep,
+  supportsPauseUpstream,
   unwrapConstraint,
 } from '../utils';
 import { Track, attachToElement, detachTrack } from './Track';
@@ -63,11 +63,18 @@ export default abstract class LocalTrack<
 
   protected processorElement?: HTMLMediaElement;
 
-  protected processor?: TrackProcessor<TrackKind, any>;
+  protected processor?: TrackProcessor<TrackKind, any> | undefined;
 
   protected audioContext?: AudioContext;
 
   protected manuallyStopped: boolean = false;
+
+  /**
+   * Counts the calls to `stop()`. `stop()` doesn't wait for the trackChangeLock, so an operation
+   * that holds the lock compares this after each await to find out that the track stopped.
+   * `manuallyStopped` can't tell it, because a queued restart resets it.
+   */
+  protected stopCount = 0;
 
   protected localTrackRecorder: LocalTrackRecorder<typeof this> | undefined;
 
@@ -188,7 +195,6 @@ export default abstract class LocalTrack<
       // touch MediaStreamTrack.enabled
       newTrack.addEventListener('mute', this.handleTrackMuteEvent);
       newTrack.addEventListener('unmute', this.handleTrackUnmuteEvent);
-      this._constraints = newTrack.getConstraints();
     }
     let processedTrack: MediaStreamTrack | undefined;
     if (this.processor && newTrack) {
@@ -202,7 +208,9 @@ export default abstract class LocalTrack<
         // ensure the processorElement itself stays muted
         this.processorElement.muted = true;
       }
-      await this.processor.restart({
+      const processor = this.processor;
+      const stops = this.stopCount;
+      await processor.restart({
         track: newTrack,
         kind: this.kind,
         element: this.processorElement,
@@ -211,7 +219,10 @@ export default abstract class LocalTrack<
         audioContext: this.audioContext,
         localTrack: this,
       });
-      processedTrack = this.processor.processedTrack;
+      if (this.stopCount !== stops) {
+        throw new TrackInvalidError('track was stopped while its processor was restarting');
+      }
+      processedTrack = processor.processedTrack;
     }
     if (this.sender && this.sender.transport?.state !== 'closed') {
       await this.sender.replaceTrack(processedTrack ?? newTrack);
@@ -252,15 +263,22 @@ export default abstract class LocalTrack<
 
     const started = Date.now();
 
-    if (isAppleMobile()) {
-      // iOS and iPadOS keep reporting the camera's sensor frame from getSettings() until the
-      // camera has delivered its first picture, so a portrait capture initially reads as
-      // landscape. Wait for that first frame instead of guessing at a delay.
-      // Gated to the Apple capture pipeline rather than run everywhere: elsewhere getSettings() is
-      // already right and the first frame can be hundreds of milliseconds out (measured ~500ms on
-      // macOS Safari), which would be pure added publish latency.
-      // https://github.com/livekit/client-sdk-js/issues/2099
-      // https://github.com/livekit/client-sdk-js/issues/2107
+    if (isAppleMobile() || (isChromiumBased() && this.source === Track.Source.ScreenShare)) {
+      // In a few cases, wait for the first video frame:
+      //
+      // - iOS and iPadOS keep reporting the camera's sensor frame from getSettings() until the
+      //   camera has delivered its first picture, so a portrait capture initially reads as
+      //   landscape. Wait for that first frame instead of guessing at a delay.
+      //   https://github.com/livekit/client-sdk-js/issues/2099
+      //   https://github.com/livekit/client-sdk-js/issues/2107
+      //
+      // - Chrome reports the resolution a screen share asked for (1920x1080 for a 1536x664 tab), which
+      //   would announce simulcast layers at sizes they never have.
+      //   https://github.com/livekit/client-sdk-js/pull/2217
+      //
+      // Outside of these limited cases, getSettings() is already right and the first frame can
+      // be hundreds of milliseconds out (measured ~500ms on macOS Safari), which would be pure
+      // added publish latency.
       await waitForFirstVideoFrame(this._mediaStreamTrack, timeout, this.attachedElements);
     }
 
@@ -353,6 +371,7 @@ export default abstract class LocalTrack<
       this.providedByUser = userProvidedTrack ?? true;
 
       this.log.debug('replace MediaStreamTrack', this.logContext);
+      this._constraints = track.getConstraints();
       await this.setMediaStreamTrack(track);
       // this must be synced *after* setting mediaStreamTrack above, since it relies
       // on the previous state in order to cleanup
@@ -512,6 +531,7 @@ export default abstract class LocalTrack<
 
   stop() {
     this.manuallyStopped = true;
+    this.stopCount += 1;
     super.stop();
 
     this._mediaStreamTrack.removeEventListener('ended', this.handleEnded);
@@ -544,9 +564,7 @@ export default abstract class LocalTrack<
 
       this._isUpstreamPaused = true;
       this.emit(TrackEvent.UpstreamPaused, this);
-      const browser = getBrowser();
-      if (browser?.name === 'Safari' && compareVersions(browser.version, '12.0') < 0) {
-        // https://bugs.webkit.org/show_bug.cgi?id=184911
+      if (!supportsPauseUpstream()) {
         throw new DeviceUnsupportedError('pauseUpstream is not supported on Safari < 12.');
       }
       if (this.sender.transport?.state !== 'closed') {
@@ -608,6 +626,7 @@ export default abstract class LocalTrack<
    */
   async setProcessor(processor: TrackProcessor<TrackKind>, showProcessedStreamLocally = true) {
     const unlock = await this.trackChangeLock.lock();
+    const stops = this.stopCount;
     try {
       this.log.debug('setting up processor', this.logContext);
 
@@ -625,6 +644,10 @@ export default abstract class LocalTrack<
 
       if (this.processor) {
         await this.internalStopProcessor();
+      }
+      if (this.stopCount !== stops) {
+        await this.destroyUnusedProcessor(processor);
+        throw new TrackInvalidError('track was stopped while its processor was being set');
       }
       if (this.kind === 'unknown') {
         throw TypeError('cannot set processor on track of unknown kind');
@@ -660,12 +683,23 @@ export default abstract class LocalTrack<
           }
         }
         await this.sender?.replaceTrack(this.processor.processedTrack);
+        // the stop destroyed the processor
+        if (this.stopCount !== stops) {
+          throw new TrackInvalidError('track was stopped while its processor was being set');
+        }
       }
       this.emit(TrackEvent.TrackProcessorUpdate, this.processor);
     } finally {
       unlock();
     }
     await this.onSenderTrackSwapped();
+  }
+
+  /** Destroys a processor that never became the track's processor */
+  protected async destroyUnusedProcessor(processor: TrackProcessor<TrackKind, any>) {
+    await processor.destroy().catch((error) => {
+      this.log.error('failed to destroy processor', { ...this.logContext, error });
+    });
   }
 
   /**

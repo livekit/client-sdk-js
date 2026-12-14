@@ -4,44 +4,45 @@ import {
   AudioTrackFeature,
   ClientInfo,
   ClientInfo_Capability,
-  ConnectionQualityUpdate,
+  ClientInfo_SDK,
+  type ConnectionQualityUpdate,
   ConnectionSettings,
-  DataTrackSubscriberHandles,
+  type DataTrackSubscriberHandles,
   DisconnectReason,
   Encryption_Type,
   JoinRequest,
   JoinResponse,
   LeaveRequest,
   LeaveRequest_Action,
-  MediaSectionsRequirement,
+  type MediaSectionsRequirement,
   MuteTrackRequest,
-  ParticipantInfo,
+  type ParticipantInfo,
   Ping,
   PublishDataTrackRequest,
-  PublishDataTrackResponse,
+  type PublishDataTrackResponse,
   ReconnectReason,
   ReconnectResponse,
-  RequestResponse,
-  Room,
-  RoomMovedResponse,
+  type RequestResponse,
+  type Room,
+  type RoomMovedResponse,
   SessionDescription,
   SignalRequest,
   SignalResponse,
   SignalTarget,
   SimulateScenario,
-  SpeakerInfo,
-  StreamStateUpdate,
-  SubscribedQualityUpdate,
+  type SpeakerInfo,
+  type StreamStateUpdate,
+  type SubscribedQualityUpdate,
   SubscriptionPermission,
-  SubscriptionPermissionUpdate,
-  SubscriptionResponse,
+  type SubscriptionPermissionUpdate,
+  type SubscriptionResponse,
   SyncState,
   TrackPermission,
-  TrackPublishedResponse,
-  TrackUnpublishedResponse,
+  type TrackPublishedResponse,
+  type TrackUnpublishedResponse,
   TrickleRequest,
   UnpublishDataTrackRequest,
-  UnpublishDataTrackResponse,
+  type UnpublishDataTrackResponse,
   UpdateDataSubscription,
   UpdateDataSubscription_Update,
   UpdateLocalAudioTrack,
@@ -54,13 +55,15 @@ import {
   WrappedJoinRequest_Compression,
   protoInt64,
 } from '@livekit/protocol';
+import { EventEmitter } from 'events';
+import type TypedEmitter from 'typed-emitter';
 import log, { LoggerNames, getLogger } from '../logger';
 import type { DataTrackHandle } from '../room/data-track/handle';
 import type { DataTrackSid } from '../room/data-track/types';
 import { ConnectionError, ConnectionErrorReason } from '../room/errors';
 import CriticalTimers from '../room/timers';
 import type { LoggerOptions } from '../room/types';
-import { getClientInfo, isCompressionStreamSupported, isReactNative, sleep } from '../room/utils';
+import { getClientInfo, isCompressionStreamSupported, sleep } from '../room/utils';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import { AsyncQueue } from '../utils/AsyncQueue';
 import { abortSignalTimeout } from '../utils/abort-signal-polyfill';
@@ -85,6 +88,8 @@ interface ConnectOpts extends SignalOptions {
   reconnect?: boolean;
   /** internal */
   reconnectReason?: number;
+  /** internal */
+  lastPongTimestamp?: string;
   /** internal */
   sid?: string;
 }
@@ -170,7 +175,80 @@ const MAX_WS_CLOSE_TIME = 250;
 const JOIN_RESPONSE_TIMEOUT = 5_000;
 
 /** @internal */
-export class SignalClient {
+export enum SignalClientEvent {
+  Close = 'close',
+  Joined = 'joined',
+  Answer = 'answer',
+  Offer = 'offer',
+  Trickle = 'trickle',
+  ParticipantUpdate = 'participantUpdate',
+  LocalTrackPublished = 'localTrackPublished',
+  LocalTrackUnpublished = 'localTrackUnpublished',
+  LocalTrackSubscribed = 'localTrackSubscribed',
+  SpeakersChanged = 'speakersChanged',
+  RemoteMuteChanged = 'remoteMuteChanged',
+  RoomUpdate = 'roomUpdate',
+  ConnectionQuality = 'connectionQuality',
+  StreamStateUpdate = 'streamStateUpdate',
+  SubscribedQualityUpdate = 'subscribedQualityUpdate',
+  SubscriptionPermissionUpdate = 'subscriptionPermissionUpdate',
+  SubscriptionError = 'subscriptionError',
+  TokenRefresh = 'tokenRefresh',
+  Leave = 'leave',
+  RequestResponse = 'requestResponse',
+  RoomMoved = 'roomMoved',
+  MediaSectionsRequirement = 'mediaSectionsRequirement',
+  PublishDataTrackResponse = 'publishDataTrackResponse',
+  UnpublishDataTrackResponse = 'unpublishDataTrackResponse',
+  DataTrackSubscriberHandles = 'dataTrackSubscriberHandles',
+  WebSocketOpen = 'webSocketOpen',
+}
+
+/** @internal */
+export type SignalClientCallbacks = {
+  /** The transport was lost without the client asking for it. */
+  close: (reason: string) => void;
+  /** The join response arrived, before `join()` resolves. */
+  joined: (joinResponse: JoinResponse) => void;
+  answer: (
+    sd: RTCSessionDescriptionInit,
+    offerId: number,
+    midToTrackId: { [key: string]: string },
+  ) => void;
+  offer: (
+    sd: RTCSessionDescriptionInit,
+    offerId: number,
+    midToTrackId: { [key: string]: string },
+  ) => void;
+  /** The server sent an ICE candidate. */
+  trickle: (candidate: RTCIceCandidateInit, target: SignalTarget) => void;
+  participantUpdate: (updates: ParticipantInfo[]) => void;
+  localTrackPublished: (res: TrackPublishedResponse) => void;
+  localTrackUnpublished: (res: TrackUnpublishedResponse) => void;
+  localTrackSubscribed: (trackSid: string) => void;
+  speakersChanged: (speakers: SpeakerInfo[]) => void;
+  remoteMuteChanged: (trackSid: string, muted: boolean) => void;
+  roomUpdate: (room: Room) => void;
+  connectionQuality: (update: ConnectionQualityUpdate) => void;
+  streamStateUpdate: (update: StreamStateUpdate) => void;
+  subscribedQualityUpdate: (update: SubscribedQualityUpdate) => void;
+  subscriptionPermissionUpdate: (update: SubscriptionPermissionUpdate) => void;
+  subscriptionError: (res: SubscriptionResponse) => void;
+  /** A `refreshToken` message, or the new token carried by a `roomMoved` message. */
+  tokenRefresh: (token: string) => void;
+  leave: (leave: LeaveRequest) => void;
+  requestResponse: (response: RequestResponse) => void;
+  roomMoved: (res: RoomMovedResponse) => void;
+  mediaSectionsRequirement: (requirement: MediaSectionsRequirement) => void;
+  publishDataTrackResponse: (res: PublishDataTrackResponse) => void;
+  unpublishDataTrackResponse: (res: UnpublishDataTrackResponse) => void;
+  dataTrackSubscriberHandles: (handles: DataTrackSubscriberHandles) => void;
+  /** The WebSocket upgrade completed, before the first signal message. */
+  webSocketOpen: () => void;
+};
+
+/** @internal */
+export class SignalClient extends (EventEmitter as new () => TypedEmitter<SignalClientCallbacks>) {
   requestQueue: AsyncQueue;
 
   queuedRequests: Array<() => Promise<void>>;
@@ -182,70 +260,6 @@ export class SignalClient {
 
   /** simulate signaling latency by delaying messages */
   signalLatency?: number;
-
-  onClose?: (reason: string) => void;
-
-  onAnswer?: (
-    sd: RTCSessionDescriptionInit,
-    offerId: number,
-    midToTrackId: { [key: string]: string },
-  ) => void;
-
-  onOffer?: (
-    sd: RTCSessionDescriptionInit,
-    offerId: number,
-    midToTrackId: { [key: string]: string },
-  ) => void;
-
-  // when a new ICE candidate is made available
-  onTrickle?: (sd: RTCIceCandidateInit, target: SignalTarget) => void;
-
-  onParticipantUpdate?: (updates: ParticipantInfo[]) => void;
-
-  onLocalTrackPublished?: (res: TrackPublishedResponse) => void;
-
-  onNegotiateRequested?: () => void;
-
-  onSpeakersChanged?: (res: SpeakerInfo[]) => void;
-
-  onRemoteMuteChanged?: (trackSid: string, muted: boolean) => void;
-
-  onRoomUpdate?: (room: Room) => void;
-
-  onConnectionQuality?: (update: ConnectionQualityUpdate) => void;
-
-  onStreamStateUpdate?: (update: StreamStateUpdate) => void;
-
-  onSubscribedQualityUpdate?: (update: SubscribedQualityUpdate) => void;
-
-  onSubscriptionPermissionUpdate?: (update: SubscriptionPermissionUpdate) => void;
-
-  onSubscriptionError?: (update: SubscriptionResponse) => void;
-
-  onLocalTrackUnpublished?: (res: TrackUnpublishedResponse) => void;
-
-  onTokenRefresh?: (token: string) => void;
-
-  /** @internal The WebSocket upgrade completed (telemetry's `ws_open` checkpoint). */
-  onWebSocketOpen?: () => void;
-
-  onLeave?: (leave: LeaveRequest) => void;
-
-  onRequestResponse?: (response: RequestResponse) => void;
-
-  onLocalTrackSubscribed?: (trackSid: string) => void;
-
-  onRoomMoved?: (res: RoomMovedResponse) => void;
-
-  onMediaSectionsRequirement?: (requirement: MediaSectionsRequirement) => void;
-
-  onPublishDataTrackResponse?: (event: PublishDataTrackResponse) => void;
-
-  onUnPublishDataTrackResponse?: (event: UnpublishDataTrackResponse) => void;
-
-  onDataTrackSubscriberHandles?: (event: DataTrackSubscriberHandles) => void;
-
-  onJoined?: (event: JoinResponse) => void;
 
   connectOptions?: ConnectOpts;
 
@@ -306,6 +320,12 @@ export class SignalClient {
 
   private pingTimeoutDuration: number | undefined;
 
+  /**
+   * server `timestamp` of the last pong processed, the server replays missed updates from it on a resume.
+   * A string because protobuf-es decodes int64 as a string where `BigInt` is not supported.
+   */
+  private lastPongTimestamp: string | undefined;
+
   private pingIntervalDuration: number | undefined;
 
   private pingInterval: ReturnType<typeof setInterval> | undefined;
@@ -327,6 +347,7 @@ export class SignalClient {
   private useV0SignalPath = false;
 
   constructor(useJSON: boolean = false, loggerOptions: LoggerOptions = {}) {
+    super();
     this.loggerContextCb = loggerOptions.loggerContextCb;
     this.log = getLogger(loggerOptions.loggerName ?? LoggerNames.Signal, () => this.logContext);
     this.useJSON = useJSON;
@@ -358,6 +379,7 @@ export class SignalClient {
     abortSignal?: AbortSignal,
     useV0Path: boolean = false,
     publisherOffer?: SessionDescription,
+    addTrackRequests: AddTrackRequest[] = [],
   ): Promise<JoinResponse> {
     if (this.lifecycleState === 'disconnecting') {
       await this.settleInFlightClose();
@@ -371,8 +393,17 @@ export class SignalClient {
       );
     }
     this.options = opts;
+    this.lastPongTimestamp = undefined;
     try {
-      const res = await this.connect(url, token, opts, abortSignal, useV0Path, publisherOffer);
+      const res = await this.connect(
+        url,
+        token,
+        opts,
+        abortSignal,
+        useV0Path,
+        publisherOffer,
+        addTrackRequests,
+      );
       return res as JoinResponse;
     } catch (e) {
       // reported here rather than at each rejection site inside connect(), so that no failure
@@ -412,6 +443,7 @@ export class SignalClient {
           reconnect: true,
           sid,
           reconnectReason: reason,
+          lastPongTimestamp: this.lastPongTimestamp,
         },
         undefined,
         this.useV0SignalPath,
@@ -435,6 +467,7 @@ export class SignalClient {
     /** setting this to true results in dual peer connection mode being used */
     useV0Path: boolean = false,
     publisherOffer?: SessionDescription,
+    addTrackRequests: AddTrackRequest[] = [],
   ): Promise<JoinResponse | ReconnectResponse | undefined> {
     const unlock = await this.connectionLock.lock();
 
@@ -447,7 +480,13 @@ export class SignalClient {
       const clientInfo = getClientInfo(opts.clientInfoCapabilities);
       const params = useV0Path
         ? createConnectionParams(token, clientInfo, opts)
-        : await createJoinRequestConnectionParams(token, clientInfo, opts, publisherOffer);
+        : await createJoinRequestConnectionParams(
+            token,
+            clientInfo,
+            opts,
+            publisherOffer,
+            addTrackRequests,
+          );
       rtcUrl = createRtcUrl(url, params, useV0Path).toString();
       validateUrl = createValidateUrl(rtcUrl).toString();
     } catch (e) {
@@ -470,7 +509,12 @@ export class SignalClient {
             return;
           }
           alreadyAborted = true;
-          const target = eventOrError instanceof Event ? eventOrError.currentTarget : eventOrError;
+          // React Native has no global Event; `instanceof Event` throws ReferenceError there and
+          // leaves the timeout/abort path unable to close the socket or reject the connect.
+          const target =
+            typeof Event !== 'undefined' && eventOrError instanceof Event
+              ? eventOrError.currentTarget
+              : eventOrError;
           const reason = getAbortReasonAsString(target, 'Abort handler called');
           // send leave if we have an active stream writer (connection is open)
           if (this.streamWriter && !this.isDisconnected) {
@@ -607,7 +651,7 @@ export class SignalClient {
           if (!connection) {
             return;
           }
-          this.onWebSocketOpen?.();
+          this.emit(SignalClientEvent.WebSocketOpen);
           const signalReader = connection.readable.getReader();
           this.streamWriter = connection.writable.getWriter();
 
@@ -699,9 +743,7 @@ export class SignalClient {
               });
             }
 
-            if (this.onJoined) {
-              this.onJoined(firstSignalResponse.message.value);
-            }
+            this.emit(SignalClientEvent.Joined, firstSignalResponse.message.value);
           }
 
           this.handleSignalConnected(connection, wsTimeout, attemptId);
@@ -731,28 +773,13 @@ export class SignalClient {
         const resp = parseSignalResponse(value);
         this.handleSignalResponse(resp);
       } catch (e) {
-        this.log.error(`error reading from signal stream`, { error: e });
-        await this.handleOnClose('error in reading loop', attemptId);
+        // only an unexpected loss is an error: a read that fails because we closed the socket
+        // ourselves (or it was replaced) is logged at debug level by handleOnClose
+        await this.handleOnClose('error in reading loop', attemptId, undefined, e);
         break;
       }
     }
   }
-
-  /** @internal */
-  resetCallbacks = () => {
-    this.onAnswer = undefined;
-    this.onLeave = undefined;
-    this.onLocalTrackPublished = undefined;
-    this.onLocalTrackUnpublished = undefined;
-    this.onNegotiateRequested = undefined;
-    this.onOffer = undefined;
-    this.onRemoteMuteChanged = undefined;
-    this.onSubscribedQualityUpdate = undefined;
-    this.onTokenRefresh = undefined;
-    this.onTrickle = undefined;
-    this.onClose = undefined;
-    this.onMediaSectionsRequirement = undefined;
-  };
 
   async close(updateState: boolean = true, reason = 'Close method called on signal client') {
     // when the lifecycle is already shutting down (or another close owns it), only the transport
@@ -1028,107 +1055,63 @@ export class SignalClient {
     let pingHandled = false;
     if (msg.case === 'answer') {
       const sd = fromProtoSessionDescription(msg.value);
-      if (this.onAnswer) {
-        this.onAnswer(sd, msg.value.id, msg.value.midToTrackId);
-      }
+      this.emit(SignalClientEvent.Answer, sd, msg.value.id, msg.value.midToTrackId);
     } else if (msg.case === 'offer') {
       const sd = fromProtoSessionDescription(msg.value);
-      if (this.onOffer) {
-        this.onOffer(sd, msg.value.id, msg.value.midToTrackId);
-      }
+      this.emit(SignalClientEvent.Offer, sd, msg.value.id, msg.value.midToTrackId);
     } else if (msg.case === 'trickle') {
       const candidate: RTCIceCandidateInit = JSON.parse(msg.value.candidateInit!);
-      if (this.onTrickle) {
-        this.onTrickle(candidate, msg.value.target);
-      }
+      this.emit(SignalClientEvent.Trickle, candidate, msg.value.target);
     } else if (msg.case === 'update') {
-      if (this.onParticipantUpdate) {
-        this.onParticipantUpdate(msg.value.participants ?? []);
-      }
+      this.emit(SignalClientEvent.ParticipantUpdate, msg.value.participants ?? []);
     } else if (msg.case === 'trackPublished') {
-      if (this.onLocalTrackPublished) {
-        this.onLocalTrackPublished(msg.value);
-      }
+      this.emit(SignalClientEvent.LocalTrackPublished, msg.value);
     } else if (msg.case === 'speakersChanged') {
-      if (this.onSpeakersChanged) {
-        this.onSpeakersChanged(msg.value.speakers ?? []);
-      }
+      this.emit(SignalClientEvent.SpeakersChanged, msg.value.speakers ?? []);
     } else if (msg.case === 'leave') {
-      if (this.onLeave) {
-        this.onLeave(msg.value);
-      }
+      this.emit(SignalClientEvent.Leave, msg.value);
     } else if (msg.case === 'mute') {
-      if (this.onRemoteMuteChanged) {
-        this.onRemoteMuteChanged(msg.value.sid, msg.value.muted);
-      }
+      this.emit(SignalClientEvent.RemoteMuteChanged, msg.value.sid, msg.value.muted);
     } else if (msg.case === 'roomUpdate') {
-      if (this.onRoomUpdate && msg.value.room) {
-        this.onRoomUpdate(msg.value.room);
+      if (msg.value.room) {
+        this.emit(SignalClientEvent.RoomUpdate, msg.value.room);
       }
     } else if (msg.case === 'connectionQuality') {
-      if (this.onConnectionQuality) {
-        this.onConnectionQuality(msg.value);
-      }
+      this.emit(SignalClientEvent.ConnectionQuality, msg.value);
     } else if (msg.case === 'streamStateUpdate') {
-      if (this.onStreamStateUpdate) {
-        this.onStreamStateUpdate(msg.value);
-      }
+      this.emit(SignalClientEvent.StreamStateUpdate, msg.value);
     } else if (msg.case === 'subscribedQualityUpdate') {
-      if (this.onSubscribedQualityUpdate) {
-        this.onSubscribedQualityUpdate(msg.value);
-      }
+      this.emit(SignalClientEvent.SubscribedQualityUpdate, msg.value);
     } else if (msg.case === 'subscriptionPermissionUpdate') {
-      if (this.onSubscriptionPermissionUpdate) {
-        this.onSubscriptionPermissionUpdate(msg.value);
-      }
+      this.emit(SignalClientEvent.SubscriptionPermissionUpdate, msg.value);
     } else if (msg.case === 'refreshToken') {
-      if (this.onTokenRefresh) {
-        this.onTokenRefresh(msg.value);
-      }
+      this.emit(SignalClientEvent.TokenRefresh, msg.value);
     } else if (msg.case === 'trackUnpublished') {
-      if (this.onLocalTrackUnpublished) {
-        this.onLocalTrackUnpublished(msg.value);
-      }
+      this.emit(SignalClientEvent.LocalTrackUnpublished, msg.value);
     } else if (msg.case === 'subscriptionResponse') {
-      if (this.onSubscriptionError) {
-        this.onSubscriptionError(msg.value);
-      }
+      this.emit(SignalClientEvent.SubscriptionError, msg.value);
     } else if (msg.case === 'pong') {
+      this.recordPong(msg.value);
     } else if (msg.case === 'pongResp') {
+      this.recordPong(msg.value.timestamp);
       this.rtt = Date.now() - Number.parseInt(msg.value.lastPingTimestamp.toString());
       this.resetPingTimeout();
       pingHandled = true;
     } else if (msg.case === 'requestResponse') {
-      if (this.onRequestResponse) {
-        this.onRequestResponse(msg.value);
-      }
+      this.emit(SignalClientEvent.RequestResponse, msg.value);
     } else if (msg.case === 'trackSubscribed') {
-      if (this.onLocalTrackSubscribed) {
-        this.onLocalTrackSubscribed(msg.value.trackSid);
-      }
+      this.emit(SignalClientEvent.LocalTrackSubscribed, msg.value.trackSid);
     } else if (msg.case === 'roomMoved') {
-      if (this.onTokenRefresh) {
-        this.onTokenRefresh(msg.value.token);
-      }
-      if (this.onRoomMoved) {
-        this.onRoomMoved(msg.value);
-      }
+      this.emit(SignalClientEvent.TokenRefresh, msg.value.token);
+      this.emit(SignalClientEvent.RoomMoved, msg.value);
     } else if (msg.case === 'mediaSectionsRequirement') {
-      if (this.onMediaSectionsRequirement) {
-        this.onMediaSectionsRequirement(msg.value);
-      }
+      this.emit(SignalClientEvent.MediaSectionsRequirement, msg.value);
     } else if (msg.case === 'publishDataTrackResponse') {
-      if (this.onPublishDataTrackResponse) {
-        this.onPublishDataTrackResponse(msg.value);
-      }
+      this.emit(SignalClientEvent.PublishDataTrackResponse, msg.value);
     } else if (msg.case === 'unpublishDataTrackResponse') {
-      if (this.onUnPublishDataTrackResponse) {
-        this.onUnPublishDataTrackResponse(msg.value);
-      }
+      this.emit(SignalClientEvent.UnpublishDataTrackResponse, msg.value);
     } else if (msg.case === 'dataTrackSubscriberHandles') {
-      if (this.onDataTrackSubscriberHandles) {
-        this.onDataTrackSubscriberHandles(msg.value);
-      }
+      this.emit(SignalClientEvent.DataTrackSubscriberHandles, msg.value);
     } else {
       this.log.debug('unsupported message', { msgCase: msg.case });
     }
@@ -1155,8 +1138,11 @@ export class SignalClient {
     reason: string,
     attemptId: number = this.attemptId,
     simulateReconnectDelay?: number,
+    readError?: unknown,
   ) {
-    const onCloseCallback = this.onClose;
+    // taken before the teardown below awaits, so the listeners present when the transport was
+    // lost are the ones told about it
+    const closeListeners = this.listeners(SignalClientEvent.Close);
     if (!this.sendLifecycleInput({ type: 'transportFailed', attemptId, reason })) {
       // a close we caused ourselves, or one from a transport that has since been replaced: logged
       // rather than dropped silently, because a close that goes unnoticed leaves the client writing
@@ -1165,8 +1151,12 @@ export class SignalClient {
         reason,
         attemptId,
         currentAttemptId: this.attemptId,
+        ...(readError !== undefined ? { error: readError } : {}),
       });
       return;
+    }
+    if (readError !== undefined) {
+      this.log.error(`error reading from signal stream`, { error: readError });
     }
     await this.teardownTransport(reason);
     this.log.info(`websocket connection closed: ${reason}`, { reason });
@@ -1174,13 +1164,21 @@ export class SignalClient {
       this.log.info(`waiting for ${simulateReconnectDelay}ms until reconnecting signal`);
       await sleep(simulateReconnectDelay);
     }
-    if (onCloseCallback) {
-      onCloseCallback(reason);
+    for (const listener of closeListeners) {
+      listener(reason);
     }
   }
 
   private handleWSError(error: unknown) {
     this.log.error('websocket error', { error });
+  }
+
+  private recordPong(timestamp: bigint) {
+    // only a pong from a live transport counts, the read loop can still deliver one after the
+    // transport was given up on
+    if (!this.isDisconnected) {
+      this.lastPongTimestamp = timestamp.toString();
+    }
   }
 
   /**
@@ -1189,6 +1187,10 @@ export class SignalClient {
    */
   private resetPingTimeout() {
     this.clearPingTimeout();
+    if (this.isDisconnected) {
+      // the read loop can still deliver messages while close() waits for the socket to close
+      return;
+    }
     if (!this.pingTimeoutDuration) {
       this.log.warn('ping timeout duration not set');
       return;
@@ -1420,7 +1422,8 @@ function createConnectionParams(
   params.set('auto_subscribe', opts.autoSubscribe ? '1' : '0');
 
   // ClientInfo
-  params.set('sdk', isReactNative() ? 'reactnative' : 'js');
+  // the server expects the enum name lowercased without underscores, e.g. 'js', 'reactnative', 'unityweb'
+  params.set('sdk', ClientInfo_SDK[info.sdk!].toLowerCase().replace(/_/g, ''));
   params.set('version', info.version!);
   params.set('protocol', info.protocol!.toString());
   params.set('client_protocol', info.clientProtocol!.toString());
@@ -1456,6 +1459,10 @@ function createConnectionParams(
     params.set('reconnect_reason', opts.reconnectReason.toString());
   }
 
+  if (opts.lastPongTimestamp) {
+    params.set('last_pong_timestamp', opts.lastPongTimestamp);
+  }
+
   // @ts-ignore
   if (navigator.connection?.type) {
     // @ts-ignore
@@ -1470,6 +1477,7 @@ async function createJoinRequestConnectionParams(
   info: ClientInfo,
   opts: ConnectOpts,
   publisherOffer?: SessionDescription,
+  addTrackRequests: AddTrackRequest[] = [],
 ): Promise<URLSearchParams> {
   const params = new URLSearchParams();
   params.set('access_token', token);
@@ -1485,9 +1493,13 @@ async function createJoinRequestConnectionParams(
     reconnect: !!opts.reconnect,
     participantSid: opts.sid ? opts.sid : undefined,
     publisherOffer: publisherOffer,
+    addTrackRequests,
   });
   if (opts.reconnectReason) {
     joinRequest.reconnectReason = opts.reconnectReason;
+  }
+  if (opts.lastPongTimestamp) {
+    joinRequest.lastPongTimestamp = protoInt64.parse(opts.lastPongTimestamp);
   }
   const joinRequestBytes = joinRequest.toBinary();
   let requestBytes: Uint8Array;

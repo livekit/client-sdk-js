@@ -14,7 +14,11 @@ import {
 import { areTokenSourceFetchOptionsEqual, decodeTokenPayload, isResponseTokenValid } from './utils';
 
 /** A TokenSourceCached is a TokenSource which caches the last {@link TokenSourceResponseObject} value and returns it
- * until a) it expires or b) the {@link TokenSourceFetchOptions} provided to .fetch(...) change. */
+ * until a) it expires or b) the {@link TokenSourceFetchOptions} provided to .fetch(...) change.
+ *
+ * Options are compared by value (including the entries of `participantAttributes`), but the cache keeps a
+ * reference to the options object passed to the last successful fetch. Treat that object as immutable: to fetch
+ * with different options, pass a new object rather than changing the previous one in place. */
 abstract class TokenSourceCached extends TokenSourceConfigurable {
   private cachedFetchOptions: TokenSourceFetchOptions | null = null;
 
@@ -62,9 +66,10 @@ abstract class TokenSourceCached extends TokenSourceConfigurable {
       if (this.shouldReturnCachedValueFromFetch(options)) {
         return this.cachedResponse!.toJson() as TokenSourceResponseObject;
       }
-      this.cachedFetchOptions = options;
-
       const tokenResponse = await this.update(options);
+      // recorded only once the update succeeds, so a failed fetch cannot pair its options
+      // with the response cached for the previous ones
+      this.cachedFetchOptions = options;
       this.cachedResponse = tokenResponse;
       return tokenResponse.toJson() as TokenSourceResponseObject;
     } finally {
@@ -154,27 +159,50 @@ class TokenSourceEndpoint extends TokenSourceCached {
           break;
 
         case 'agentName':
+          // An explicit `undefined` (object shorthand keeps the key) must not force an agent dispatch
+          // into existence: protobuf rejects `undefined` for the string field and the whole request
+          // fails to serialize. Skip the field instead.
+          if (typeof options.agentName === 'undefined') {
+            break;
+          }
           request.roomConfig = request.roomConfig ?? new RoomConfiguration();
           if (request.roomConfig.agents.length === 0) {
             request.roomConfig.agents.push(new RoomAgentDispatch());
           }
-          request.roomConfig.agents[0].agentName = options.agentName!;
+          request.roomConfig.agents[0].agentName = options.agentName;
           break;
 
         case 'agentMetadata':
+          if (typeof options.agentMetadata === 'undefined') {
+            break;
+          }
           request.roomConfig = request.roomConfig ?? new RoomConfiguration();
           if (request.roomConfig.agents.length === 0) {
             request.roomConfig.agents.push(new RoomAgentDispatch());
           }
-          request.roomConfig.agents[0].metadata = options.agentMetadata!;
+          request.roomConfig.agents[0].metadata = options.agentMetadata;
           break;
 
         case 'deployment':
+          if (typeof options.deployment === 'undefined') {
+            break;
+          }
           request.roomConfig = request.roomConfig ?? new RoomConfiguration();
           if (request.roomConfig.agents.length === 0) {
             request.roomConfig.agents.push(new RoomAgentDispatch());
           }
-          request.roomConfig.agents[0].deployment = options.deployment!;
+          request.roomConfig.agents[0].deployment = options.deployment;
+          break;
+
+        case 'threadId':
+          if (typeof options.threadId === 'undefined') {
+            break;
+          }
+          request.roomConfig = request.roomConfig ?? new RoomConfiguration();
+          if (request.roomConfig.agents.length === 0) {
+            request.roomConfig.agents.push(new RoomAgentDispatch());
+          }
+          request.roomConfig.agents[0].threadId = options.threadId;
           break;
 
         default:

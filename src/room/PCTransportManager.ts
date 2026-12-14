@@ -1,9 +1,9 @@
 import { Mutex } from '@livekit/mutex';
 import { SignalTarget } from '@livekit/protocol';
-import type { Throws } from '@livekit/throws-transformer/throws';
 import log, { LoggerNames, getLogger } from '../logger';
 import TypedPromise from '../utils/TypedPromise';
-import PCTransport, { PCEvents } from './PCTransport';
+import type { Throws } from '../utils/throws';
+import PCTransport, { type IceReconnectSignal, type IceSession, PCEvents } from './PCTransport';
 import { roomConnectOptionDefaults } from './defaults';
 import { ConnectionError, NegotiationError } from './errors';
 import CriticalTimers from './timers';
@@ -20,12 +20,24 @@ export enum PCTransportState {
 }
 
 type PCMode = 'subscriber-primary' | 'publisher-primary' | 'publisher-only';
+
+/** `PCTransport.getIceSession` of both transports, taken before an ICE restart */
+export type IceSessions = {
+  publisher: IceSession;
+  subscriber: IceSession;
+};
+
+export type PCTransportManagerOptions = {
+  rtcConfig?: RTCConfiguration;
+  peerConnectionTimeout?: number;
+};
+
 export class PCTransportManager {
   public publisher: PCTransport;
 
   public subscriber?: PCTransport;
 
-  public peerConnectionTimeout: number = roomConnectOptionDefaults.peerConnectionTimeout;
+  public readonly peerConnectionTimeout: number;
 
   public get needsPublisher() {
     return this.isPublisherConnectionRequired;
@@ -75,16 +87,25 @@ export class PCTransportManager {
     return this._mode;
   }
 
-  constructor(mode: PCMode, loggerOptions: LoggerOptions, rtcConfig?: RTCConfiguration) {
+  constructor(
+    mode: PCMode,
+    loggerOptions: LoggerOptions,
+    {
+      rtcConfig,
+      peerConnectionTimeout = roomConnectOptionDefaults.peerConnectionTimeout,
+    }: PCTransportManagerOptions = {},
+  ) {
     this.loggerOptions = loggerOptions;
+    this.peerConnectionTimeout = peerConnectionTimeout;
     this.log = getLogger(loggerOptions.loggerName ?? LoggerNames.PCManager, () => this.logContext);
     this.iceLog = getLogger(LoggerNames.ICE, () => this.logContext);
 
     this.isPublisherConnectionRequired = mode !== 'subscriber-primary';
     this.isSubscriberConnectionRequired = mode === 'subscriber-primary';
-    this.publisher = new PCTransport(rtcConfig, loggerOptions);
+    const singlePeerConnection = mode === 'publisher-only';
+    this.publisher = new PCTransport(rtcConfig, loggerOptions, { singlePeerConnection });
     this._mode = mode;
-    if (mode !== 'publisher-only') {
+    if (!singlePeerConnection) {
       this.subscriber = new PCTransport(rtcConfig, loggerOptions);
       this.subscriber.onConnectionStateChange = this.updateState;
       this.subscriber.onIceConnectionStateChange = this.updateState;
@@ -140,8 +161,8 @@ export class PCTransportManager {
     return this.publisher.setRemoteDescription(sd, offerId);
   }
 
-  removeTrack(sender: RTCRtpSender) {
-    return this.publisher.removeTrack(sender);
+  removeTrack(sender: RTCRtpSender, stop?: boolean) {
+    return this.publisher.removeTrack(sender, stop);
   }
 
   async close() {
@@ -179,6 +200,30 @@ export class PCTransportManager {
     if (this.needsPublisher) {
       await this.createAndSendPublisherOffer({ iceRestart: true });
     }
+  }
+
+  async getIceSessions(): Promise<IceSessions> {
+    const [publisher, subscriber] = await Promise.all([
+      this.publisher.getIceSession(),
+      this.subscriber?.getIceSession() ?? {},
+    ]);
+    return { publisher, subscriber };
+  }
+
+  /** Resolves once every required transport is on a newer ICE session, or after `timeout` ms */
+  async waitForIceRestart(
+    before: IceSessions,
+    timeout: number,
+  ): Promise<{ publisher?: IceReconnectSignal; subscriber?: IceReconnectSignal }> {
+    const [publisher, subscriber] = await Promise.all([
+      this.needsPublisher
+        ? this.publisher.waitForNewIceSession(before.publisher, timeout)
+        : undefined,
+      this.needsSubscriber
+        ? this.subscriber?.waitForNewIceSession(before.subscriber, timeout)
+        : undefined,
+    ]);
+    return { publisher, subscriber };
   }
 
   async addIceCandidate(candidate: RTCIceCandidateInit, target: SignalTarget) {
@@ -275,7 +320,8 @@ export class PCTransportManager {
       };
 
       const onAnswered = (offerId: number) => {
-        if (offerId > checkpoint) {
+        // offerId is 0 by default when connecting to older server versions
+        if (offerId === 0 || offerId > checkpoint) {
           cleanup();
           resolve();
         }
@@ -315,14 +361,11 @@ export class PCTransportManager {
     return this.publisher.addTransceiverOfKind(kind, transceiverInit);
   }
 
-  getMidForReceiver(receiver: RTCRtpReceiver): string | null | undefined {
+  getTransceiverForReceiver(receiver: RTCRtpReceiver): RTCRtpTransceiver | undefined {
     const transceivers = this.subscriber
       ? this.subscriber.getTransceivers()
       : this.publisher.getTransceivers();
-    const matchingTransceiver = transceivers.find(
-      (transceiver) => transceiver.receiver === receiver,
-    );
-    return matchingTransceiver?.mid;
+    return transceivers.find((transceiver) => transceiver.receiver === receiver);
   }
 
   getMaxPublisherMessageSize() {
@@ -409,18 +452,23 @@ export class PCTransportManager {
 
         reject(ConnectionError.cancelled('room connection has been cancelled'));
       };
+
+      let timedOut = false;
+      const connectTimeout = CriticalTimers.setTimeout(() => {
+        timedOut = true;
+        abortController?.signal.removeEventListener('abort', abortHandler);
+        reject(ConnectionError.internal('could not establish pc connection'));
+      }, timeout);
       if (abortController?.signal.aborted) {
         abortHandler();
       }
       abortController?.signal.addEventListener('abort', abortHandler);
 
-      const connectTimeout = CriticalTimers.setTimeout(() => {
-        abortController?.signal.removeEventListener('abort', abortHandler);
-        reject(ConnectionError.internal('could not establish pc connection'));
-      }, timeout);
-
       while (this.state !== PCTransportState.CONNECTED) {
         await sleep(50); // FIXME we shouldn't rely on `sleep` in the connection paths, as it invokes `setTimeout` which can be drastically throttled by browser implementations
+        if (timedOut) {
+          return;
+        }
         if (abortController?.signal.aborted) {
           reject(ConnectionError.cancelled('room connection has been cancelled'));
           return;

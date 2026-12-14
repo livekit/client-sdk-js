@@ -1,4 +1,4 @@
-import { ClientInfo_Capability } from '@livekit/protocol';
+import { ClientInfo_Capability, ClientInfo_SDK } from '@livekit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   stubMissingCompressionStreams,
@@ -10,16 +10,26 @@ import {
   extractMaxAgeFromRequestHeaders,
   getClientInfo,
   isAppleMobile,
+  isBrowserSupported,
+  isChromiumBased,
   isCompressionStreamSupported,
   isDeflateRawCompressionSupported,
+  isE2EESimulcastSupported,
+  isFireFox,
   isIPadOS,
   isPermissionDeniedError,
   isSVCSimulcast,
   isSVCSimulcastSupportedByServer,
+  isSafariBased,
+  isSafariSvcApi,
+  isStopTransceiverSupportedByServer,
   negotiateDependencyDescriptor,
+  randomUUID,
   resetDeflateRawCompressionSupportCache,
   splitUtf8,
   supportsAdaptiveStream,
+  supportsPauseUpstream,
+  supportsSetSinkId,
   toWebsocketUrl,
   usesLegacySVCEncodings,
 } from './utils';
@@ -47,6 +57,21 @@ describe('getClientInfo', () => {
     expect(getClientInfo([ClientInfo_Capability.CAP_PACKET_TRAILER]).capabilities).toEqual([
       ClientInfo_Capability.CAP_PACKET_TRAILER,
     ]);
+  });
+
+  describe('sdk', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('reports JS in a browser', () => {
+      expect(getClientInfo().sdk).toEqual(ClientInfo_SDK.JS);
+    });
+
+    it('reports REACT_NATIVE on react native', () => {
+      vi.stubGlobal('navigator', { userAgent: '', product: 'ReactNative' });
+      expect(getClientInfo().sdk).toEqual(ClientInfo_SDK.REACT_NATIVE);
+    });
   });
 });
 
@@ -336,6 +361,17 @@ describe('isSVCSimulcastSupportedByServer', () => {
   });
 });
 
+describe('isStopTransceiverSupportedByServer', () => {
+  it('requires server protocol 19', () => {
+    expect(isStopTransceiverSupportedByServer(19)).toBe(true);
+    expect(isStopTransceiverSupportedByServer(18)).toBe(false);
+  });
+
+  it('treats an unknown protocol as unsupported', () => {
+    expect(isStopTransceiverSupportedByServer(undefined)).toBe(false);
+  });
+});
+
 describe('usesLegacySVCEncodings', () => {
   const stubUserAgent = (userAgent: string) =>
     vi.stubGlobal('navigator', { userAgent, product: 'Gecko' });
@@ -376,6 +412,164 @@ describe('usesLegacySVCEncodings', () => {
   it('is legacy on react native regardless of chrome version', () => {
     vi.stubGlobal('navigator', { userAgent: chrome('120.0.0.0'), product: 'ReactNative' });
     expect(usesLegacySVCEncodings()).toBe(true);
+  });
+});
+
+describe('WebKit version checks', () => {
+  const stubUserAgent = (userAgent: string) =>
+    vi.stubGlobal('navigator', { userAgent, product: 'Gecko' });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const safari = (v: string) =>
+    `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${v} Safari/605.1.15`;
+  // in-app web views send no Version/ token (the default WKWebView user agent)
+  const iPhoneWebView = (ios: string) =>
+    `Mozilla/5.0 (iPhone; CPU iPhone OS ${ios} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`;
+  // iPadOS sends the Mac user agent, with the OS token frozen at 10_15_7
+  const IPAD_WEB_VIEW =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) MyApp/1.0';
+  // Chrome on iPad sends the Mac user agent too, with a CriOS token
+  const IPAD_CHROME =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/130.0.6723.90 Mobile/15E148 Safari/604.1';
+  const CHROME =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+  describe('supportsPauseUpstream', () => {
+    it('is supported in web views that expose RTCPeerConnectionIceEvent', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', class {});
+      stubUserAgent(iPhoneWebView('18_7'));
+      expect(supportsPauseUpstream()).toBe(true);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(supportsPauseUpstream()).toBe(true);
+    });
+
+    it('is not supported in WebKit without RTCPeerConnectionIceEvent, which means before 12', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', undefined);
+      stubUserAgent(safari('11.1'));
+      expect(supportsPauseUpstream()).toBe(false);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(supportsPauseUpstream()).toBe(false);
+    });
+
+    it('does not depend on the global outside WebKit', () => {
+      vi.stubGlobal('RTCPeerConnectionIceEvent', undefined);
+      stubUserAgent(CHROME);
+      expect(supportsPauseUpstream()).toBe(true);
+    });
+  });
+
+  describe('isSafariSvcApi', () => {
+    it('follows the Safari version', () => {
+      stubUserAgent(safari('18.3'));
+      expect(isSafariSvcApi()).toBe(false);
+      stubUserAgent(safari('18.4'));
+      expect(isSafariSvcApi()).toBe(true);
+    });
+
+    it('reads the frozen iOS 26 version as 18.6 or later', () => {
+      stubUserAgent(iPhoneWebView('18_6'));
+      expect(isSafariSvcApi()).toBe(true);
+    });
+
+    it('probes the Cookie Store API when the user agent has no version', () => {
+      vi.stubGlobal('cookieStore', {});
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(isSafariSvcApi()).toBe(true);
+    });
+
+    it('keeps the old behavior when neither the user agent nor the probe can tell', () => {
+      vi.stubGlobal('cookieStore', undefined);
+      stubUserAgent(IPAD_WEB_VIEW);
+      expect(isSafariSvcApi()).toBe(false);
+    });
+
+    it('is false outside WebKit', () => {
+      vi.stubGlobal('cookieStore', {});
+      stubUserAgent(CHROME);
+      expect(isSafariSvcApi()).toBe(false);
+    });
+  });
+
+  describe('isE2EESimulcastSupported', () => {
+    it('follows the iOS version in an iPhone web view', () => {
+      stubUserAgent(iPhoneWebView('17_1'));
+      expect(isE2EESimulcastSupported()).toBe(false);
+      stubUserAgent(iPhoneWebView('17_2'));
+      expect(isE2EESimulcastSupported()).toBe(true);
+    });
+
+    it('probes the Custom Highlight API in an iPad web view', () => {
+      stubUserAgent(IPAD_WEB_VIEW);
+      vi.stubGlobal('CSS', { highlights: new Map() });
+      expect(isE2EESimulcastSupported()).toBe(true);
+      vi.stubGlobal('CSS', {});
+      expect(isE2EESimulcastSupported()).toBe(false);
+    });
+
+    it('probes the Custom Highlight API in Chrome on iPad, whose OS token is frozen', () => {
+      stubUserAgent(IPAD_CHROME);
+      vi.stubGlobal('CSS', { highlights: new Map() });
+      expect(isE2EESimulcastSupported()).toBe(true);
+    });
+
+    it('is supported outside WebKit', () => {
+      stubUserAgent(CHROME);
+      vi.stubGlobal('CSS', {});
+      expect(isE2EESimulcastSupported()).toBe(true);
+    });
+  });
+});
+
+describe('supportsSetSinkId', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const withSetSinkId = { setSinkId: async () => {} } as unknown as HTMLMediaElement;
+
+  it('follows the element outside WebKit', () => {
+    vi.stubGlobal('navigator', {
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      product: 'Gecko',
+    });
+    expect(supportsSetSinkId(withSetSinkId)).toBe(true);
+    expect(supportsSetSinkId({} as HTMLMediaElement)).toBe(false);
+  });
+
+  it('stays off in WebKit, where setSinkId exists but does not route WebRTC audio', () => {
+    vi.stubGlobal('navigator', {
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15',
+      product: 'Gecko',
+    });
+    expect(supportsSetSinkId(withSetSinkId)).toBe(false);
+  });
+});
+
+describe('engine checks', () => {
+  const FIREFOX =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0';
+  const FIREFOX_IOS =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/133.0 Mobile/15E148 Safari/605.1.15';
+  const CHROME =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+  const CHROME_IOS =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/130.0.6723.90 Mobile/15E148 Safari/604.1';
+
+  it('reads Firefox on iOS as WebKit, not Gecko', () => {
+    expect(isFireFox(getBrowser(FIREFOX))).toBe(true);
+    expect(isFireFox(getBrowser(FIREFOX_IOS))).toBe(false);
+    expect(isSafariBased(getBrowser(FIREFOX_IOS))).toBe(true);
+  });
+
+  it('reads Chrome on iOS as WebKit, not Chromium', () => {
+    expect(isChromiumBased(getBrowser(CHROME))).toBe(true);
+    expect(isChromiumBased(getBrowser(CHROME_IOS))).toBe(false);
+    expect(isSafariBased(getBrowser(CHROME_IOS))).toBe(true);
   });
 });
 
@@ -615,5 +809,45 @@ describe('empty audio stream track refcounting', () => {
 
     await releaseEmptyAudioStreamTrack(getEmptyAudioStreamTrack());
     expect(closedContexts).toBe(2);
+  });
+});
+
+describe('isBrowserSupported', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('requires WeakRef where machina is not rewritten (source and core entry)', () => {
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTransceiver() {}
+      },
+    );
+    expect(isBrowserSupported()).toBe(true);
+
+    vi.stubGlobal('WeakRef', undefined);
+    expect(isBrowserSupported()).toBe(false);
+  });
+});
+
+describe('randomUUID', () => {
+  const v4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it('returns a version 4 UUID', () => {
+    expect(randomUUID()).toMatch(v4);
+  });
+
+  it('works without crypto.randomUUID, as on Safari before 15.4', () => {
+    const original = crypto.randomUUID;
+    // @ts-expect-error the property is not optional in the type
+    crypto.randomUUID = undefined;
+    try {
+      const a = randomUUID();
+      expect(a).toMatch(v4);
+      expect(randomUUID()).not.toBe(a);
+    } finally {
+      crypto.randomUUID = original;
+    }
   });
 });

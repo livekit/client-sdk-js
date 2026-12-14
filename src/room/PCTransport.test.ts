@@ -1,4 +1,4 @@
-import { type MediaDescription, parse } from 'sdp-transform';
+import { type MediaDescription, parse, write } from 'sdp-transform';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import PCTransport, {
   applyVideoStartBitrate,
@@ -13,6 +13,7 @@ import PCTransport, {
   isDuplicateAnswer,
   placeholderMidsFromTransceivers,
 } from './PCTransport';
+import { PCTransportManager } from './PCTransportManager';
 import { ddExtensionURI } from './utils';
 
 /** Parse the `key[=value]` pairs of an fmtp config into a comparable set. */
@@ -378,6 +379,83 @@ describe('video start bitrate', () => {
   });
 });
 
+describe('createProbeOffer', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('creates no peer connection when the transport closed while it waited', async () => {
+    let releaseFirstOffer = () => {};
+    const firstOfferReleased = new Promise<void>((resolve) => (releaseFirstOffer = resolve));
+    let constructed = 0;
+    let offers = 0;
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        constructor() {
+          constructed += 1;
+        }
+
+        close() {}
+
+        async createOffer() {
+          offers += 1;
+          await firstOfferReleased;
+          return { type: 'offer', sdp: 'first' };
+        }
+      },
+    );
+    const transport = new PCTransport();
+
+    const first = transport.createProbeOffer();
+    await vi.waitFor(() => expect(offers).toBe(1));
+    const waiting = transport.createProbeOffer();
+    transport.close();
+    releaseFirstOffer();
+
+    expect(await first).toBe('first');
+    expect(await waiting).toBe('');
+    expect(constructed).toBe(1);
+  });
+
+  it('waits for a negotiation that is between createOffer and setLocalDescription', async () => {
+    let releaseFirstOffer = () => {};
+    const firstOfferReleased = new Promise<void>((resolve) => (releaseFirstOffer = resolve));
+    let version = 0;
+    let lastCreatedOffer = '';
+    // Like Chrome, accept only the most recently created offer as a local description.
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        signalingState = 'stable';
+
+        getTransceivers = () => [];
+
+        async createOffer() {
+          version += 1;
+          const sdp = `v=0\r\no=- 1 ${version} IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n`;
+          lastCreatedOffer = sdp;
+          if (version === 1) await firstOfferReleased;
+          return { type: 'offer', sdp };
+        }
+
+        async setLocalDescription(sd: RTCSessionDescriptionInit) {
+          if (sd.sdp !== lastCreatedOffer) throw new Error('SDP is modified');
+        }
+      },
+    );
+    const transport = new PCTransport();
+    transport.onOffer = vi.fn();
+
+    const negotiation = transport.createAndSendOffer();
+    await vi.waitFor(() => expect(version).toBe(1));
+    const probe = transport.createProbeOffer();
+    releaseFirstOffer();
+
+    await expect(negotiation).resolves.toBeUndefined();
+    expect(transport.onOffer).toHaveBeenCalledTimes(1);
+    expect(await probe).toContain('o=- 1 2 IN');
+  });
+});
+
 describe('placeholderMidsFromTransceivers', () => {
   const tr = (mid: string | null, track: unknown) =>
     ({ mid, sender: { track } }) as unknown as RTCRtpTransceiver;
@@ -473,6 +551,49 @@ a=fmtp:49 level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST`);
     expect(fmtpOf(media, '4', 49)).toBe(fmtpOf(media, '3', 49)); // stale conformed
     expect(fmtpOf(media, '5', 49)).toBe(fmtpOf(media, '3', 49)); // placeholder conformed
   });
+
+  const vp8Bundle = (sendFmtp?: string, placeholderFmtp?: string) =>
+    parse(`v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+m=video 9 UDP/TLS/RTP/SAVPF 96
+a=mid:0
+a=sendonly
+a=msid:s screen
+a=ssrc:1 cname:a
+a=rtpmap:96 VP8/90000${sendFmtp ? `\na=fmtp:96 ${sendFmtp}` : ''}
+m=video 9 UDP/TLS/RTP/SAVPF 96
+a=mid:1
+a=recvonly
+a=rtpmap:96 VP8/90000${placeholderFmtp ? `\na=fmtp:96 ${placeholderFmtp}` : ''}`).media;
+
+  it('adds the fmtp to a placeholder that has none for the payload', () => {
+    const media = vp8Bundle('x-google-start-bitrate=1000');
+
+    conformBundledCodecFmtp(media, placeholders(['1']));
+
+    expect(fmtpOf(media, '1', 96)).toBe('x-google-start-bitrate=1000');
+  });
+
+  it('removes a placeholder fmtp when the real section has none', () => {
+    const media = vp8Bundle(undefined, 'x-google-start-bitrate=1000');
+
+    conformBundledCodecFmtp(media, placeholders(['1']));
+
+    expect(fmtpOf(media, '0', 96)).toBeUndefined();
+    expect(fmtpOf(media, '1', 96)).toBeUndefined();
+  });
+
+  it('does not add an fmtp for a codec the placeholder does not offer', () => {
+    const media = vp8Bundle('x-google-start-bitrate=1000');
+    media[1].rtp = [{ payload: 98, codec: 'VP9', rate: 90000 }];
+
+    conformBundledCodecFmtp(media, placeholders(['1']));
+
+    expect(media[1].fmtp ?? []).toEqual([]);
+  });
 });
 
 describe('fmtpConfigHasParam', () => {
@@ -529,6 +650,14 @@ describe('ensureAudioNackAndStereo', () => {
     ensureAudioNackAndStereo(media as any, ['all'], []);
 
     expect(paramSet(media.fmtp.find((f) => f.payload === 111)!.config)).toContain('stereo=1');
+  });
+
+  it('adds Opus NACK to any section when given all', () => {
+    const media = audioSection('a=rtpmap:111 opus/48000/2', 'a=fmtp:111 minptime=10');
+
+    ensureAudioNackAndStereo(media as any, [], ['all']);
+
+    expect(media.rtcpFb).toContainEqual({ payload: 111, type: 'nack' });
   });
 });
 
@@ -706,5 +835,384 @@ describe('isDuplicateAnswer', () => {
 
   it('without an offerId, accepts the answer to a deferred initial offer', () => {
     expect(isDuplicateAnswer(0, undefined, 0, 'stable', true)).toBe(false);
+  });
+});
+
+const AUDIO_OFFER_IN_EVERY_DIRECTION = `v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1 2
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=mid:0
+a=sendonly
+a=msid:s mic
+a=rtpmap:111 opus/48000/2
+a=rtcp-fb:111 transport-cc
+a=fmtp:111 minptime=10;useinbandfec=1
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=mid:1
+a=recvonly
+a=rtpmap:111 opus/48000/2
+a=rtcp-fb:111 transport-cc
+a=fmtp:111 minptime=10;useinbandfec=1
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=mid:2
+a=sendrecv
+a=msid:s legacy-mic
+a=rtpmap:111 opus/48000/2
+a=rtcp-fb:111 transport-cc
+a=fmtp:111 minptime=10;useinbandfec=1`;
+
+const MIC_FIRST_OFFER = `v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel
+c=IN IP4 0.0.0.0
+a=mid:0
+a=sctp-port:5000
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=mid:1
+a=sendonly
+a=msid:s mic
+a=rtpmap:111 opus/48000/2
+a=rtcp-fb:111 transport-cc
+a=fmtp:111 minptime=10;useinbandfec=1`;
+
+const SERVER_ANSWER = `v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=-
+t=0 0
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=mid:1
+a=sendonly
+a=rtpmap:111 opus/48000/2`;
+
+const opusNackMids = (sdp: string) =>
+  parse(sdp)
+    .media.filter((media) => media.rtcpFb?.some((fb) => fb.payload === 111 && fb.type === 'nack'))
+    .map((media) => `${media.mid}`);
+
+const stubPeerConnectionReturning = (sdp: string, { rejectsMungedLocalDescription = false } = {}) =>
+  vi.stubGlobal(
+    'RTCPeerConnection',
+    class {
+      signalingState: RTCSignalingState = 'stable';
+
+      localDescription?: RTCSessionDescriptionInit;
+
+      remoteDescription?: RTCSessionDescriptionInit;
+
+      async createOffer() {
+        return { type: 'offer' as const, sdp };
+      }
+
+      async setLocalDescription(description: RTCSessionDescriptionInit) {
+        if (rejectsMungedLocalDescription && description.sdp !== sdp) {
+          throw new Error('munged local description rejected');
+        }
+        this.localDescription = description;
+      }
+
+      async setRemoteDescription(description: RTCSessionDescriptionInit) {
+        this.remoteDescription = description;
+      }
+
+      getTransceivers() {
+        return [];
+      }
+    },
+  );
+
+describe('audio NACK negotiation', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const publisherOfferSdp = async (mode: ConstructorParameters<typeof PCTransportManager>[0]) => {
+    const manager = new PCTransportManager(mode, {});
+    let sentSdp = '';
+    manager.onPublisherOffer = (offer) => {
+      sentSdp = offer.sdp ?? '';
+    };
+    await manager.publisher.createAndSendOffer();
+    return sentSdp;
+  };
+
+  it('offers Opus NACK on every audio section with a single peer connection', async () => {
+    stubPeerConnectionReturning(AUDIO_OFFER_IN_EVERY_DIRECTION);
+
+    expect(opusNackMids(await publisherOfferSdp('publisher-only'))).toEqual(['0', '1', '2']);
+  });
+
+  it.each(['publisher-primary', 'subscriber-primary'] as const)(
+    'offers no Opus NACK from a %s publisher',
+    async (mode) => {
+      stubPeerConnectionReturning(AUDIO_OFFER_IN_EVERY_DIRECTION);
+
+      expect(opusNackMids(await publisherOfferSdp(mode))).toEqual([]);
+    },
+  );
+
+  it('offers Opus NACK on a mic published before any subscribed audio section, as on React Native', async () => {
+    stubPeerConnectionReturning(MIC_FIRST_OFFER);
+
+    expect(opusNackMids(await publisherOfferSdp('publisher-only'))).toEqual(['1']);
+  });
+
+  describe('initial offer sent with the join', () => {
+    const initialOfferAndTransport = async (
+      stubOptions?: Parameters<typeof stubPeerConnectionReturning>[1],
+    ) => {
+      stubPeerConnectionReturning(AUDIO_OFFER_IN_EVERY_DIRECTION, stubOptions);
+      const transport = new PCTransport(undefined, {}, { singlePeerConnection: true });
+      return { transport, initial: (await transport.createInitialOffer())! };
+    };
+
+    it('applies a reserved camera start bitrate set before the initial offer', async () => {
+      const sdp = TWO_VIDEO_SECTIONS.replace('a=sendonly', 'a=recvonly').replace(
+        'a=msid:PA_remote|camera other-track',
+        '',
+      );
+      stubPeerConnectionReturning(sdp);
+      const transport = new PCTransport(undefined, {}, { singlePeerConnection: true });
+      // the engine registers a reservation's start bitrate before it builds the JOIN offer
+      transport.setTrackCodecBitrate({ cid: 'camera-cid', codec: 'vp8', maxbr: 3000 });
+      const initial = await transport.createInitialOffer();
+      expect(initial?.offer.sdp).toContain('x-google-start-bitrate=');
+      expect(transport.getLocalDescription()).toBeUndefined();
+      const media = parse(initial!.offer.sdp!).media;
+      expect(fmtpOf(media, '0', 96)).toBe(fmtpOf(media, '1', 96));
+    });
+
+    it('offers Opus NACK on every audio section', async () => {
+      const { initial } = await initialOfferAndTransport();
+
+      expect(opusNackMids(initial.offer.sdp ?? '')).toEqual(['0', '1', '2']);
+    });
+
+    it('sets the same offer locally that it sent once the answer arrives', async () => {
+      const { transport, initial } = await initialOfferAndTransport();
+
+      await transport.setRemoteDescription({ type: 'answer', sdp: SERVER_ANSWER }, initial.offerId);
+
+      expect(transport.getLocalDescription()?.sdp).toBe(initial.offer.sdp);
+    });
+
+    it("sets the browser's own offer locally when the munged one is rejected", async () => {
+      const { transport, initial } = await initialOfferAndTransport({
+        rejectsMungedLocalDescription: true,
+      });
+
+      await transport.setRemoteDescription({ type: 'answer', sdp: SERVER_ANSWER }, initial.offerId);
+
+      expect(transport.getLocalDescription()?.sdp).toBe(AUDIO_OFFER_IN_EVERY_DIRECTION);
+    });
+  });
+});
+
+describe('waitForNewIceSession', () => {
+  type Pair = { id: string; localUfrag?: string };
+
+  /** A peer connection stuck in whatever states and nominated pair the test sets. */
+  class FakePC {
+    connectionState: RTCPeerConnectionState = 'connected';
+
+    iceConnectionState: RTCIceConnectionState = 'connected';
+
+    signalingState: RTCSignalingState = 'stable';
+
+    onconnectionstatechange: (() => void) | null = null;
+
+    oniceconnectionstatechange: (() => void) | null = null;
+
+    pair: Pair | undefined = { id: 'old', localUfrag: 'ufrag-old' };
+
+    /** ufrag of the local description; an ICE restart offer or answer changes it */
+    ufrag = 'ufrag-old';
+
+    get localDescription() {
+      return { sdp: `v=0\r\na=ice-ufrag:${this.ufrag}\r\na=ice-pwd:x\r\n` };
+    }
+
+    async getStats() {
+      const report = new Map<string, Record<string, unknown>>();
+      if (this.pair) {
+        report.set('T', { type: 'transport', id: 'T', selectedCandidatePairId: this.pair.id });
+        report.set(this.pair.id, {
+          type: 'candidate-pair',
+          id: this.pair.id,
+          state: 'succeeded',
+          nominated: true,
+          localCandidateId: 'local',
+        });
+        report.set('local', { type: 'local-candidate', usernameFragment: this.pair.localUfrag });
+      }
+      return report;
+    }
+
+    /** the restart offer is applied locally and a pair of the new generation gets selected */
+    restartTo(pair: Pair) {
+      this.ufrag = 'ufrag-new';
+      this.pair = pair;
+    }
+
+    setConnectionState(state: RTCPeerConnectionState) {
+      this.connectionState = state;
+      this.onconnectionstatechange?.();
+    }
+
+    close() {}
+  }
+
+  let originalRTCPeerConnection: unknown;
+  let pc: FakePC;
+  let transport: PCTransport;
+
+  beforeEach(() => {
+    originalRTCPeerConnection = globalThis.RTCPeerConnection;
+    (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection = FakePC;
+    vi.useFakeTimers();
+    transport = new PCTransport();
+    pc = (transport as unknown as { _pc: FakePC })._pc;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    (globalThis as unknown as { RTCPeerConnection: unknown }).RTCPeerConnection =
+      originalRTCPeerConnection;
+  });
+
+  /** starts the wait against a snapshot of the current session */
+  const startWait = async () => {
+    const before = await transport.getIceSession();
+    return { wait: transport.waitForNewIceSession(before, 2000) };
+  };
+
+  it('snapshots the ufrag of the local description and of the selected pair', async () => {
+    expect(await transport.getIceSession()).toEqual({
+      localUfrag: 'ufrag-old',
+      pairUfrag: 'ufrag-old',
+    });
+    pc.pair = undefined;
+    expect(await transport.getIceSession()).toEqual({ localUfrag: 'ufrag-old' });
+  });
+
+  it('ends on a transition onto a pair of the new generation', async () => {
+    const { wait } = await startWait();
+    pc.setConnectionState('connecting');
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
+    pc.setConnectionState('connected');
+    // no poll interval passes: the state change itself ends the wait
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await wait).toBe('transition');
+  });
+
+  it('ends on a selected pair of the new generation without any state change', async () => {
+    const { wait } = await startWait();
+    await vi.advanceTimersByTimeAsync(300);
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('new-pair');
+  });
+
+  it('ignores the old pair dropping and recovering before the restart', async () => {
+    const { wait } = await startWait();
+    pc.setConnectionState('disconnected');
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('ignores the old pair recovering after the restart offer is applied', async () => {
+    pc.connectionState = 'disconnected';
+    const { wait } = await startWait();
+    // the offer is set locally at once; the pair that comes back is the old generation's
+    pc.restartTo({ id: 'old', localUfrag: 'ufrag-old' });
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('ignores a switch to another pair of the old generation', async () => {
+    const { wait } = await startWait();
+    pc.restartTo({ id: 'other-old', localUfrag: 'ufrag-old' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('times out when the stats carry no username fragment to tell the generation by', async () => {
+    pc.pair = { id: 'old' };
+    const { wait } = await startWait();
+    pc.setConnectionState('connecting');
+    pc.restartTo({ id: 'new' });
+    pc.setConnectionState('connected');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('times out while the old pair still carries the connection', async () => {
+    const { wait } = await startWait();
+    let settled = false;
+    wait.then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(1900);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await wait).toBe('timeout');
+  });
+
+  it('does not end on a new pair while the connection is not connected', async () => {
+    const { wait } = await startWait();
+    pc.connectionState = 'connecting';
+    pc.restartTo({ id: 'new', localUfrag: 'ufrag-new' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await wait).toBe('timeout');
+  });
+});
+
+describe('trackless outgoing microphone codec settings', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('preserves the reserved microphone answer and conforms receive placeholders to it', async () => {
+    const incoming = { mid: '1', sender: { track: null } } as unknown as RTCRtpTransceiver;
+    const outgoing = { mid: '0', sender: { track: null } } as unknown as RTCRtpTransceiver;
+    let applied = '';
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        signalingState = 'have-local-offer';
+
+        getTransceivers() {
+          return [incoming, outgoing];
+        }
+
+        async setRemoteDescription(description: RTCSessionDescriptionInit) {
+          applied = description.sdp!;
+        }
+      },
+    );
+    const transport = new PCTransport();
+    transport.reserveSender(outgoing);
+    // Put receive defaults first: treating every trackless sender as a placeholder
+    // would otherwise overwrite the microphone's negotiated Opus configuration.
+    const parsed = parse(PUBLISHER_SDP);
+    const mic = parsed.media.find((m) => `${m.mid}` === '0')!;
+    mic.fmtp.find((f) => f.payload === 111)!.config = 'minptime=10;stereo=1;usedtx=1';
+    parsed.media = [parsed.media[1], parsed.media[0], ...parsed.media.slice(2)];
+    await transport.setRemoteDescription({ type: 'answer', sdp: write(parsed) }, 1);
+    const answer = parse(applied).media;
+    expect(paramSet(fmtpOf(answer, '0', 111)!)).toContain('stereo=1');
+    expect(paramSet(fmtpOf(answer, '0', 111)!)).toContain('usedtx=1');
+    expect(fmtpOf(answer, '1', 111)).toBe(fmtpOf(answer, '0', 111));
+    transport.releaseSender(outgoing);
+    expect(placeholderMidsFromTransceivers([incoming, outgoing])).toEqual(new Set(['0', '1']));
   });
 });

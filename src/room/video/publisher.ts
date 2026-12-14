@@ -53,6 +53,39 @@ export function createVideoPublisher(room: CoreRoom, log: StructuredLogger): Vid
   const roomOptions = room.options;
 
   return {
+    prepareInitial(format, opts, req) {
+      // SVC and additional-codec policy depend on server capabilities learned after JOIN.
+      opts.videoCodec ??= defaultVideoCodec;
+      opts.backupCodec = normalizeBackupCodec(opts.backupCodec);
+      if (
+        !['vp8', 'h264'].includes(opts.videoCodec) ||
+        opts.scalabilityMode ||
+        (typeof opts.backupCodec === 'object' && opts.backupCodec.codec !== opts.videoCodec)
+      )
+        return;
+      req.width = format.width;
+      req.height = format.height;
+      if (format.frameRate && opts.videoEncoding) {
+        opts.videoEncoding = {
+          ...opts.videoEncoding,
+          maxFramerate: opts.videoEncoding.maxFramerate ?? format.frameRate,
+        };
+      }
+      const encodings = computeVideoEncodings(false, format.width, format.height, opts);
+      if (format.frameRate) {
+        for (const encoding of encodings)
+          encoding.maxFramerate = Math.min(
+            encoding.maxFramerate ?? format.frameRate,
+            format.frameRate,
+          );
+      }
+      req.layers = videoLayersFromEncodings(format.width, format.height, encodings);
+      req.simulcastCodecs = [new SimulcastCodec({ codec: opts.videoCodec, layers: req.layers })];
+      return {
+        encodings,
+        startBitrate: computeStartTargetBitrate(opts.videoCodec, opts, encodings),
+      };
+    },
     async prepare(track, opts, req) {
       // read at publish time: the e2ee extension can install after video
       if (!isE2EESimulcastSupported() && room.hasE2EESetup) {
@@ -114,7 +147,25 @@ export function createVideoPublisher(room: CoreRoom, log: StructuredLogger): Vid
       req.width = dims.width;
       req.height = dims.height;
 
-      // for svc codecs, disable simulcast and use vp8 for backup codec
+      if (isSVCCodec(videoCodec) && track.source === Track.Source.ScreenShare) {
+        // vp9 svc with screenshare cannot encode multiple spatial layers
+        // doing so reduces publish resolution to minimal resolution.
+        // With simulcast enabled this publishes one L1T3 stream per rid.
+        opts.scalabilityMode = 'L1T3';
+        // Chrome does not allow more than 5 fps with L1T3, and it has encoding bugs with L3T3
+        // It has a different path for screenshare handling and it seems to be untested/buggy
+        // As a workaround, we are setting contentHint to force it to go through the same
+        // path as regular camera video. While this is not optimal, it delivers the performance
+        // that we need
+        if ('contentHint' in track.mediaStreamTrack) {
+          track.mediaStreamTrack.contentHint = 'motion';
+          log.debug(
+            'forcing contentHint to motion for screenshare with SVC codecs',
+            getLogContextFromTrack(track),
+          );
+        }
+      }
+
       if (
         isSVCSimulcast(videoCodec, opts) &&
         (usesLegacySVCEncodings() || !isSVCSimulcastSupportedByServer(room.engine?.serverVersion))
@@ -128,23 +179,6 @@ export function createVideoPublisher(room: CoreRoom, log: StructuredLogger): Vid
 
       const svcSimulcast = isSVCSimulcast(videoCodec, opts);
       if (isSVCCodec(videoCodec) && !svcSimulcast) {
-        if (track.source === Track.Source.ScreenShare) {
-          // vp9 svc with screenshare cannot encode multiple spatial layers
-          // doing so reduces publish resolution to minimal resolution
-          opts.scalabilityMode = 'L1T3';
-          // Chrome does not allow more than 5 fps with L1T3, and it has encoding bugs with L3T3
-          // It has a different path for screenshare handling and it seems to be untested/buggy
-          // As a workaround, we are setting contentHint to force it to go through the same
-          // path as regular camera video. While this is not optimal, it delivers the performance
-          // that we need
-          if ('contentHint' in track.mediaStreamTrack) {
-            track.mediaStreamTrack.contentHint = 'motion';
-            log.debug(
-              'forcing contentHint to motion for screenshare with SVC codecs',
-              getLogContextFromTrack(track),
-            );
-          }
-        }
         // set scalabilityMode to 'L3T3_KEY' by default
         opts.scalabilityMode = opts.scalabilityMode ?? 'L3T3_KEY';
       }
@@ -159,9 +193,7 @@ export function createVideoPublisher(room: CoreRoom, log: StructuredLogger): Vid
       req.simulcastCodecs = [primaryCodec];
 
       // set up backup
-      if (opts.backupCodec === true) {
-        opts.backupCodec = { codec: defaultVideoCodec };
-      }
+      opts.backupCodec = normalizeBackupCodec(opts.backupCodec);
       if (
         opts.backupCodec &&
         videoCodec !== opts.backupCodec.codec &&
@@ -469,4 +501,11 @@ export async function handleSubscribedQualityUpdate(
       await publishAdditionalCodecForTrack(room, log, pub.videoTrack, codec, pub.options);
     }
   }
+}
+
+/** Expand the default backup policy consistently for reserved and ordinary publication. */
+function normalizeBackupCodec(
+  backup: TrackPublishOptions['backupCodec'],
+): Exclude<TrackPublishOptions['backupCodec'], true> {
+  return backup === true ? { codec: defaultVideoCodec } : backup;
 }

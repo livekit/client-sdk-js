@@ -1,11 +1,16 @@
+import { Encryption_Type, TrackInfo } from '@livekit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LogLevel, getWorkerLogLevelListenerCount, setLogLevel, workerLogger } from '../logger';
 import { Room } from '../room/Room';
-import { ParticipantEvent } from '../room/events';
+import { ParticipantEvent, RoomEvent } from '../room/events';
 import { Track } from '../room/track/Track';
 import type { VideoCodec } from '../room/track/options';
+import { subscribeToEvents } from '../utils/subscribeToEvents';
 import { E2EEManager } from './E2eeManager';
 import { BaseKeyProvider } from './KeyProvider';
+import { type E2EEManagerCallbacks, EncryptionEvent } from './events';
+import type { KeyProviderOptions } from './types';
+import { createKeyMaterialFromString } from './utils';
 
 /**
  * Install just enough of the DOM to let isE2EESupported() return true so
@@ -22,7 +27,7 @@ function installE2EEShims() {
 class FakeWorker {
   postMessage = vi.fn();
 
-  onmessage: unknown = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
 
   onerror: unknown = null;
 
@@ -143,6 +148,28 @@ describe('E2EEManager log-level listener lifecycle', () => {
  * actually want to verify: that the log-level listener wiring holds nothing
  * strongly.
  */
+describe('E2EEManager worker errors', () => {
+  it('emits an Error built from the plain object that the worker posts', () => {
+    const { room, worker, manager } = makeManager();
+    manager.setup(room);
+    const onError = vi.fn();
+    manager.on(EncryptionEvent.EncryptionError, onError);
+
+    const data = {
+      error: { name: 'Error', message: 'InvalidKey: no key', stack: 'stack from the worker' },
+      participantIdentity: 'alice',
+    };
+    worker.onmessage!({ data: { kind: 'error', data } } as MessageEvent);
+
+    const [error, identity] = onError.mock.calls[0];
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toBe('InvalidKey: no key');
+    expect(error.stack).toBe('stack from the worker');
+    expect(identity).toBe('alice');
+    manager.dispose();
+  });
+});
+
 describe('E2EEManager GC cleanup', () => {
   const startingLevel = workerLogger.getLevel();
 
@@ -235,5 +262,239 @@ describe('E2EEManager sender codec seeding', () => {
     const encode = publishVideo('vp8');
     expect(encode).toBeDefined();
     expect(encode.data.codec).toBeUndefined();
+  });
+});
+
+describe('E2EEManager receiver setup', () => {
+  function subscribe(
+    kind: Track.Kind,
+    mimeType: string,
+    receiver: Partial<RTCRtpReceiver> = {
+      createEncodedStreams: () => ({
+        readable: new ReadableStream(),
+        writable: new WritableStream(),
+      }),
+    } as unknown as RTCRtpReceiver,
+  ) {
+    const { room, worker, manager } = makeManager();
+    manager.setup(room);
+    const onError = vi.fn();
+    manager.on(EncryptionEvent.EncryptionError, onError);
+
+    const track = { kind, receiver, mediaStreamID: 'ms1', stop: vi.fn() };
+    const pub = {
+      track: track as unknown,
+      trackSid: 'TR_alice',
+      trackInfo: new TrackInfo({ sid: 'TR_alice', mimeType, encryption: Encryption_Type.GCM }),
+      setTrack: vi.fn(),
+      setSubscribed: vi.fn(),
+    };
+    room.emit(RoomEvent.TrackSubscribed, track as any, pub as any, { identity: 'alice' } as any);
+
+    const decode = worker.postMessage.mock.calls
+      .map(([m]) => m)
+      .find((m: any) => m?.kind === 'decode');
+    return { manager, track, pub, onError, decode };
+  }
+
+  it.each([
+    { kind: Track.Kind.Audio, mimeType: '' },
+    { kind: Track.Kind.Video, mimeType: '' },
+    { kind: Track.Kind.Video, mimeType: 'vp8' },
+  ])(
+    'decrypts $kind with mimeType "$mimeType" without a codec hint',
+    async ({ kind, mimeType }) => {
+      const { manager, pub, onError, decode } = subscribe(kind, mimeType);
+      await Promise.resolve();
+
+      expect(decode?.data).toMatchObject({ participantIdentity: 'alice', encrypted: true });
+      expect(decode.data.codec).toBeUndefined();
+      expect(pub.setTrack).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+      manager.dispose();
+    },
+  );
+
+  it('drops the track and reports an EncryptionError when the receiver cannot be set up', async () => {
+    const receiver = {
+      createEncodedStreams: () => {
+        throw new Error('streams already created');
+      },
+    } as unknown as RTCRtpReceiver;
+    const { manager, track, pub, onError } = subscribe(Track.Kind.Video, 'video/vp8', receiver);
+    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+
+    expect(track.stop).toHaveBeenCalled();
+    expect(pub.setTrack).toHaveBeenCalledWith(undefined);
+    expect(pub.setSubscribed).toHaveBeenCalledWith(false);
+    const [error, identity] = onError.mock.calls[0];
+    expect(error.message).toContain('TR_alice');
+    expect(identity).toBe('alice');
+    manager.dispose();
+  });
+
+  it('keeps a replacement track when the failed setup settles after it', async () => {
+    const receiver = {
+      createEncodedStreams: () => {
+        throw new Error('streams already created');
+      },
+    } as unknown as RTCRtpReceiver;
+    const { manager, track, pub, onError } = subscribe(Track.Kind.Video, 'video/vp8', receiver);
+    pub.track = { kind: Track.Kind.Video };
+    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+
+    expect(track.stop).not.toHaveBeenCalled();
+    expect(pub.setTrack).not.toHaveBeenCalled();
+    expect(pub.setSubscribed).not.toHaveBeenCalled();
+    manager.dispose();
+  });
+});
+
+describe('E2EEManager local encryption state', () => {
+  it('posts the local state from setLocalParticipantCryptorEnabled', () => {
+    // Create a manager with a worker that records its messages
+    const { room, worker, manager } = makeManager();
+    manager.setup(room);
+
+    // Enable encryption for the local participant
+    manager.setLocalParticipantCryptorEnabled(true);
+
+    // The worker got an enable message that is marked as local
+    expect(worker.postMessage).toHaveBeenCalledWith({
+      kind: 'enable',
+      data: { enabled: true, participantIdentity: '', local: true },
+    });
+
+    manager.dispose();
+  });
+
+  it('posts the local state from the deprecated setParticipantCryptorEnabled', () => {
+    // Create a manager with a worker that records its messages
+    const { room, worker, manager } = makeManager();
+    manager.setup(room);
+
+    // Enable encryption with the deprecated method, which ignores the identity
+    manager.setParticipantCryptorEnabled(true, 'someone-else'); /* <-- DIFFERENCE */
+
+    // The worker got an enable message that is marked as local
+    expect(worker.postMessage).toHaveBeenCalledWith({
+      kind: 'enable',
+      data: { enabled: true, participantIdentity: '', local: true },
+    });
+
+    manager.dispose();
+  });
+
+  it('emits the local status once when the worker confirms the same state twice', async () => {
+    // Create a manager with a worker that records its messages
+    const { room, worker, manager } = makeManager();
+    manager.setup(room);
+    const managerEvents = subscribeToEvents<E2EEManagerCallbacks>(manager, [
+      EncryptionEvent.ParticipantEncryptionStatusChanged,
+    ]);
+    const workerReplies = worker.onmessage as (ev: { data: unknown }) => void;
+
+    // The worker confirms that local encryption is enabled
+    workerReplies({
+      data: { kind: 'enable', data: { enabled: true, participantIdentity: '', local: true } },
+    });
+
+    // The manager reports the new status
+    const enabled = await managerEvents.waitFor(EncryptionEvent.ParticipantEncryptionStatusChanged);
+    expect(enabled).toStrictEqual(true);
+
+    // The worker confirms the same state again, as it does after the room connects
+    workerReplies({
+      data: { kind: 'enable', data: { enabled: true, participantIdentity: 'me', local: true } },
+    });
+
+    // The manager does not report the status a second time
+    expect(
+      managerEvents.areThereBufferedEvents(EncryptionEvent.ParticipantEncryptionStatusChanged),
+    ).toStrictEqual(false);
+
+    manager.dispose();
+  });
+});
+
+describe('E2EEManager key posting', () => {
+  class TestKeyProvider extends BaseKeyProvider {
+    async setKey(passphrase: string, keyIndex: number, participantIdentity?: string) {
+      this.onSetEncryptionKey(
+        await createKeyMaterialFromString(passphrase),
+        participantIdentity,
+        keyIndex,
+      );
+    }
+  }
+
+  function makeKeyManager(options: Partial<KeyProviderOptions>) {
+    installE2EEShims();
+    const room = new Room();
+    room.localParticipant.identity = 'me';
+    const worker = new FakeWorker();
+    const keyProvider = new TestKeyProvider(options);
+    const manager = new E2EEManager({ keyProvider, worker: worker as unknown as Worker }, false);
+    return { room, worker, keyProvider, manager };
+  }
+
+  function takePostedKeys(worker: FakeWorker) {
+    const postedKeys = worker.postMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m: any) => m?.kind === 'setKey')
+      .map((m: any) => [m.data.keyIndex, m.data.updateCurrentKeyIndex]);
+    worker.postMessage.mockClear();
+    return postedKeys;
+  }
+
+  it.each([{ sharedKey: true }, { sharedKey: false }])(
+    'does not re-send keys on an enable acknowledgement (sharedKey: $sharedKey)',
+    async (options) => {
+      const { room, worker, keyProvider, manager } = makeKeyManager(options);
+      manager.setup(room);
+      const participantIdentity = options.sharedKey ? undefined : 'me';
+      await keyProvider.setKey('first', 0, participantIdentity);
+      await keyProvider.setKey('second', 1, participantIdentity);
+      takePostedKeys(worker);
+
+      worker.onmessage?.(
+        new MessageEvent('message', {
+          data: { kind: 'enable', data: { enabled: true, participantIdentity: 'me', local: true } },
+        }),
+      );
+
+      expect(takePostedKeys(worker)).toEqual([]);
+      manager.dispose();
+    },
+  );
+
+  it('posts the keys set before setup on the first SignalConnected only', async () => {
+    const { room, worker, keyProvider, manager } = makeKeyManager({ sharedKey: true });
+    await keyProvider.setKey('first', 0);
+    await keyProvider.setKey('second', 1);
+    manager.setup(room);
+    takePostedKeys(worker);
+
+    room.emit(RoomEvent.SignalConnected);
+    expect(takePostedKeys(worker)).toEqual([
+      [0, false],
+      [1, true],
+    ]);
+
+    room.emit(RoomEvent.SignalConnected);
+    expect(takePostedKeys(worker)).toEqual([]);
+    manager.dispose();
+  });
+
+  it('does not re-send on SignalConnected the keys set after setup', async () => {
+    const { room, worker, keyProvider, manager } = makeKeyManager({ sharedKey: true });
+    await keyProvider.setKey('first', 0);
+    manager.setup(room);
+    await keyProvider.setKey('second', 1);
+    expect(takePostedKeys(worker)).toEqual([[1, true]]);
+
+    room.emit(RoomEvent.SignalConnected);
+    expect(takePostedKeys(worker)).toEqual([[0, false]]);
+    manager.dispose();
   });
 });

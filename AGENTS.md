@@ -24,6 +24,17 @@ selection. Cancellation must cover continuations after awaited cleanup and late 
 engine close removes room listeners, so room-event guards cannot catch those continuations.
 Regression tests live in `RTCEngine.test.ts` and `SignalClient.test.ts`.
 
+Each region attempt of a full reconnect has its own `AbortSignal`, passed as the second argument of
+`EngineEvent.SignalRestarted`. The engine aborts it when the next attempt begins (next region or a
+later restart) and on close. `CoreRoom.handleSignalRestarted` awaits a republish, so it checks that
+signal before it reports the recovery. Failover regression tests live in `Room.test.ts`.
+
+The local identity is known before each join response: `attemptConnection` sets it from the token
+(`sub`, or `jti` if `sub` is empty, as the server reads it), and a full reconnect keeps the
+session's. `RTCEngine.join` emits `SignalConnected` before the room sees the response, and
+`LocalParticipant.handleSignalConnected` applies it and releases waiting publishes. So that handler
+ignores a response with another identity, and `applyJoinResponse` then rejects it.
+
 ### Data transport APIs
 
 LiveKit has four data transport mechanisms, each suited to different patterns:
@@ -64,6 +75,25 @@ user-facing API.
 - **Run all tests:** `npx vitest run`
 - **Run specific test file:** `npx vitest run path/to/file.test.ts`
 - **Format:** `npm run format`
+- **Published types:** `pnpm check:published-types` (after `pnpm build`) installs the packed tarball
+  into a temp project outside the repo and type-checks every entry with `skipLibCheck` off and
+  `exactOptionalPropertyTypes` on. Declarations must name only packages in `dependencies`, and their
+  `@types/*` packages must be there too. Import `Throws` from `src/utils/throws.ts`, never from
+  `@livekit/throws-transformer` (a devDependency). If `dist` still shows an old inferred type after
+  a type-only change, delete `node_modules/.cache/rollup-plugin-typescript2`: its cache misses those.
+
+- **Public tests:** `tests/public` is the compatibility contract. `pnpm test:public` runs it against
+  the current source. `pnpm check:breaks` (break-check) restores the folder from the newest release
+  tag and runs it again: a failing restored test needs a `major` changeset. Tests there import only
+  from `src/index` and `src/core`. Record a new value export in `tests/public/exports.json`.
+  break-check needs a clean working tree, untracked files included.
+
+- **Browser APIs in dependencies:** Babel converts syntax only and adds no polyfills, so a
+  dependency that calls a newer runtime API breaks the browsers in `browserslist`. The
+  `machina-browser-compat` plugin in `rollup.config.js` rewrites machina's `Object.hasOwn` and
+  `WeakRef` calls in the main bundle. If a machina upgrade changes those calls, the build fails.
+  The core entry leaves machina external, so the rewrite does not reach it.
+  `isBrowserSupported()` reports that: it requires both APIs only where machina is not rewritten.
 
 ## Examples
 
@@ -208,9 +238,19 @@ Managers (e.g. `RpcClientManager`, `RpcServerManager`, `OutgoingDataTrackManager
 
 ## Code style notes
 
+- `LocalTrack._constraints` are what a restart asks for. The constructor, `restart()` and
+  `replaceTrack()` set them. `setMediaStreamTrack` must not set them. The constructor queues it
+  under `trackChangeLock`, so it runs after the constructor. There it replaces the device that
+  `createLocalTracks` pins.
+
 - The codebase uses a `@throws-transformer` that converts `throw` statements into typed error
   return types. Panics (programmer errors) are annotated with `// @throws-transformer ignore`.
 - `Future<T, E>` is a local utility similar to a deferred promise — it exposes
   `resolve`/`reject` callbacks and a `.promise` property.
 - Error classes use a `Reasoned` pattern: `DataTrackSubscribeError<Reason>` with a `reason` enum
   and static factory methods (`.timeout()`, `.cancelled()`, `.disconnected()`).
+- Browser version checks are helpers named for the behavior (`supportsPauseUpstream()`), not inline
+  compares. WebKit thresholds go through `compareWebKitVersion()` in `src/room/utils.ts`. It returns
+  `undefined` when the user agent cannot tell: in-app web views send no `Version/` token, iPadOS
+  sends a Mac user agent, and iOS 26 and later freeze the OS version at 18.6. The helper then probes
+  a feature that shipped in the same WebKit release, or returns a stated default.

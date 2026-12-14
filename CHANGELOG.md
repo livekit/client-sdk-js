@@ -1,5 +1,160 @@
 # Change Log
 
+## 2.26.3
+
+### Patch Changes
+
+- Check that the identity in a join response matches the token. `connect()` now sets the local participant identity from the token before the join response arrives. - [#2337](https://github.com/livekit/client-sdk-js/pull/2337) ([@lukasIO](https://github.com/lukasIO))
+- E2EE receiver setup no longer needs a mime type in the track info. Without one, the worker falls back to detecting the codec from the frames. If decryption cannot be set up for a remote track, the SDK unsubscribes from the track and emits an `EncryptionError`. - [#2338](https://github.com/livekit/client-sdk-js/pull/2338) ([@lukasIO](https://github.com/lukasIO))
+- Stop applying Firefox workarounds to Firefox on iOS, which runs WebKit, and detect the literal `default` audio device from the device list instead of the browser name - [#2312](https://github.com/livekit/client-sdk-js/pull/2312) ([@lukasIO](https://github.com/lukasIO))
+- Resume and full reconnect no longer wait a fixed 2 s before checking the peer connections. A resume waits until each transport is connected over a candidate pair of the new ICE generation. A resume without that evidence, for example in a browser whose stats carry no candidate `usernameFragment`, now waits 3 s instead of the previous 2 s. A full reconnect waits for its fresh transports to connect directly. - [#2320](https://github.com/livekit/client-sdk-js/pull/2320) ([@lukasIO](https://github.com/lukasIO))
+- When a participant update changes the encryption of a subscribed remote track, the e2ee worker now applies the new state, so the worker decrypts exactly the tracks that `isEncrypted` reports as encrypted. `ParticipantEncryptionStatusChanged` now fires whenever `participant.isEncrypted` changes, with that value, and no longer repeats an unchanged state. - [#2336](https://github.com/livekit/client-sdk-js/pull/2336) ([@lukasIO](https://github.com/lukasIO))
+- Send the server time of the last pong on a signal resume, so the server can replay the participant disconnects that the client missed while offline - [#2314](https://github.com/livekit/client-sdk-js/pull/2314) ([@boks1971](https://github.com/boks1971))
+
+## 2.26.2
+
+### Patch Changes
+
+- Enabling the microphone during the negotiation of another track no longer fails with a `NegotiationError` ("SDP is modified in a non-acceptable way") - [#2325](https://github.com/livekit/client-sdk-js/pull/2325) ([@lukasIO](https://github.com/lukasIO))
+- Fix `pauseUpstream()` throwing "not supported on Safari < 12" in in-app web views on iOS and iPadOS, detect the WebKit version for SVC and E2EE simulcast in iPad web views, and apply the Safari workarounds to every browser on iOS - [#2311](https://github.com/livekit/client-sdk-js/pull/2311) ([@lukasIO](https://github.com/lukasIO))
+
+## 2.26.1
+
+### Patch Changes
+
+- `setMicrophoneEnabled()` announces the microphone publication (muted) while the device is still being captured, so the published track attaches without another publication negotiation and unmutes when media starts. - [#2292](https://github.com/livekit/client-sdk-js/pull/2292) ([@xianshijing-lk](https://github.com/xianshijing-lk))
+  
+  `publishTrack()` called before `connect()` sends microphone and camera tracks with the join request, so they are published as soon as the room connects.
+  
+  Install preconnect-buffer listeners before emitting LocalTrackPublished so synchronous subscription notifications are handled and listeners are cleaned up for ordinary and prepared publications.
+- Forward the React Native OS version in client info. - [#2319](https://github.com/livekit/client-sdk-js/pull/2319) ([@xianshijing-lk](https://github.com/xianshijing-lk))
+
+## 2.26.0
+
+### Minor Changes
+
+- Add `threadId` to `TokenSourceFetchOptions`, dispatching the agent against an existing durable thread via `RoomAgentDispatch.thread_id` - [#2297](https://github.com/livekit/client-sdk-js/pull/2297) ([@1egoman](https://github.com/1egoman))
+
+### Patch Changes
+
+- Report E2EE worker errors on Safari 16, where the worker cannot post an `Error` object to the page - [#2294](https://github.com/livekit/client-sdk-js/pull/2294) ([@lukasIO](https://github.com/lukasIO))
+- Leave test files and test helpers out of the published `src` folder. - [#2290](https://github.com/livekit/client-sdk-js/pull/2290) ([@lukasIO](https://github.com/lukasIO))
+- Fix an aborted connect and the features that need a UUID (data streams, RPC, chat, E2EE data) on Safari before 15.4 - [#2293](https://github.com/livekit/client-sdk-js/pull/2293) ([@lukasIO](https://github.com/lukasIO))
+- If the region settings endpoint is unreachable, use the expired region list instead of failing the connection. - [#2291](https://github.com/livekit/client-sdk-js/pull/2291) ([@lukasIO](https://github.com/lukasIO))
+- Publish VP9/AV1 screen shares as L1T3 simulcast when simulcast is enabled, announcing it to the server as one spatial layer per stream - [#2309](https://github.com/livekit/client-sdk-js/pull/2309) ([@cnderrauber](https://github.com/cnderrauber))
+
+## 2.25.0
+
+### Minor Changes
+
+- Rebuild transcription events from `lk.transcription` data streams and advertise client protocol 3 - [#2093](https://github.com/livekit/client-sdk-js/pull/2093) ([@1egoman](https://github.com/1egoman))
+
+### Patch Changes
+
+- Retransmit lost audio in single peer connection mode when RED is off, for example with E2EE. - [#2270](https://github.com/livekit/client-sdk-js/pull/2270) ([@jamesdawsonWD](https://github.com/jamesdawsonWD))
+- Await `AudioContext.setSinkId()` when switching the audio output with `webAudioMix` enabled, so the switch only resolves (and emits `ActiveDeviceChanged`) once routing succeeds, and routing failures reject instead of becoming unhandled rejections - [#2276](https://github.com/livekit/client-sdk-js/pull/2276) ([@1egoman](https://github.com/1egoman))
+- Deprecate the `TranscriptionReceived` room, participant and track events and the `TranscriptionSegment` type in favor of a text stream handler for the `lk.transcription` topic - [#2093](https://github.com/livekit/client-sdk-js/pull/2093) ([@1egoman](https://github.com/1egoman))
+- Room events emitted right after a reconnect are no longer held back. The room went back to `Connected` and emitted `Reconnected` while the engine still reported a pending reconnect until its attempt settled, so events such as `RoomMetadataChanged` or `ActiveSpeakersChanged` sent in that window were buffered and never emitted. - [#2186](https://github.com/livekit/client-sdk-js/pull/2186) ([@ANDROIDHASSAN](https://github.com/ANDROIDHASSAN))
+- Keep the last transceiver of the publisher connection when you unpublish its track. A stop of the only transceiver made the browser drop the transport of the connection, and the next publish sent no media. - [#2282](https://github.com/livekit/client-sdk-js/pull/2282) ([@lukasIO](https://github.com/lukasIO))
+- Keep the last audio transceiver and the last video transceiver of the publisher connection when you unpublish their tracks. After a stop of all transceivers, some browsers gave the next track new header extension ids, and the publish failed. - [#2284](https://github.com/livekit/client-sdk-js/pull/2284) ([@lukasIO](https://github.com/lukasIO))
+- Reject with a `TrackInvalidError` for a track stopped during a processor restart or `setProcessor()` - [#2280](https://github.com/livekit/client-sdk-js/pull/2280) ([@lukasIO](https://github.com/lukasIO))
+- Stop the transceivers of a track when you unpublish it or when the server rejects its publish. Chrome then frees their encoders (about 95 MB per screen share) before the room disconnects. This needs a server with protocol 19 or higher; with an older server the transceivers stay inactive as before. - [#2249](https://github.com/livekit/client-sdk-js/pull/2249) ([@lukasIO](https://github.com/lukasIO))
+- Add internal `setWrapperSdkInfo` so SDKs built on top of livekit-client (e.g. Unity WebGL) report their own SDK and version in `ClientInfo`, with livekit-client's version in `other_sdks` - [#2265](https://github.com/livekit/client-sdk-js/pull/2265) ([@MaxHeimbrock](https://github.com/MaxHeimbrock))
+
+## 2.24.1
+
+### Patch Changes
+
+- Stop re-sending the whole keyring to the E2EE worker on each `enable` acknowledgement, which made the worker re-derive every key once per remote publication and delayed new keys behind that work. On `SignalConnected`, only post the keys the worker has not received yet. Log the per-frame missing key warning only when the throttled `MissingKey` error is emitted. - [#2250](https://github.com/livekit/client-sdk-js/pull/2250) ([@facupedrazzini](https://github.com/facupedrazzini))
+
+- Fix connecting on browsers without `Object.hasOwn` or `WeakRef` (Safari before 15.4) - [#2258](https://github.com/livekit/client-sdk-js/pull/2258) ([@lukasIO](https://github.com/lukasIO))
+
+- Report `REACT_NATIVE` as the SDK in the v1 join request's `ClientInfo`, matching the `sdk=reactnative` query param sent on the v0 signal path - [#2262](https://github.com/livekit/client-sdk-js/pull/2262) ([@MaxHeimbrock](https://github.com/MaxHeimbrock))
+
+- Guard `instanceof Event` in the signal connect abort handler so React Native (no global `Event`) can still time out a hanging signal dial instead of throwing `ReferenceError`. - [#2224](https://github.com/livekit/client-sdk-js/pull/2224) ([@ninglinLiu](https://github.com/ninglinLiu))
+
+- `performRpc` now rejects with the new `CONNECTION_CLOSED` (1506) error when the local participant disconnects from the room. Previously a pending call stayed pending until its `responseTimeout`, then rejected with `RESPONSE_TIMEOUT`. - [#2251](https://github.com/livekit/client-sdk-js/pull/2251) ([@u9g](https://github.com/u9g))
+
+## 2.24.0
+
+### Minor Changes
+
+- Create the publisher data channels as negotiated (fixed IDs) in single peer connection mode when the server supports it (protocol 18), saving the data channel open round trip. Falls back to in-band channels against older servers. - [#2160](https://github.com/livekit/client-sdk-js/pull/2160) ([@lukasIO](https://github.com/lukasIO))
+
+- Split `Room` into `CoreRoom` plus extensions. `createRoom(options, [extensions])` from `livekit-client/core` builds a room with only the extensions an application needs; `e2ee`, `frameMetadata` and `dataStreams` take their options directly. `Room.dispose()` releases a room for good. Video publishing (camera, screen share, simulcast, SVC, backup codecs) is the `video` extension; receiving video stays in core. The new `livekit-client/core` entry (ESM only, experimental) exports `CoreRoom` and the extensions. `simulateParticipants` and the legacy chat messages are extensions too; the core entry does not offer legacy chat. - [#2141](https://github.com/livekit/client-sdk-js/pull/2141) ([@lukasIO](https://github.com/lukasIO))
+
+### Patch Changes
+
+- If the server disconnects the participant while `room.connect()` is still waiting for the transports (e.g. a `DUPLICATE_IDENTITY` leave), the connection attempt is now cancelled. Previously it kept waiting until `peerConnectionTimeout`, then failed over to another region and rejoined with the same token after the room had already emitted `Disconnected`; `room.disconnect()` could not stop it because the room already looked disconnected. - [#2177](https://github.com/livekit/client-sdk-js/pull/2177) ([@tobelesa](https://github.com/tobelesa))
+
+- Cancel an incoming data stream when its reader stops early (an aborted `signal`, a `break` out of `for await`, or a read error), so the stream is unregistered and later packets for it are dropped instead of buffering until the trailer arrives. A reader can no longer resume a stream after leaving its iteration early. - [#2168](https://github.com/livekit/client-sdk-js/pull/2168) ([@1egoman](https://github.com/1egoman))
+
+- Conform placeholder fmtp for codecs without an fmtp line - [#2182](https://github.com/livekit/client-sdk-js/pull/2182) ([@eleboucher](https://github.com/eleboucher))
+
+- add datatrack data channel to sync state info - [#2159](https://github.com/livekit/client-sdk-js/pull/2159) ([@lukasIO](https://github.com/lukasIO))
+
+- Fix data packet decryption after the sender ratchets its key: `DataCryptor` now retries with the ratcheted key instead of the stored one - [#2188](https://github.com/livekit/client-sdk-js/pull/2188) ([@ninglinLiu](https://github.com/ninglinLiu))
+
+- Mark data track unpublished after republish fail - [#2170](https://github.com/livekit/client-sdk-js/pull/2170) ([@1egoman](https://github.com/1egoman))
+
+- Fix an unhandled promise rejection when the signal passed to `dataTracks.getDeferred()` aborts, even though the caller catches the rejected promise. - [#2156](https://github.com/livekit/client-sdk-js/pull/2156) ([@Abhishek-B-R](https://github.com/Abhishek-B-R))
+
+- Stop playing a remote audio track in Chrome once it is detached. - [#2234](https://github.com/livekit/client-sdk-js/pull/2234) ([@murilo-teleo](https://github.com/murilo-teleo))
+
+- Fix a memory leak where a `Room` was never garbage collected after the application dropped it. - [#2222](https://github.com/livekit/client-sdk-js/pull/2222) ([@1egoman](https://github.com/1egoman))
+
+- Keep the H.264 PPS id readable in E2EE keyframes, so that Chrome no longer drops keyframes from encoders such as Intel Quick Sync - [#2181](https://github.com/livekit/client-sdk-js/pull/2181) ([@lukasIO](https://github.com/lukasIO))
+
+- fix(e2ee): keep the encryption state of received tracks per track - [#2246](https://github.com/livekit/client-sdk-js/pull/2246) ([@lukasIO](https://github.com/lukasIO))
+
+- fix(e2ee): track the local encryption state separately from remote participants - [#2245](https://github.com/livekit/client-sdk-js/pull/2245) ([@lukasIO](https://github.com/lukasIO))
+
+- Speed up the emulation prevention step for encrypted H.264 and H.265 frames. `writeRbsp` now returns the input unchanged when no byte needs escaping, and otherwise copies runs of bytes instead of building a JS array. The output does not change. - [#2184](https://github.com/livekit/client-sdk-js/pull/2184) ([@lukasIO](https://github.com/lukasIO))
+
+- Stop `Room.getLocalDevices()` without a kind from calling `getUserMedia` when every device is already listed with a label. - [#2232](https://github.com/livekit/client-sdk-js/pull/2232) ([@RaphaelFakhri](https://github.com/RaphaelFakhri))
+
+- Ignore a late participant update for an older session of a remote participant, so it no longer removes or replaces the participant's current session in `room.remoteParticipants`. - [#2229](https://github.com/livekit/client-sdk-js/pull/2229) ([@Brian-1812](https://github.com/Brian-1812))
+
+- Follow a full reconnect that happens during the initial connection (e.g. after the server moves a client off dead UDP) instead of timing out on the closed transports and tearing down the recovered session. The room stays `Connecting` while a resume, a restart or a browser offline event happens inside `connect()` and emits no `SignalReconnecting`, `Reconnecting` or `Reconnected`. Also stop polling the transports after the connection timeout, and reject an already-aborted transport wait as cancelled instead of leaving it pending. - [#2135](https://github.com/livekit/client-sdk-js/pull/2135) ([@rafaelhutter](https://github.com/rafaelhutter))
+
+- Limit each remote participant to 500 concurrently open incoming data streams by default. Headers for new streams beyond the limit are dropped with an error log, so a participant can no longer exhaust a receiver's memory by opening streams it never closes. The limit can be changed with the `dataStream.maxOpenStreamsPerParticipant` room option. - [#2214](https://github.com/livekit/client-sdk-js/pull/2214) ([@1egoman](https://github.com/1egoman))
+
+- Fixes an issue where if a data stream runs into a terminal error, any packets delivered afterwards will be treated as if the stream doesn't exist (and not throw a sync error) - [#2167](https://github.com/livekit/client-sdk-js/pull/2167) ([@1egoman](https://github.com/1egoman))
+
+- Apply the `peerConnectionTimeout` connect option to the negotiation deadline - [#2189](https://github.com/livekit/client-sdk-js/pull/2189) ([@ninglinLiu](https://github.com/ninglinLiu))
+
+- Fix the microphone pre-connect buffer never starting when `preConnectBuffer` is passed via publish options. - [#2252](https://github.com/livekit/client-sdk-js/pull/2252) ([@1egoman](https://github.com/1egoman))
+
+- fix published type declarations for consumers with `skipLibCheck: false` or `exactOptionalPropertyTypes` - [#2175](https://github.com/livekit/client-sdk-js/pull/2175) ([@lukasIO](https://github.com/lukasIO))
+
+- Stop a disconnected `SignalClient` from logging a spurious "ping timeout triggered" warning 15 s after `room.disconnect()`. - [#2239](https://github.com/livekit/client-sdk-js/pull/2239) ([@Brian-1812](https://github.com/Brian-1812))
+
+- Stop logging `error reading from signal stream` at error level when the signal socket was closed by the client or replaced; the read failure is now logged at debug level with the ignored close - [#2192](https://github.com/livekit/client-sdk-js/pull/2192) ([@ninglinLiu](https://github.com/ninglinLiu))
+
+- The debug log for a ratcheted E2EE key no longer includes the ratchet result, so the chain key and the new key material stay out of the console and out of log extensions. - [#2213](https://github.com/livekit/client-sdk-js/pull/2213) ([@lukasIO](https://github.com/lukasIO))
+
+- Keep `engine.pendingReconnect` accurate across reconnect attempts. A failed attempt no longer clears the handle of the retry it just scheduled (which made `pendingReconnect` read `false` while a retry was pending), and the flag now clears as soon as the reconnect timer is cleared. Buffered room events are also flushed when the engine finishes restarting if the room already reports connected. - [#2193](https://github.com/livekit/client-sdk-js/pull/2193) ([@1egoman](https://github.com/1egoman))
+
+- Emit `Reconnected` once and keep room metadata and recording changes when a full reconnect fails over to another region - [#2165](https://github.com/livekit/client-sdk-js/pull/2165) ([@lukasIO](https://github.com/lukasIO))
+
+- Fix dynacast never pausing video layers on React Native: save sender encodings before skipping the stats monitor - [#2163](https://github.com/livekit/client-sdk-js/pull/2163) ([@davidliu](https://github.com/davidliu))
+
+- Wait for the first frame of a screen share before reading its dimensions, so its simulcast layers are announced at the size the capture delivers instead of the requested resolution. - [#2217](https://github.com/livekit/client-sdk-js/pull/2217) ([@CSantosM](https://github.com/CSantosM))
+
+- Ignore signal messages received after the WebSocket is closed on React Native - [#2173](https://github.com/livekit/client-sdk-js/pull/2173) ([@davidliu](https://github.com/davidliu))
+
+- fix(room): skip a deferred track the server stopped sending - [#2225](https://github.com/livekit/client-sdk-js/pull/2225) ([@lukasIO](https://github.com/lukasIO))
+
+- Keep the mid to track id mapping of the current publisher answer when an answer to an older offer or an answer with an empty mapping arrives in single peer connection mode, so remote tracks whose `track` event fires later are no longer dropped - [#2196](https://github.com/livekit/client-sdk-js/pull/2196) ([@ninglinLiu](https://github.com/ninglinLiu))
+
+- If `room.disconnect()` runs during the signal join, the connection attempt now rejects as cancelled instead of with a `TypeError`. A stale connection attempt no longer closes the engine of a newer connection or disconnects the room. - [#2151](https://github.com/livekit/client-sdk-js/pull/2151) ([@lukasIO](https://github.com/lukasIO))
+
+- Fix `TokenSource` caching: a failed fetch no longer leaves the previous response cached under the new options, and `participantAttributes` is compared by content - [#2198](https://github.com/livekit/client-sdk-js/pull/2198) ([@ninglinLiu](https://github.com/ninglinLiu))
+
+- Document that `RemoteTrackPublication.videoQuality` returns the quality requested with `setVideoQuality()`. It does not show the layer that adaptive stream or network bandwidth selects. - [#2220](https://github.com/livekit/client-sdk-js/pull/2220) ([@Brian-1812](https://github.com/Brian-1812))
+
+- Reject `WebSocketStream.opened` when the socket closes before it opens, so that a failed, timed-out or aborted signal (re)connect on React Native no longer holds the connection lock. - [#2179](https://github.com/livekit/client-sdk-js/pull/2179) ([@sarankumar1325](https://github.com/sarankumar1325))
+
 ## 2.23.0
 
 ### Minor Changes

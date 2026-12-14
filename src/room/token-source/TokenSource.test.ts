@@ -163,6 +163,57 @@ describe('TokenSource.endpoint', () => {
     }
   });
 
+  it('carries threadId as the agent dispatch thread_id', async () => {
+    const { teardown, fetchMock } = mockGlobalFetchResponse();
+
+    try {
+      const tokenSource = TokenSource.endpoint('https://example.com/my/token/endpoint');
+      await tokenSource.fetch({ agentName: 'agent', threadId: 'AT_QSDoLPvYKVYY' });
+      const body = JSON.parse((fetchMock.lastCall![1] as RequestInit).body as string);
+      expect(body.room_config.agents[0]).toStrictEqual({
+        agent_name: 'agent',
+        thread_id: 'AT_QSDoLPvYKVYY',
+      });
+    } finally {
+      teardown();
+    }
+  });
+
+  it('skips agent dispatch fields explicitly set to undefined', async () => {
+    const { teardown, fetchMock } = mockGlobalFetchResponse();
+
+    try {
+      const tokenSource = TokenSource.endpoint('https://example.com/my/token/endpoint');
+      // An unset thread id paired with an agent name: the dispatch carries only the agent name, and
+      // the request serializes (protobuf rejects `undefined` for the string field otherwise).
+      await tokenSource.fetch({ agentName: 'agent', threadId: undefined });
+      const body = JSON.parse((fetchMock.lastCall![1] as RequestInit).body as string);
+      expect(body.room_config.agents[0]).toStrictEqual({ agent_name: 'agent' });
+    } finally {
+      teardown();
+    }
+  });
+
+  it('creates no agent dispatch when every agent field is undefined', async () => {
+    const { teardown, fetchMock } = mockGlobalFetchResponse();
+
+    try {
+      const tokenSource = TokenSource.endpoint('https://example.com/my/token/endpoint');
+      await tokenSource.fetch({
+        roomName: 'my-room',
+        agentName: undefined,
+        agentMetadata: undefined,
+        deployment: undefined,
+        threadId: undefined,
+      });
+      const body = JSON.parse((fetchMock.lastCall![1] as RequestInit).body as string);
+      expect(body.room_name).toStrictEqual('my-room');
+      expect(body.room_config).toBeUndefined();
+    } finally {
+      teardown();
+    }
+  });
+
   it('deserializes response with extra unknown fields without error', async () => {
     const { teardown } = mockGlobalFetchResponse({
       server_url: 'wss://localhost:7000',
@@ -289,6 +340,35 @@ describe('TokenSourceConfigurable caching behavior (via TokenSource.custom)', ()
     // Changing participantIdentity should invalidate cache
     await tokenSource.fetch({ ...baseOptions, participantIdentity: 'different-identity' });
     expect(customFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not refetch when participantAttributes is an equal new object', async () => {
+    const customFn = vi.fn().mockResolvedValue(makeResponseObject());
+    const tokenSource = TokenSource.custom(customFn);
+
+    await tokenSource.fetch({ roomName: 'room', participantAttributes: { key: 'value' } });
+    await tokenSource.fetch({ roomName: 'room', participantAttributes: { key: 'value' } });
+
+    expect(customFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not return the previous response for options whose fetch failed', async () => {
+    const roomA = makeResponseObject();
+    const customFn = vi
+      .fn()
+      .mockResolvedValueOnce(roomA)
+      .mockRejectedValueOnce(new Error('token server unavailable'))
+      .mockResolvedValueOnce(makeResponseObject(TOKENS.VALID_NO_NBF));
+    const tokenSource = TokenSource.custom(customFn);
+
+    await tokenSource.fetch({ roomName: 'room-a' });
+    await expect(tokenSource.fetch({ roomName: 'room-b' })).rejects.toThrow(
+      'token server unavailable',
+    );
+    const roomB = await tokenSource.fetch({ roomName: 'room-b' });
+
+    expect(customFn).toHaveBeenCalledTimes(3);
+    expect(roomB.participantToken).toStrictEqual(TOKENS.VALID_NO_NBF);
   });
 
   it('getCachedResponseJwtPayload returns null before first fetch', () => {

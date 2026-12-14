@@ -6,11 +6,10 @@ import {
   DisconnectReason,
   Transcription as TranscriptionModel,
 } from '@livekit/protocol';
-import { type Throws } from '@livekit/throws-transformer/throws';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import TypedPromise from '../utils/TypedPromise';
-import { getBrowser } from '../utils/browserParser';
-import type { BrowserDetails } from '../utils/browserParser';
+import { type BrowserDetails, getBrowser } from '../utils/browserParser';
+import { type Throws } from '../utils/throws';
 import { clientProtocol, protocolVersion, version } from '../version';
 import { type ConnectionError, ConnectionErrorReason } from './errors';
 import type { LocalParticipant } from './participant/LocalParticipant';
@@ -69,7 +68,7 @@ export function supportsAV1(): boolean {
   if (!('getCapabilities' in RTCRtpSender)) {
     return false;
   }
-  if (isSafari() || isFireFox()) {
+  if (isSafariBased() || isFireFox()) {
     // Safari 17 on iPhone14 reports AV1 capability, but does not actually support it
     // Firefox does support AV1, but SVC publishing is not supported
     return false;
@@ -96,20 +95,9 @@ export function supportsVP9(): boolean {
     // https://bugzilla.mozilla.org/show_bug.cgi?id=1633876
     return false;
   }
-  if (isSafari()) {
-    const browser = getBrowser();
-    if (browser?.version && compareVersions(browser.version, '16') < 0) {
-      // Safari 16 and below does not support VP9
-      return false;
-    }
-    if (
-      browser?.os === 'iOS' &&
-      browser?.osVersion &&
-      compareVersions(browser.osVersion, '16') < 0
-    ) {
-      // Safari 16 and below on iOS does not support VP9 we need the iOS check to account for other browsers running webkit under the hood
-      return false;
-    }
+  if ((compareWebKitVersion(getBrowser(), '16') ?? 0) < 0) {
+    // Safari 16 and below does not support VP9
+    return false;
   }
   const capabilities = RTCRtpSender.getCapabilities('video');
   let hasVP9 = false;
@@ -244,7 +232,24 @@ export function isSVCSimulcastSupportedByServer(serverVersion?: string): boolean
   return compareVersions(serverVersion, svcSimulcastMinServerVersion) > 0;
 }
 
+/**
+ * First server protocol that matches publisher m-sections by mid, not by position
+ * (livekit/livekit#5122). A stopped transceiver lets the browser put a later one into its
+ * m-section, so an older server can match that section to the wrong track.
+ */
+const stopTransceiverMinServerProtocol = 19;
+
+/**
+ * Whether the connected server handles stopped publisher transceivers. An unknown protocol is
+ * treated as unsupported, so the transceivers stay inactive as before.
+ */
+export function isStopTransceiverSupportedByServer(serverProtocol?: number): boolean {
+  return (serverProtocol ?? 0) >= stopTransceiverMinServerProtocol;
+}
+
 export function supportsSetSinkId(elm?: HTMLMediaElement): boolean {
+  // WebKit has `setSinkId` from 18.4, but it does not route remote WebRTC audio, and a call without
+  // a user gesture slows the audio down. See #1527, #1568 and #1635.
   if (!document || isSafariBased()) {
     return false;
   }
@@ -263,20 +268,31 @@ export function supportsAudioOutputSelection(): boolean {
   return supportsSetSinkId();
 }
 
+/**
+ * machina, the signalling state machine, calls `WeakRef` and `Object.hasOwn`. A build that bundles
+ * machina rewrites those calls and sets this to `false` (`machina-browser-compat` in
+ * rollup.config.js). The core entry leaves machina external, so there the browser must have both.
+ */
+const machinaNeedsNativeApis = true;
+
 export function isBrowserSupported() {
   if (typeof RTCPeerConnection === 'undefined') {
+    return false;
+  }
+  if (machinaNeedsNativeApis && (typeof WeakRef === 'undefined' || !('hasOwn' in Object))) {
     return false;
   }
   return supportsTransceiver() || supportsAddTrack();
 }
 
-export function isFireFox(): boolean {
-  return getBrowser()?.name === 'Firefox';
+/** Firefox on Gecko. Firefox on iOS runs WebKit, see {@link isSafariBased}. */
+export function isFireFox(browser: BrowserDetails | undefined = getBrowser()): boolean {
+  return browser?.name === 'Firefox' && browser.os !== 'iOS';
 }
 
-export function isChromiumBased(): boolean {
-  const browser = getBrowser();
-  return !!browser && browser.name === 'Chrome' && browser.os !== 'iOS';
+/** Chrome on Chromium. Chrome on iOS runs WebKit, see {@link isSafariBased}. */
+export function isChromiumBased(browser: BrowserDetails | undefined = getBrowser()): boolean {
+  return browser?.name === 'Chrome' && browser.os !== 'iOS';
 }
 
 export function isScriptTransformSupportedForWorker(): boolean {
@@ -291,13 +307,8 @@ export function isScriptTransformSupportedForWorker(): boolean {
   );
 }
 
-export function isSafari(): boolean {
-  return getBrowser()?.name === 'Safari';
-}
-
-export function isSafariBased(): boolean {
-  const b = getBrowser();
-  return b?.name === 'Safari' || b?.os === 'iOS';
+export function isSafariBased(browser: BrowserDetails | undefined = getBrowser()): boolean {
+  return browser?.name === 'Safari' || browser?.os === 'iOS';
 }
 
 /**
@@ -335,17 +346,65 @@ export function isSafari17Based(): boolean {
   );
 }
 
-export function isSafariSvcApi(browser?: BrowserDetails): boolean {
-  if (!browser) {
-    browser = getBrowser();
+/**
+ * The iOS version that the user agent of iOS 26 and later still reports. From this version on, the
+ * iOS version is only a lower bound for the WebKit version.
+ */
+const frozenIOSVersion = '18.6';
+const frozenMacVersion = '10.15.7';
+
+/**
+ * Compares the WebKit version with `threshold` and returns -1, 0 or 1, like {@link compareVersions}.
+ * Returns undefined when the browser is not WebKit based or the user agent cannot tell:
+ *
+ * - Safari's `Version/` token is exact.
+ * - Every iOS browser runs the system WebKit, so the iOS version stands in for it. iOS 26 and later
+ *   report a frozen `18.6`, which only says "18.6 or later".
+ * - An in-app web view (`WKWebView`) sends no `Version/` token. On iPadOS every browser sends the
+ *   Mac OS token, frozen at `10.15.7`, so it cannot tell either.
+ */
+function compareWebKitVersion(
+  browser: BrowserDetails | undefined,
+  threshold: string,
+): number | undefined {
+  if (browser?.name === 'Safari' && browser.version) {
+    return compareVersions(browser.version, threshold);
   }
-  // Safari 18.4 requires legacy svc api and scaleResolutionDown to be set
-  return (
-    (browser?.name === 'Safari' && compareVersions(browser.version, '18.3') > 0) ||
-    (browser?.os === 'iOS' &&
-      !!browser?.osVersion &&
-      compareVersions(browser.osVersion, '18.3') > 0)
-  );
+  if (browser?.os === 'iOS' && browser.osVersion && browser.osVersion !== frozenMacVersion) {
+    const result = compareVersions(browser.osVersion, threshold);
+    if (result < 0 && compareVersions(browser.osVersion, frozenIOSVersion) >= 0) {
+      return undefined;
+    }
+    return result;
+  }
+  return undefined;
+}
+
+/**
+ * WebKit before 12 ends the track on `replaceTrack(null)`, see
+ * https://bugs.webkit.org/show_bug.cgi?id=184911. WebKit 12 also first exposed the
+ * `RTCPeerConnectionIceEvent` constructor, so its presence proves the fix, also in web views that
+ * send no version. Other engines are not affected, and React Native may lack the global.
+ */
+export function supportsPauseUpstream(): boolean {
+  return !isSafariBased() || typeof RTCPeerConnectionIceEvent !== 'undefined';
+}
+
+/**
+ * WebKit 18.4 changed the legacy SVC API and requires `scaleResolutionDownBy` on each encoding.
+ */
+export function isSafariSvcApi(): boolean {
+  const browser = getBrowser();
+  if (!isSafariBased(browser)) {
+    return false;
+  }
+  const result = compareWebKitVersion(browser, '18.3');
+  if (result !== undefined) {
+    return result > 0;
+  }
+  // The Cookie Store API shipped in WebKit 18.4. It exists only in secure contexts, so a missing
+  // API does not prove an older version; that case keeps the old behavior.
+  return !!(globalThis as { cookieStore?: unknown }).cookieStore;
 }
 
 export function isMobile(): boolean {
@@ -358,27 +417,24 @@ export function isMobile(): boolean {
   );
 }
 
-export function isE2EESimulcastSupported() {
+/**
+ * WebKit before 17.2 cannot encrypt simulcast layers, see
+ * https://bugs.webkit.org/show_bug.cgi?id=257803.
+ */
+export function isE2EESimulcastSupported(): boolean {
   const browser = getBrowser();
-  const supportedSafariVersion = '17.2'; // see https://bugs.webkit.org/show_bug.cgi?id=257803
-  if (browser) {
-    if (browser.name !== 'Safari' && browser.os !== 'iOS') {
-      return true;
-    } else if (
-      browser.os === 'iOS' &&
-      browser.osVersion &&
-      compareVersions(browser.osVersion, supportedSafariVersion) >= 0
-    ) {
-      return true;
-    } else if (
-      browser.name === 'Safari' &&
-      compareVersions(browser.version, supportedSafariVersion) >= 0
-    ) {
-      return true;
-    } else {
-      return false;
-    }
+  if (!browser) {
+    return false;
   }
+  if (!isSafariBased(browser)) {
+    return true;
+  }
+  const result = compareWebKitVersion(browser, '17.2');
+  if (result !== undefined) {
+    return result >= 0;
+  }
+  // The Custom Highlight API shipped in WebKit 17.2.
+  return typeof CSS !== 'undefined' && 'highlights' in CSS;
 }
 
 export function isWeb(): boolean {
@@ -427,6 +483,14 @@ export function getReactNativeOs(): string | undefined {
   return undefined;
 }
 
+export function getReactNativeOsVersion(): string | undefined {
+  if (!isReactNative()) {
+    return undefined;
+  }
+
+  return getLKReactNativeInfo()?.osVersion;
+}
+
 export function getDevicePixelRatio(): number {
   if (isWeb()) {
     return window.devicePixelRatio;
@@ -450,6 +514,21 @@ export function getDevicePixelRatio(): number {
  *   - -1 if v1 is less than v2
  *   - 0 if v1 and v2 are equal
  */
+/**
+ * A random version 4 UUID. `crypto.randomUUID` is missing in Safari before 15.4, so this falls
+ * back to `crypto.getRandomValues`.
+ */
+export function randomUUID(): string {
+  if (typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function compareVersions(v1: string, v2: string): number {
   const parts1 = v1.split('.');
   const parts2 = v2.split('.');
@@ -503,17 +582,44 @@ export interface ObservableMediaElement extends HTMLMediaElement {
   handleVisibilityChanged: (entry: IntersectionObserverEntry) => void;
 }
 
+/** @hidden */
+export type WrapperSdkInfo = {
+  /** The `ClientInfo.SDK` enum name of the wrapping SDK, e.g. `'UNITY_WEB'` */
+  sdk: keyof typeof ClientInfo_SDK;
+  /** The wrapping SDK's own version */
+  version: string;
+};
+
+let wrapperSdkInfo: WrapperSdkInfo | undefined;
+
+/**
+ * For LiveKit SDKs built on top of livekit-client (e.g. Unity WebGL).
+ * Reports the wrapper as the client SDK to the server, and moves livekit-client's
+ * own version to `ClientInfo.other_sdks`. Pass `undefined` to reset.
+ * Meant for wrapper SDKs, not for apps.
+ * @hidden
+ */
+export function setWrapperSdkInfo(info: WrapperSdkInfo | undefined) {
+  wrapperSdkInfo = info;
+}
+
 export function getClientInfo(capabilities?: ClientInfo_Capability[]): ClientInfo {
+  let sdk = isReactNative() ? ClientInfo_SDK.REACT_NATIVE : ClientInfo_SDK.JS;
+  if (wrapperSdkInfo) {
+    sdk = ClientInfo_SDK[wrapperSdkInfo.sdk];
+  }
   const info = new ClientInfo({
     capabilities,
-    sdk: ClientInfo_SDK.JS,
+    sdk,
     protocol: protocolVersion,
     clientProtocol,
-    version,
+    version: wrapperSdkInfo?.version ?? version,
+    otherSdks: wrapperSdkInfo ? `js:${version}` : undefined,
   });
 
   if (isReactNative()) {
     info.os = getReactNativeOs() ?? '';
+    info.osVersion = getReactNativeOsVersion() ?? '';
   }
   return info;
 }

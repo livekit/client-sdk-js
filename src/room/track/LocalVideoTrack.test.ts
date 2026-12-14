@@ -1,8 +1,21 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TrackInvalidError } from '../errors';
+import { isChromiumBased } from '../utils';
 import LocalVideoTrack, { videoLayersFromEncodings } from './LocalVideoTrack';
 import type { SimulcastTrackInfo } from './LocalVideoTrack';
-import { VideoQuality } from './Track';
+import { Track, VideoQuality } from './Track';
 import type { VideoCodec } from './options';
+import { waitForFirstVideoFrame } from './utils';
+
+vi.mock('../utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../utils')>()),
+  isChromiumBased: vi.fn(() => true),
+}));
+
+vi.mock('./utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./utils')>()),
+  waitForFirstVideoFrame: vi.fn(async () => true),
+}));
 
 describe('videoLayersFromEncodings', () => {
   it('returns single layer for no encoding', () => {
@@ -232,5 +245,135 @@ describe('setDegradationPreference', () => {
     // setParameters is only valid against the most recent getParameters, so the
     // writes must not overlap
     expect(events).toEqual(['primary:start', 'primary:done', 'backup:start', 'backup:done']);
+  });
+});
+
+/** A capture whose getSettings() reports `settings`, which a test may change in place */
+function videoCapture(settings: MediaTrackSettings) {
+  return Object.assign(new EventTarget(), {
+    kind: 'video',
+    id: 'video-capture',
+    label: 'capture',
+    enabled: true,
+    muted: false,
+    readyState: 'live',
+    getSettings: () => settings,
+    getConstraints: () => ({}),
+  }) as unknown as MediaStreamTrack;
+}
+
+describe('waitForDimensions', () => {
+  afterEach(() => {
+    vi.mocked(waitForFirstVideoFrame).mockClear();
+    vi.mocked(isChromiumBased).mockReset().mockReturnValue(true);
+  });
+
+  it('reads a screen share once its first frame has arrived', async () => {
+    // Chrome reports the requested resolution until the shared tab delivers its first frame
+    const settings: MediaTrackSettings = { width: 1920, height: 1080 };
+    vi.mocked(waitForFirstVideoFrame).mockImplementationOnce(async () => {
+      Object.assign(settings, { width: 1536, height: 664 });
+      return true;
+    });
+    const track = new LocalVideoTrack(videoCapture(settings));
+    track.source = Track.Source.ScreenShare;
+
+    await expect(track.waitForDimensions()).resolves.toEqual({ width: 1536, height: 664 });
+  });
+
+  it('reads a camera without waiting for a frame', async () => {
+    const track = new LocalVideoTrack(videoCapture({ width: 1280, height: 720 }));
+    track.source = Track.Source.Camera;
+
+    await expect(track.waitForDimensions()).resolves.toEqual({ width: 1280, height: 720 });
+    expect(waitForFirstVideoFrame).not.toHaveBeenCalled();
+  });
+
+  it('reads a screen share outside Chromium without waiting for a frame', async () => {
+    // Firefox and Safari already report the delivered size from getSettings()
+    vi.mocked(isChromiumBased).mockReturnValue(false);
+    const track = new LocalVideoTrack(videoCapture({ width: 1536, height: 664 }));
+    track.source = Track.Source.ScreenShare;
+
+    await expect(track.waitForDimensions()).resolves.toEqual({ width: 1536, height: 664 });
+    expect(waitForFirstVideoFrame).not.toHaveBeenCalled();
+  });
+});
+
+describe('restartTrack', () => {
+  afterEach(() => {
+    // @ts-expect-error removes the own property again, which uncovers happy-dom's
+    delete navigator.mediaDevices;
+  });
+
+  it('rejects with a TrackInvalidError when the track is stopped while its processor restarts', async () => {
+    const restarted = Object.assign(videoCapture({}), { stop: vi.fn(), applyConstraints: vi.fn() });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: async () => ({ getTracks: () => [restarted] }) },
+    });
+    const track = new LocalVideoTrack(Object.assign(videoCapture({}), { stop: vi.fn() }));
+    let processorRestarted!: () => void;
+    // a processor whose restart() is still pending when the server unpublishes the track
+    await track.setProcessor({
+      name: 'slow',
+      processedTrack: videoCapture({}),
+      init: async () => {},
+      destroy: async () => {},
+      restart: () => new Promise<void>((resolve) => (processorRestarted = resolve)),
+    });
+
+    const restart = track.restartTrack();
+    await vi.waitFor(() => expect(processorRestarted).toBeDefined());
+    track.stop();
+    processorRestarted();
+
+    await expect(restart).rejects.toBeInstanceOf(TrackInvalidError);
+  });
+
+  it('asks for the device that the constructor was given', async () => {
+    const getUserMedia = vi.fn(async () => ({
+      getTracks: () => [Object.assign(videoCapture({}), { applyConstraints: vi.fn() })],
+    }));
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    // what the browser reports as requested, before createLocalTracks pins the granted device
+    const capture = Object.assign(videoCapture({}), {
+      getConstraints: () => ({ deviceId: { ideal: 'default' } }),
+      stop: vi.fn(),
+    });
+    const track = new LocalVideoTrack(capture, { deviceId: 'granted' }, false);
+
+    await track.restartTrack();
+
+    expect(getUserMedia).toHaveBeenCalledWith({
+      audio: false,
+      video: { deviceId: 'granted', facingMode: undefined },
+    });
+  });
+});
+
+describe('setProcessor', () => {
+  it('rejects with a TrackInvalidError and destroys the processor when the track is stopped during init', async () => {
+    const track = new LocalVideoTrack(Object.assign(videoCapture({}), { stop: vi.fn() }));
+    let processorInitialized!: () => void;
+    const destroy = vi.fn(async () => {});
+
+    const setProcessor = track.setProcessor({
+      name: 'slow',
+      processedTrack: videoCapture({}),
+      init: () => new Promise<void>((resolve) => (processorInitialized = resolve)),
+      destroy,
+      restart: async () => {},
+    });
+    await vi.waitFor(() => expect(processorInitialized).toBeDefined());
+    track.stop();
+    processorInitialized();
+
+    await expect(setProcessor).rejects.toBeInstanceOf(TrackInvalidError);
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(track.getProcessor()).toBeUndefined();
   });
 });

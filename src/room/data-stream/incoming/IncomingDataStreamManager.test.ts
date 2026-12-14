@@ -13,10 +13,16 @@ import {
   stubMissingCompressionStreams,
   stubMissingDeflateRawSupport,
 } from '../../../test/compressionStreamStubs';
+import { subscribeToEvents } from '../../../utils/subscribeToEvents';
 import { deflateRawCompress } from '../compression';
-import { STREAM_CHUNK_SIZE_BYTES } from '../constants';
+import {
+  DEFAULT_MAX_OPEN_STREAMS_PER_PARTICIPANT,
+  STREAM_CHUNK_SIZE_BYTES,
+  TRANSCRIPTION_TOPIC,
+} from '../constants';
 import IncomingDataStreamManager from './IncomingDataStreamManager';
 import type { ByteStreamReader, TextStreamReader } from './StreamReader';
+import type { IncomingDataStreamManagerCallbacks } from './events';
 
 /** Builds a low quality random string of the given length. */
 function randomText(length: number): string {
@@ -35,6 +41,24 @@ function randomBytes(length: number): Uint8Array {
     crypto.getRandomValues(out.subarray(offset, offset + 65536));
   }
   return out;
+}
+
+/**
+ * Reads a stream until it errors, returning how much payload it delivered first and the error.
+ * Text is counted in characters, so callers should use single-byte (ASCII) text.
+ */
+async function readUntilError(
+  reader: AsyncIterable<Uint8Array | string>,
+): Promise<{ deliveredBytes: number; error: Error }> {
+  let deliveredBytes = 0;
+  try {
+    for await (const value of reader) {
+      deliveredBytes += typeof value === 'string' ? value.length : value.byteLength;
+    }
+  } catch (error) {
+    return { deliveredBytes, error: error as Error };
+  }
+  throw new Error('stream completed instead of erroring');
 }
 
 type HeaderFields = NonNullable<ConstructorParameters<typeof DataStream_Header>[0]>;
@@ -1262,6 +1286,18 @@ describe('IncomingDataStreamManager', () => {
 
       const reader = await readerPromise;
       await expect(reader.readAll()).rejects.toThrow('Missing chunk(s)');
+
+      // The errored stream must be unregistered, so packets still in flight for it are dropped
+      // instead of throwing on a closed controller (#2166).
+      expect(() =>
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, 3, new Uint8Array([1])),
+          Encryption_Type.NONE,
+        ),
+      ).not.toThrow();
+      expect(() =>
+        manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE),
+      ).not.toThrow();
     });
 
     it('should error on a gap in chunk indices on an uncompressed text stream', async () => {
@@ -1296,6 +1332,18 @@ describe('IncomingDataStreamManager', () => {
 
       const reader = await readerPromise;
       await expect(reader.readAll()).rejects.toThrow('Missing chunk(s)');
+
+      // The errored stream must be unregistered, so packets still in flight for it are dropped
+      // instead of throwing on a closed controller (#2166).
+      expect(() =>
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, 3, new Uint8Array([1])),
+          Encryption_Type.NONE,
+        ),
+      ).not.toThrow();
+      expect(() =>
+        manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE),
+      ).not.toThrow();
     });
 
     it('should error on a gap in chunk indices on an uncompressed byte stream', async () => {
@@ -1329,6 +1377,18 @@ describe('IncomingDataStreamManager', () => {
 
       const reader = await readerPromise;
       await expect(reader.readAll()).rejects.toThrow('Missing chunk(s)');
+
+      // The errored stream must be unregistered, so packets still in flight for it are dropped
+      // instead of throwing on a closed controller (#2166).
+      expect(() =>
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, 3, new Uint8Array([1])),
+          Encryption_Type.NONE,
+        ),
+      ).not.toThrow();
+      expect(() =>
+        manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE),
+      ).not.toThrow();
     });
 
     it('should drop a duplicate chunk index on an uncompressed text stream and still decode', async () => {
@@ -1524,6 +1584,45 @@ describe('IncomingDataStreamManager', () => {
       await expect(reader.readAll()).rejects.toThrow('Extra chunk(s)');
     });
 
+    it.each([
+      ['UNCOMPRESSED', DataStream_CompressionType.NONE],
+      ['COMPRESSED', DataStream_CompressionType.DEFLATE_RAW],
+    ])(
+      'should hold a v2 SINGLE PACKET + %s payload to its declared totalLength',
+      async (_, compression) => {
+        /** Reads an inline text stream that carries `text` and declares `totalLength`. */
+        const readInlineText = async (text: string, totalLength?: bigint) => {
+          const manager = new IncomingDataStreamManager();
+          manager.setConnected(true);
+
+          const readerPromise = new Promise<TextStreamReader>((resolve) => {
+            manager.registerTextStreamHandler('my-topic', (reader) => resolve(reader));
+          });
+
+          const encoded = new TextEncoder().encode(text);
+          manager.handleDataStreamPacket(
+            headerPacket(crypto.randomUUID(), 'textHeader', {
+              totalLength,
+              compression,
+              inlineContent:
+                compression === DataStream_CompressionType.DEFLATE_RAW
+                  ? await deflateRawCompress(encoded)
+                  : encoded,
+            }),
+            Encryption_Type.NONE,
+          );
+
+          const reader = await readerPromise;
+          return reader.readAll();
+        };
+
+        await expect(readInlineText('hello', 6n)).rejects.toThrow('Not enough chunk(s)');
+        await expect(readInlineText('hello', 4n)).rejects.toThrow('Extra chunk(s)');
+        await expect(readInlineText('hello', 5n)).resolves.toStrictEqual('hello');
+        await expect(readInlineText('hello')).resolves.toStrictEqual('hello');
+      },
+    );
+
     it('should merge trailer attributes on a compressed stream', async () => {
       const manager = new IncomingDataStreamManager();
       manager.setConnected(true);
@@ -1711,10 +1810,40 @@ describe('IncomingDataStreamManager', () => {
       await expect(reader.readAll()).rejects.toThrow('closed abnormally: cancelled');
     });
 
+    it('should error with the trailer reason when a stream closes before the specified totalLength', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+
+      const readerPromise = new Promise<TextStreamReader>((resolve) => {
+        manager.registerTextStreamHandler('my-topic', (reader) => resolve(reader));
+      });
+
+      const streamId = crypto.randomUUID();
+      const text = 'hello world';
+
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', { totalLength: BigInt(text.length * 2) }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode(text)),
+        Encryption_Type.NONE,
+      );
+      // The sender stops halfway and gives a reason; that reason, not the missing bytes, is the
+      // error the reader gets.
+      manager.handleDataStreamPacket(
+        trailerPacket(streamId, undefined, 'cancelled'),
+        Encryption_Type.NONE,
+      );
+
+      const reader = await readerPromise;
+      await expect(reader.readAll()).rejects.toThrow('closed abnormally: cancelled');
+    });
+
     it('should error an inline compressed payload that inflates past the max payload size', async () => {
       // Decompression-bomb guard: a tiny compressed inline payload must not be allowed to
       // expand without bound.
-      const manager = new IncomingDataStreamManager(1_000);
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 1_000 });
       manager.setConnected(true);
 
       const readerPromise = new Promise<TextStreamReader>((resolve) => {
@@ -1740,7 +1869,7 @@ describe('IncomingDataStreamManager', () => {
     });
 
     it('should error a chunked compressed stream that inflates past the max payload size', async () => {
-      const manager = new IncomingDataStreamManager(50_000);
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
       manager.setConnected(true);
 
       const readerPromise = new Promise<TextStreamReader>((resolve) => {
@@ -1771,6 +1900,126 @@ describe('IncomingDataStreamManager', () => {
       await expect(reader.readAll()).rejects.toThrow('maximum payload size');
     });
 
+    it('should error an uncompressed chunked stream that exceeds the max payload size', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      const readerPromise = new Promise<ByteStreamReader>((resolve) => {
+        manager.registerByteStreamHandler('my-topic', (reader) => resolve(reader));
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'byteHeader'), Encryption_Type.NONE);
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, new Uint8Array(15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      const reader = await readerPromise;
+      await expect(reader.readAll()).rejects.toThrow('maximum payload size');
+    });
+
+    it('should reject an uncompressed byte stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: ByteStreamReader | undefined;
+      manager.registerByteStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'byteHeader'), Encryption_Type.NONE);
+      // The reader isn't reading while these arrive.
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, new Uint8Array(15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+
+      expect(reader).toBeDefined();
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(error.message).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
+
+      // Later packets for the stream are dropped rather than buffered.
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 4, new Uint8Array(15_000)),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+    });
+
+    it('should reject an uncompressed text stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: TextStreamReader | undefined;
+      manager.registerTextStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(headerPacket(streamId, 'textHeader'), Encryption_Type.NONE);
+      const chunkText = new TextEncoder().encode('a'.repeat(15_000));
+      for (let index = 0; index < 4; index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, chunkText),
+          Encryption_Type.NONE,
+        );
+      }
+
+      expect(reader).toBeDefined();
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(error.message).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
+    });
+
+    it('should reject a compressed stream past the cap on arrival, before the reader pulls', async () => {
+      const manager = new IncomingDataStreamManager({ maxPayloadByteLength: 50_000 });
+      manager.setConnected(true);
+
+      let reader: ByteStreamReader | undefined;
+      manager.registerByteStreamHandler('my-topic', (r) => {
+        reader = r;
+      });
+
+      const streamId = crypto.randomUUID();
+      // Random bytes don't compress, so the compressed stream itself is past the 50k cap.
+      const payload = randomBytes(60_000);
+      const compressed = await deflateRawCompress(payload);
+      expect(compressed.length).toBeGreaterThan(50_000);
+
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'byteHeader', {
+          totalLength: BigInt(payload.length),
+          compression: DataStream_CompressionType.DEFLATE_RAW,
+        }),
+        Encryption_Type.NONE,
+      );
+      for (let offset = 0, index = 0; offset < compressed.length; offset += 15_000, index += 1) {
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, compressed.slice(offset, offset + 15_000)),
+          Encryption_Type.NONE,
+        );
+      }
+
+      expect(reader).toBeDefined();
+      // The stream was errored as the 4th chunk arrived, discarding the chunks still queued. At most
+      // the one chunk the reader's pipe had already taken off the queue can get through first.
+      const { deliveredBytes, error } = await readUntilError(reader!);
+      expect(error.message).toContain('maximum payload size');
+      expect(deliveredBytes).toBeLessThanOrEqual(15_000);
+    });
+
     it('should error the reader when the trailer has a mismatched encryption type', async () => {
       const manager = new IncomingDataStreamManager();
       manager.setConnected(true);
@@ -1794,6 +2043,395 @@ describe('IncomingDataStreamManager', () => {
 
       const reader = await readerPromise;
       await expect(reader.readAll()).rejects.toThrow('Encryption type mismatch');
+    });
+
+    it('should error open readers when the controllers are cleared', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+
+      const textReaderPromise = new Promise<TextStreamReader>((resolve) => {
+        manager.registerTextStreamHandler('my-topic', (reader) => resolve(reader));
+      });
+      const byteReaderPromise = new Promise<ByteStreamReader>((resolve) => {
+        manager.registerByteStreamHandler('my-topic', (reader) => resolve(reader));
+      });
+
+      manager.handleDataStreamPacket(
+        headerPacket(crypto.randomUUID(), 'textHeader'),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        headerPacket(crypto.randomUUID(), 'byteHeader'),
+        Encryption_Type.NONE,
+      );
+
+      // Both reads are parked waiting for a chunk that never arrives.
+      const textRead = (await textReaderPromise).readAll();
+      const byteRead = (await byteReaderPromise).readAll();
+
+      manager.clearControllers();
+
+      // Without settling the controllers these two promises would stay pending forever, holding
+      // the readers and everything their consumers close over.
+      await expect(textRead).rejects.toThrow('Room disconnected');
+      await expect(byteRead).rejects.toThrow('Room disconnected');
+    });
+
+    it('should treat packets for a stream that errored on a chunk index gap as an unknown stream (#2166)', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+
+      const readers: Array<TextStreamReader> = [];
+      manager.registerTextStreamHandler('my-topic', (reader) => readers.push(reader));
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', { compression: DataStream_CompressionType.NONE }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode('first')),
+        Encryption_Type.NONE,
+      );
+      // Skip chunk index 1, which errors the stream.
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 2, new TextEncoder().encode('third')),
+        Encryption_Type.NONE,
+      );
+      expect(readers).toHaveLength(1);
+      await expect(readers[0].readAll()).rejects.toThrow('Missing chunk(s)');
+
+      // Packets still in flight for the errored stream are dropped, just like packets for a stream
+      // that was never opened, rather than throwing on a closed controller.
+      expect(() =>
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, 3, new TextEncoder().encode('fourth')),
+          Encryption_Type.NONE,
+        ),
+      ).not.toThrow();
+      expect(() =>
+        manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE),
+      ).not.toThrow();
+      expect(readers).toHaveLength(1);
+
+      // No state is left behind for the stream id: a header reusing it opens a brand new stream
+      // instead of failing with `AlreadyOpened`, and that stream reads cleanly from chunk 0.
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', { compression: DataStream_CompressionType.NONE }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode('fresh stream')),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      expect(readers).toHaveLength(2);
+      expect(await readers[1].readAll()).toEqual('fresh stream');
+    });
+
+    it('should treat packets for a stream whose read was aborted as an unknown stream', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+
+      const readers: Array<TextStreamReader> = [];
+      manager.registerTextStreamHandler('my-topic', (reader) => readers.push(reader));
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', { compression: DataStream_CompressionType.NONE }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode('first')),
+        Encryption_Type.NONE,
+      );
+      expect(readers).toHaveLength(1);
+
+      // The consumer gives up on the stream part way through.
+      const abortController = new AbortController();
+      const readAllPromise = readers[0].readAll({ signal: abortController.signal });
+      abortController.abort(new Error('consumer aborted'));
+      await expect(readAllPromise).rejects.toThrow('consumer aborted');
+      // The cancel propagates back up the pipe chain to the source stream asynchronously.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // Packets still in flight for the aborted stream are dropped, just like packets for a stream
+      // that was never opened, rather than buffering in a stream nobody reads.
+      expect(() =>
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, 1, new TextEncoder().encode('second')),
+          Encryption_Type.NONE,
+        ),
+      ).not.toThrow();
+      expect(readers).toHaveLength(1);
+
+      // No state is left behind for the stream id, even though no trailer has arrived to close it: a
+      // header reusing it opens a brand new stream instead of failing with `AlreadyOpened`, and that
+      // stream reads cleanly from chunk 0.
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', { compression: DataStream_CompressionType.NONE }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode('fresh stream')),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      expect(readers).toHaveLength(2);
+      expect(await readers[1].readAll()).toEqual('fresh stream');
+    });
+
+    it('drops headers from a participant that already has the maximum number of streams open', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+
+      const readers: Array<TextStreamReader> = [];
+      manager.registerTextStreamHandler('my-topic', (reader) => readers.push(reader));
+
+      // Fill alice's quota with streams that are never closed.
+      const aliceStreamIds = Array.from({ length: DEFAULT_MAX_OPEN_STREAMS_PER_PARTICIPANT }, () =>
+        crypto.randomUUID(),
+      );
+      for (const streamId of aliceStreamIds) {
+        manager.handleDataStreamPacket(headerPacket(streamId, 'textHeader'), Encryption_Type.NONE);
+      }
+      expect(readers).toHaveLength(DEFAULT_MAX_OPEN_STREAMS_PER_PARTICIPANT);
+
+      // One more from alice is dropped.
+      manager.handleDataStreamPacket(
+        headerPacket(crypto.randomUUID(), 'textHeader'),
+        Encryption_Type.NONE,
+      );
+      expect(readers).toHaveLength(DEFAULT_MAX_OPEN_STREAMS_PER_PARTICIPANT);
+
+      // The limit is per participant, so bob can still open a stream.
+      const bobHeader = headerPacket(crypto.randomUUID(), 'textHeader');
+      bobHeader.participantIdentity = 'bob';
+      manager.handleDataStreamPacket(bobHeader, Encryption_Type.NONE);
+      expect(readers).toHaveLength(DEFAULT_MAX_OPEN_STREAMS_PER_PARTICIPANT + 1);
+
+      // Once one of alice's streams closes, she can open a new one.
+      manager.handleDataStreamPacket(trailerPacket(aliceStreamIds[0]), Encryption_Type.NONE);
+      expect(await readers[0].readAll()).toEqual('');
+      manager.handleDataStreamPacket(
+        headerPacket(crypto.randomUUID(), 'textHeader'),
+        Encryption_Type.NONE,
+      );
+      expect(readers).toHaveLength(DEFAULT_MAX_OPEN_STREAMS_PER_PARTICIPANT + 2);
+    });
+
+    it('respects a custom per participant open stream limit', () => {
+      const manager = new IncomingDataStreamManager({ maxOpenStreamsPerParticipant: 2 });
+      manager.setConnected(true);
+
+      const readers: Array<TextStreamReader> = [];
+      manager.registerTextStreamHandler('my-topic', (reader) => readers.push(reader));
+
+      for (let i = 0; i < 3; i++) {
+        manager.handleDataStreamPacket(
+          headerPacket(crypto.randomUUID(), 'textHeader'),
+          Encryption_Type.NONE,
+        );
+      }
+      expect(readers).toHaveLength(2);
+    });
+  });
+
+  describe('Transcription stream events', () => {
+    it('should emit transcriptionStreamArrived alongside an application handler', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+      const managerEvents = subscribeToEvents<IncomingDataStreamManagerCallbacks>(manager, [
+        'transcriptionStreamArrived',
+      ]);
+
+      const appReaders: Array<TextStreamReader> = [];
+      manager.registerTextStreamHandler(TRANSCRIPTION_TOPIC, (reader) => appReaders.push(reader));
+
+      const streamId = crypto.randomUUID();
+      const text = 'hello world';
+
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', {
+          topic: TRANSCRIPTION_TOPIC,
+          totalLength: BigInt(text.length),
+        }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode(text)),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      const event = await managerEvents.waitFor('transcriptionStreamArrived');
+      expect(event.participantIdentity).toBe('alice');
+      await expect(event.reader.readAll()).resolves.toBe(text);
+
+      // The application handler for the same topic got its own independent reader.
+      expect(appReaders).toHaveLength(1);
+      await expect(appReaders[0].readAll()).resolves.toBe(text);
+    });
+
+    it('should emit transcriptionStreamArrived with no application handler registered', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+      const managerEvents = subscribeToEvents<IncomingDataStreamManagerCallbacks>(manager, [
+        'transcriptionStreamArrived',
+      ]);
+
+      const streamId = crypto.randomUUID();
+      const text = 'hello world';
+
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', {
+          topic: TRANSCRIPTION_TOPIC,
+          totalLength: BigInt(text.length),
+        }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode(text)),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      const event = await managerEvents.waitFor('transcriptionStreamArrived');
+      await expect(event.reader.readAll()).resolves.toBe(text);
+    });
+
+    it('should emit transcriptionStreamArrived for an inline single-packet stream', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+      const managerEvents = subscribeToEvents<IncomingDataStreamManagerCallbacks>(manager, [
+        'transcriptionStreamArrived',
+      ]);
+
+      const appReaders: Array<TextStreamReader> = [];
+      manager.registerTextStreamHandler(TRANSCRIPTION_TOPIC, (reader) => appReaders.push(reader));
+
+      const text = 'inline hello';
+      manager.handleDataStreamPacket(
+        headerPacket(crypto.randomUUID(), 'textHeader', {
+          topic: TRANSCRIPTION_TOPIC,
+          totalLength: BigInt(text.length),
+          inlineContent: new TextEncoder().encode(text),
+        }),
+        Encryption_Type.NONE,
+      );
+
+      const event = await managerEvents.waitFor('transcriptionStreamArrived');
+      await expect(event.reader.readAll()).resolves.toBe(text);
+      await expect(appReaders[0].readAll()).resolves.toBe(text);
+    });
+
+    it('should surface trailer attributes to every consumer', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+      const managerEvents = subscribeToEvents<IncomingDataStreamManagerCallbacks>(manager, [
+        'transcriptionStreamArrived',
+      ]);
+
+      const appReaders: Array<TextStreamReader> = [];
+      manager.registerTextStreamHandler(TRANSCRIPTION_TOPIC, (reader) => appReaders.push(reader));
+
+      const streamId = crypto.randomUUID();
+      const text = 'hi';
+
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', {
+          topic: TRANSCRIPTION_TOPIC,
+          totalLength: BigInt(text.length),
+          attributes: { 'lk.transcription_final': 'false' },
+        }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode(text)),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        trailerPacket(streamId, { 'lk.transcription_final': 'true' }),
+        Encryption_Type.NONE,
+      );
+
+      const event = await managerEvents.waitFor('transcriptionStreamArrived');
+      await event.reader.readAll();
+      await appReaders[0].readAll();
+      // Both readers share one `info`, so the trailer's finality flip reaches both.
+      expect(event.reader.info.attributes?.['lk.transcription_final']).toBe('true');
+      expect(appReaders[0].info.attributes?.['lk.transcription_final']).toBe('true');
+    });
+
+    it('should not emit transcriptionStreamArrived for any other topic', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+      const managerEvents = subscribeToEvents<IncomingDataStreamManagerCallbacks>(manager, [
+        'transcriptionStreamArrived',
+      ]);
+
+      const appReaders: Array<TextStreamReader> = [];
+      manager.registerTextStreamHandler('my-topic', (reader) => appReaders.push(reader));
+
+      const streamId = crypto.randomUUID();
+      const text = 'hi';
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', { totalLength: BigInt(text.length) }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode(text)),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      await expect(appReaders[0].readAll()).resolves.toBe(text);
+      expect(managerEvents.areThereBufferedEvents('transcriptionStreamArrived')).toBe(false);
+    });
+
+    it('should still ignore a transcription stream when nothing is listening', () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+
+      const streamId = crypto.randomUUID();
+      const header = headerPacket(streamId, 'textHeader', {
+        topic: TRANSCRIPTION_TOPIC,
+        totalLength: 2n,
+      });
+
+      expect(() => manager.handleDataStreamPacket(header, Encryption_Type.NONE)).not.toThrow();
+      // No controller was registered, so re-using the stream id is not an "already in progress"
+      // conflict - which proves the stream really was dropped rather than half-opened.
+      expect(() => manager.handleDataStreamPacket(header, Encryption_Type.NONE)).not.toThrow();
+    });
+
+    it('should settle the transcription tap reader when the controllers are cleared', async () => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+      const managerEvents = subscribeToEvents<IncomingDataStreamManagerCallbacks>(manager, [
+        'transcriptionStreamArrived',
+      ]);
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', { topic: TRANSCRIPTION_TOPIC }),
+        Encryption_Type.NONE,
+      );
+      manager.handleDataStreamPacket(
+        chunkPacket(streamId, 0, new TextEncoder().encode('partial')),
+        Encryption_Type.NONE,
+      );
+
+      const event = await managerEvents.waitFor('transcriptionStreamArrived');
+      const read = event.reader.readAll();
+
+      // A room disconnect mid-transcription. The tap's reader must settle, or it retains the Room
+      // through the converter callbacks.
+      manager.clearControllers();
+
+      await expect(read).rejects.toThrow('Room disconnected');
     });
   });
 });

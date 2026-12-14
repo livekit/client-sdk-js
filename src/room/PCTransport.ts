@@ -7,7 +7,7 @@ import log, { LoggerNames, getLogger } from '../logger';
 import { debounce } from './debounce';
 import { NegotiationError, UnexpectedConnectionState } from './errors';
 import type { LoggerOptions } from './types';
-import { ddExtensionURI, isSVCCodec, isSafari } from './utils';
+import { Future, ddExtensionURI, isSVCCodec, isSafariBased, sleep } from './utils';
 
 interface TrackBitrateInfo {
   cid?: string;
@@ -267,6 +267,9 @@ export function applyVideoStartBitrate(
   return true;
 }
 
+/** How often `waitForNewIceSession` reads the stats while no state change arrives */
+const iceSessionPollInterval = 100;
+
 export const PCEvents = {
   NegotiationStarted: 'negotiationStarted',
   NegotiationComplete: 'negotiationComplete',
@@ -276,7 +279,24 @@ export const PCEvents = {
   // specific offer has been negotiated end-to-end.
   OfferAnswered: 'offerAnswered',
   RTPVideoPayloadTypes: 'rtpVideoPayloadTypes',
+  // Fired on every connection or ICE connection state change of the peer connection.
+  StateChanged: 'stateChanged',
 } as const;
+
+/** Which ICE generation a transport is on: an ICE restart gives both values a new ufrag */
+export type IceSession = {
+  /** `ice-ufrag` of the local description */
+  localUfrag?: string;
+  /** `usernameFragment` of the selected pair's local candidate, where the stats report it */
+  pairUfrag?: string;
+};
+
+/** What ended `PCTransport.waitForNewIceSession` */
+export type IceReconnectSignal = 'transition' | 'new-pair' | 'timeout';
+
+export interface PCTransportOptions {
+  singlePeerConnection?: boolean;
+}
 
 export default class PCTransport extends (EventEmitter as new () => TypedEmitter<PCTransportEventCallbacks>) {
   private _pc: RTCPeerConnection | null;
@@ -286,6 +306,19 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       this._pc = this.createPC();
     }
     return this._pc;
+  }
+
+  /** An offer that is never applied, for reading sender identities (MSIDs). */
+  async createProbeOffer() {
+    // Chrome only accepts the most recently created offer in setLocalDescription, so the probe
+    // must not run between a negotiation's createOffer and its setLocalDescription.
+    const unlock = await this.offerLock.lock();
+    try {
+      // not `this.pc`: after close() that getter would create a peer connection nobody closes
+      return (await this._pc?.createOffer())?.sdp ?? '';
+    } finally {
+      unlock();
+    }
   }
 
   private config?: RTCConfiguration;
@@ -309,7 +342,13 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
 
   private offerLock: Mutex;
 
-  private pendingInitialOffer?: RTCSessionDescriptionInit;
+  private pendingInitialOffer?: {
+    original: RTCSessionDescriptionInit;
+    munged: string;
+    appliedVideoStartBitrate: boolean;
+  };
+
+  private readonly offeredAudioNackMids: string[];
 
   pendingCandidates: RTCIceCandidateInit[] = [];
 
@@ -362,8 +401,13 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
 
   onTrack?: (ev: RTCTrackEvent) => void;
 
-  constructor(config?: RTCConfiguration, loggerOptions: LoggerOptions = {}) {
+  constructor(
+    config?: RTCConfiguration,
+    loggerOptions: LoggerOptions = {},
+    options: PCTransportOptions = {},
+  ) {
     super();
+    this.offeredAudioNackMids = options.singlePeerConnection ? ['all'] : [];
     this.loggerOptions = loggerOptions;
     this.log = getLogger(
       loggerOptions.loggerName ?? LoggerNames.PCTransport,
@@ -391,6 +435,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     pc.oniceconnectionstatechange = () => {
       this.iceLog.debug(`ICE connection state: ${pc.iceConnectionState}`);
       this.onIceConnectionStateChange?.(pc.iceConnectionState);
+      this.emit(PCEvents.StateChanged);
     };
 
     pc.onsignalingstatechange = () => {
@@ -401,6 +446,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     pc.onconnectionstatechange = () => {
       this.log.debug(`connection state: ${pc.connectionState}`);
       this.onConnectionStateChange?.(pc.connectionState);
+      this.emit(PCEvents.StateChanged);
     };
     pc.ondatachannel = (ev) => {
       this.log.debug('data channel opened by peer', {
@@ -438,13 +484,13 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     this.pendingCandidates.push(candidate);
   }
 
+  /** Whether an answer for `offerId` answers an offer older than the latest one sent. */
+  isStaleAnswer(offerId: number): boolean {
+    return this.latestOfferId > 0 && offerId > 0 && offerId !== this.latestOfferId;
+  }
+
   async setRemoteDescription(sd: RTCSessionDescriptionInit, offerId: number): Promise<boolean> {
-    if (
-      sd.type === 'answer' &&
-      this.latestOfferId > 0 &&
-      offerId > 0 &&
-      offerId !== this.latestOfferId
-    ) {
+    if (sd.type === 'answer' && this.isStaleAnswer(offerId)) {
       this.log.warn('ignoring answer for old offer', {
         offerId,
         latestOfferId: this.latestOfferId,
@@ -488,14 +534,12 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       this.remoteNackMids = nackMids;
     } else if (sd.type === 'answer') {
       if (this.pendingInitialOffer && this._pc) {
-        const initialOffer = this.pendingInitialOffer;
+        const { original, munged, appliedVideoStartBitrate } = this.pendingInitialOffer;
         this.pendingInitialOffer = undefined;
-        const sdpParsed = parse(initialOffer.sdp ?? '');
-        sdpParsed.media.forEach((media) => {
-          ensureIPAddrMatchVersion(media);
-        });
         this.log.debug('setting pending initial offer before processing answer');
-        await this.setMungedSDP(initialOffer, write(sdpParsed));
+        await this.setMungedSDP(original, munged);
+        if (appliedVideoStartBitrate && original.sdp === munged)
+          this.hasAppliedVideoStartBitrate = true;
       }
       const sdpParsed = parse(sd.sdp ?? '');
       sdpParsed.media.forEach((media) => {
@@ -615,6 +659,74 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     }
   }, debounceInterval);
 
+  /** Applies the same codec and start-bitrate policy to initial and later publisher offers. */
+  private preparePublisherOffer(
+    sdpParsed: ReturnType<typeof parse>,
+    stereo = true,
+    initial = false,
+  ) {
+    // One value for every video m-section, written only on the first offer that carries
+    // local video: the hint is connection-level in libwebrtc, so differing per-section
+    // values would be last-writer-wins on m-section order. Offers before any video is
+    // published (data channel or audio only) find no target and leave the latch unset.
+    const connectionStartBitrate = this.hasAppliedVideoStartBitrate
+      ? undefined
+      : computeConnectionStartBitrate(
+          sdpParsed.media,
+          this.trackBitrates,
+          this.connectionSetupTimeEstimateMs(),
+        );
+    let appliedVideoStartBitrate = false;
+    sdpParsed.media.forEach((media) => {
+      ensureIPAddrMatchVersion(media);
+      if (media.type === 'audio') {
+        ensureAudioNackAndStereo(media, stereo ? ['all'] : [], this.offeredAudioNackMids);
+      } else if (media.type === 'video') {
+        this.trackBitrates.some((trackbr): boolean => {
+          if (!trackbr.cid) {
+            return false;
+          }
+
+          const codecPayload = findTrackCodecPayload(media, trackbr.cid, trackbr.codec);
+          if (codecPayload === undefined) {
+            return false;
+          }
+
+          if (codecPayload > 0) {
+            if (connectionStartBitrate !== undefined) {
+              appliedVideoStartBitrate =
+                applyVideoStartBitrate(media, codecPayload, connectionStartBitrate) ||
+                appliedVideoStartBitrate;
+            }
+
+            if (isSVCCodec(trackbr.codec) && !isSafariBased()) {
+              this.ddExtID = ensureVideoDDExtension(media, sdpParsed, this.ddExtID);
+            }
+          }
+
+          return true;
+        });
+      }
+    });
+    // Conform the placeholder sections (pre-populated, or reverted after an
+    // unpublish on a server below protocol 19, which keeps the transceiver; from
+    // protocol 19 unpublish stops it) so every shared payload type carries
+    // identical fmtp across the bundle, otherwise libwebrtc flags a "bundled
+    // payload type collision".
+    // Detection is by transceiver (mids are stable across renegotiations) since
+    // an unpublished section keeps its `a=msid`.
+    const placeholderMids = this.getPlaceholderMids();
+    if (initial || placeholderMids.size > 0) {
+      conformBundledCodecFmtp(
+        sdpParsed.media,
+        (media) =>
+          placeholderMids.has(getMidString(media.mid!)) ||
+          (initial && media.direction === 'recvonly'),
+      );
+    }
+    return { connectionStartBitrate, appliedVideoStartBitrate };
+  }
+
   async createInitialOffer() {
     const unlock = await this.offerLock.lock();
     try {
@@ -625,12 +737,11 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       const offerId = this.latestOfferId + 1;
       this.latestOfferId = offerId;
       const offer = await this.pc.createOffer();
-      this.pendingInitialOffer = { sdp: offer.sdp, type: offer.type };
+      const original = { sdp: offer.sdp, type: offer.type };
       const sdpParsed = parse(offer.sdp ?? '');
-      sdpParsed.media.forEach((media) => {
-        ensureIPAddrMatchVersion(media);
-      });
+      const { appliedVideoStartBitrate } = this.preparePublisherOffer(sdpParsed, false, true);
       offer.sdp = write(sdpParsed);
+      this.pendingInitialOffer = { original, munged: offer.sdp, appliedVideoStartBitrate };
       return { offer, offerId };
     } finally {
       unlock();
@@ -686,60 +797,8 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       this.log.debug('original offer', { sdp: offer.sdp });
 
       const sdpParsed = parse(offer.sdp ?? '');
-      // One value for every video m-section, written only on the first offer that carries
-      // local video: the hint is connection-level in libwebrtc, so differing per-section
-      // values would be last-writer-wins on m-section order. Offers before any video is
-      // published (data channel or audio only) find no target and leave the latch unset.
-      const connectionStartBitrate = this.hasAppliedVideoStartBitrate
-        ? undefined
-        : computeConnectionStartBitrate(
-            sdpParsed.media,
-            this.trackBitrates,
-            this.connectionSetupTimeEstimateMs(),
-          );
-      let appliedVideoStartBitrate = false;
-      sdpParsed.media.forEach((media) => {
-        ensureIPAddrMatchVersion(media);
-        if (media.type === 'audio') {
-          ensureAudioNackAndStereo(media, ['all'], []);
-        } else if (media.type === 'video') {
-          this.trackBitrates.some((trackbr): boolean => {
-            if (!trackbr.cid) {
-              return false;
-            }
-
-            const codecPayload = findTrackCodecPayload(media, trackbr.cid, trackbr.codec);
-            if (codecPayload === undefined) {
-              return false;
-            }
-
-            if (codecPayload > 0) {
-              if (connectionStartBitrate !== undefined) {
-                appliedVideoStartBitrate =
-                  applyVideoStartBitrate(media, codecPayload, connectionStartBitrate) ||
-                  appliedVideoStartBitrate;
-              }
-
-              if (isSVCCodec(trackbr.codec) && !isSafari()) {
-                this.ddExtID = ensureVideoDDExtension(media, sdpParsed, this.ddExtID);
-              }
-            }
-
-            return true;
-          });
-        }
-      });
-      // Conform the placeholder sections (pre-populated, or reverted after an
-      // unpublish) so every shared payload type carries identical fmtp across the
-      // bundle, otherwise libwebrtc flags a "bundled payload type collision".
-      // Detection is by transceiver (mids are stable across renegotiations) since
-      // an unpublished section keeps its `a=msid`.
-      const placeholderMids = this.getPlaceholderMids();
-      if (placeholderMids.size > 0) {
-        conformBundledCodecFmtp(sdpParsed.media, (media) =>
-          placeholderMids.has(getMidString(media.mid!)),
-        );
-      }
+      const { connectionStartBitrate, appliedVideoStartBitrate } =
+        this.preparePublisherOffer(sdpParsed);
       if (this.latestOfferId > offerId) {
         this.log.warn('latestOfferId mismatch', {
           latestOfferId: this.latestOfferId,
@@ -777,15 +836,29 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return answer;
   }
 
+  /** Transceivers reserved for outgoing media before capture completes. */
+  private readonly reservedSenders = new WeakSet<RTCRtpTransceiver>();
+
+  /** Keep a trackless outgoing reservation distinct from receive placeholders. @internal */
+  reserveSender(transceiver: RTCRtpTransceiver) {
+    this.reservedSenders.add(transceiver);
+  }
+
+  /** Release outgoing intent when the reservation is discarded. @internal */
+  releaseSender(transceiver: RTCRtpTransceiver) {
+    this.reservedSenders.delete(transceiver);
+  }
+
   /**
    * Returns the mids of transceivers that carry no outgoing track on this
    * (publisher) connection: the pre-populated placeholders added by
    * `RTCEngine.applyInitialPublisherLayout`, plus any transceiver that was used
-   * for a track and reverted on unpublish. Their codec fmtp is conformed to the
-   * published tracks so a shared payload type stays consistent across the bundle.
+   * for a track and reverted on unpublish (below server protocol 19; from protocol
+   * 19 unpublish stops it). Their codec fmtp is conformed to the published tracks
+   * so a shared payload type stays consistent across the bundle.
    */
   private getPlaceholderMids(): Set<string> {
-    return placeholderMidsFromTransceivers(this._pc?.getTransceivers() ?? []);
+    return placeholderMidsFromTransceivers(this._pc?.getTransceivers() ?? [], this.reservedSenders);
   }
 
   createDataChannel(label: string, dataChannelDict: RTCDataChannelInit) {
@@ -846,8 +919,52 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return !!this._pc?.removeTrack;
   }
 
-  removeTrack(sender: RTCRtpSender) {
-    return this._pc?.removeTrack(sender);
+  /**
+   * Removes `sender` from the connection. With `stop`, it then stops the transceiver of `sender`.
+   */
+  removeTrack(sender: RTCRtpSender, stop = false) {
+    this._pc?.removeTrack(sender);
+    if (stop) {
+      this.stopTransceivers([sender]);
+    }
+  }
+
+  /**
+   * Stops the transceivers of `senders`. `removeTrack` keeps the transceiver and its encoder,
+   * and each publish adds a new transceiver. A transceiver that is not stopped stays until the
+   * connection closes. Call this after `removeTrack`, as `removeTrack(sender, true)` does.
+   * Returns true if a transceiver stopped.
+   *
+   * The last live transceiver of each kind stays. The server cannot follow two changes that some
+   * browsers make after all transceivers of a kind stop. The browser drops the ICE and DTLS
+   * transport when all m-sections are rejected. Some browsers also give the next transceiver new
+   * header extension ids.
+   */
+  stopTransceivers(senders: RTCRtpSender[]): boolean {
+    let stopped = false;
+    const transceivers = this.getTransceivers();
+    const isLive = (t: RTCRtpTransceiver) =>
+      t.direction !== 'stopped' && t.currentDirection !== 'stopped';
+    for (const transceiver of transceivers) {
+      // RTCRtpTransceiver.stop() is not available before Chrome 88
+      if (!senders.includes(transceiver.sender) || typeof transceiver.stop !== 'function') {
+        continue;
+      }
+      // the sender has no track after removeTrack, the receiver always has one
+      const { kind } = transceiver.receiver.track;
+      if (
+        !transceivers.some((t) => t !== transceiver && isLive(t) && t.receiver.track.kind === kind)
+      ) {
+        continue;
+      }
+      try {
+        transceiver.stop();
+        stopped = true;
+      } catch (e) {
+        this.log.warn('could not stop transceiver', { error: e });
+      }
+    }
+    return stopped;
   }
 
   getConnectionState() {
@@ -885,6 +1002,72 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
 
   getMaxMessageSize() {
     return this._pc?.sctp?.maxMessageSize;
+  }
+
+  /** The ICE generation of the local description and of the selected candidate pair */
+  async getIceSession(): Promise<IceSession> {
+    const localUfrag = this._pc?.localDescription?.sdp.match(/a=ice-ufrag:(\S+)/)?.[1];
+    const stats = await this._pc?.getStats().catch(() => undefined);
+    let pairId: string | undefined;
+    let markedPairId: string | undefined;
+    stats?.forEach((s) => {
+      if (s.type === 'transport') {
+        pairId = s.selectedCandidatePairId;
+      } else if (s.type === 'candidate-pair' && s.selected) {
+        // Firefox has no transport stats and marks the selected pair instead
+        markedPairId = s.id;
+      }
+    });
+    const pair = stats?.get(pairId ?? markedPairId ?? '');
+    if (pair?.state !== 'succeeded') {
+      return { localUfrag };
+    }
+    return { localUfrag, pairUfrag: stats?.get(pair.localCandidateId)?.usernameFragment };
+  }
+
+  /**
+   * Resolves once the transport is connected over a candidate pair of an ICE restart made since
+   * `before`, or after `timeout` ms. `transition` and `new-pair` only tell whether the connection
+   * state left `connected` on the way; a state change alone proves nothing, the old pair can
+   * drop and recover.
+   */
+  async waitForNewIceSession(before: IceSession, timeout: number): Promise<IceReconnectSignal> {
+    const deadline = Date.now() + timeout;
+    let left = !this.isConnected();
+    // a state change re-checks at once instead of at the next poll
+    let stateChanged = new Future<void, never>();
+    const onStateChanged = () => {
+      left ||= !this.isConnected();
+      stateChanged.resolve?.();
+    };
+    this.on(PCEvents.StateChanged, onStateChanged);
+    try {
+      while (Date.now() < deadline) {
+        // renewed before the check, so a change during the stats read is not missed
+        stateChanged = new Future<void, never>();
+        if (this.isConnected()) {
+          const now = await this.getIceSession();
+          // without a ufrag in the stats there is no telling the generations apart: time out
+          if (now.localUfrag !== before.localUfrag && now.pairUfrag === now.localUfrag) {
+            return left ? 'transition' : 'new-pair';
+          }
+        }
+        await Promise.race([
+          sleep(Math.min(iceSessionPollInterval, deadline - Date.now())),
+          stateChanged.promise,
+        ]);
+      }
+      return 'timeout';
+    } finally {
+      this.off(PCEvents.StateChanged, onStateChanged);
+    }
+  }
+
+  private isConnected() {
+    const ice = this.getICEConnectionState();
+    return (
+      this.getConnectionState() === 'connected' && (ice === 'connected' || ice === 'completed')
+    );
   }
 
   async getConnectedAddress(): Promise<string | undefined> {
@@ -1110,6 +1293,8 @@ export function ensureAudioNackAndStereo(
 ) {
   // sdp-transform types don't include number however the parser outputs mids as numbers in some cases
   const mid = getMidString(media.mid!);
+  const includesThisSection = (mids: string[]) =>
+    mids.includes(mid) || (mids.length === 1 && mids[0] === 'all');
 
   // found opus codec to add nack fb
   let opusPayload = 0;
@@ -1129,7 +1314,7 @@ export function ensureAudioNackAndStereo(
     }
 
     if (
-      nackMids.includes(mid) &&
+      includesThisSection(nackMids) &&
       !media.rtcpFb.some((fb) => fb.payload === opusPayload && fb.type === 'nack')
     ) {
       media.rtcpFb.push({
@@ -1138,7 +1323,7 @@ export function ensureAudioNackAndStereo(
       });
     }
 
-    if (stereoMids.includes(mid) || (stereoMids.length === 1 && stereoMids[0] === 'all')) {
+    if (includesThisSection(stereoMids)) {
       media.fmtp.some((fmtp): boolean => {
         if (fmtp.payload === opusPayload) {
           if (!fmtpConfigHasParam(fmtp.config, 'stereo=1')) {
@@ -1155,19 +1340,21 @@ export function ensureAudioNackAndStereo(
 /**
  * Returns the mids of transceivers that carry no outgoing track: the
  * pre-populated placeholders added by `RTCEngine.applyInitialPublisherLayout`,
- * plus any transceiver that was used for a track and reverted on unpublish. The
- * `sender.track` check is the reliable signal — an unpublished section keeps its
- * `a=msid` (and its stale send-derived fmtp), so it can't be told apart from a
- * real send by SDP alone. Transceiver mids are stable across renegotiations, so
+ * plus any transceiver that was used for a track and reverted on unpublish (below
+ * server protocol 19; from protocol 19 unpublish stops it). The `sender.track`
+ * check is the reliable signal — an unpublished section keeps its `a=msid` (and
+ * its stale send-derived fmtp), so it can't be told apart from a real send by SDP
+ * alone. Transceiver mids are stable across renegotiations, so
  * this works for every offer/answer after the first.
  * @internal
  */
 export function placeholderMidsFromTransceivers(
   transceivers: readonly RTCRtpTransceiver[],
+  reservedSenders: WeakSet<RTCRtpTransceiver> = new WeakSet(),
 ): Set<string> {
   const mids = new Set<string>();
   for (const transceiver of transceivers) {
-    if (transceiver.mid && !transceiver.sender.track) {
+    if (transceiver.mid && !transceiver.sender.track && !reservedSenders.has(transceiver)) {
       mids.add(transceiver.mid);
     }
   }
@@ -1190,6 +1377,9 @@ export function placeholderMidsFromTransceivers(
  * fresh placeholders use the default — the placeholders still converge on the
  * first value seen, so two placeholders can't disagree either. Only placeholder
  * sections are ever rewritten, and it is codec-agnostic (opus, H.265, ...).
+ * A codec without an `a=fmtp` line has empty parameters. Real sections that
+ * disagree on a payload type are not reconciled: the placeholders follow the
+ * last real section, and the real sections still differ.
  * `isPlaceholder` identifies the sections to conform.
  * @internal
  */
@@ -1202,31 +1392,30 @@ export function conformBundledCodecFmtp(
   // section's value always takes precedence; otherwise the first placeholder
   // value seen is used so divergent placeholders still converge.
   const canonicalByPayload = new Map<number, string>();
-  const fromRealSection = new Set<number>();
   for (const m of media) {
     const placeholder = isPlaceholder(m);
-    for (const fmtp of m.fmtp ?? []) {
-      if (!placeholder) {
-        canonicalByPayload.set(fmtp.payload, fmtp.config);
-        fromRealSection.add(fmtp.payload);
-      } else if (!canonicalByPayload.has(fmtp.payload)) {
-        canonicalByPayload.set(fmtp.payload, fmtp.config);
+    for (const { payload } of m.rtp ?? []) {
+      const config = m.fmtp?.find((fmtp) => fmtp.payload === payload)?.config ?? '';
+      if (!placeholder || !canonicalByPayload.has(payload)) {
+        canonicalByPayload.set(payload, config);
       }
     }
   }
-  if (canonicalByPayload.size === 0) {
-    return;
-  }
-
   // Conform placeholder sections to the canonical fmtp for each shared payload.
   for (const m of media) {
     if (!isPlaceholder(m)) {
       continue;
     }
-    for (const fmtp of m.fmtp ?? []) {
-      const config = canonicalByPayload.get(fmtp.payload);
-      if (config !== undefined && fmtp.config !== config) {
+    for (const { payload } of m.rtp ?? []) {
+      // The first loop added every payload type a placeholder lists.
+      const config = canonicalByPayload.get(payload)!;
+      const fmtp = m.fmtp?.find((entry) => entry.payload === payload);
+      if (config === '') {
+        m.fmtp = (m.fmtp ?? []).filter((entry) => entry.payload !== payload);
+      } else if (fmtp) {
         fmtp.config = config;
+      } else {
+        m.fmtp = [...(m.fmtp ?? []), { payload, config }];
       }
     }
   }
@@ -1314,4 +1503,5 @@ type PCTransportEventCallbacks = {
   negotiationComplete: () => void;
   offerAnswered: (offerId: number) => void;
   rtpVideoPayloadTypes: (attributes: MediaAttributes['rtp']) => void;
+  stateChanged: () => void;
 };

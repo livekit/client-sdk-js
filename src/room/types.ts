@@ -1,4 +1,4 @@
-import type { DataStream_Chunk, Encryption_Type } from '@livekit/protocol';
+import type { Encryption_Type } from '@livekit/protocol';
 
 export type SimulationOptions = {
   publish?: {
@@ -91,6 +91,7 @@ export type LiveKitReactNativeInfo = {
   // Corresponds to RN's PlatformOSType
   platform: 'ios' | 'android' | 'windows' | 'macos' | 'web' | 'native';
   devicePixelRatio: number;
+  osVersion?: string;
 };
 
 export type SimulationScenario =
@@ -118,6 +119,10 @@ export type LoggerOptions = {
   loggerContextCb?: () => Record<string, unknown>;
 };
 
+/**
+ * @deprecated Register a text stream handler for the `lk.transcription` topic instead, via
+ * `room.registerTextStreamHandler('lk.transcription', handler)`.
+ */
 export interface TranscriptionSegment {
   id: string;
   text: string;
@@ -135,14 +140,6 @@ export interface ChatMessage {
   message: string;
   editTimestamp?: number;
   attachedFiles?: Array<File>;
-}
-
-export interface StreamController<T extends DataStream_Chunk> {
-  info: BaseStreamInfo;
-  controller: ReadableStreamDefaultController<T>;
-  startTime: number;
-  endTime?: number;
-  sendingParticipantIdentity: string;
 }
 
 export interface BaseStreamInfo {

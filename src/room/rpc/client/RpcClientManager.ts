@@ -6,7 +6,7 @@ import { CLIENT_PROTOCOL_DATA_STREAM_RPC } from '../../../version';
 import { type TextStreamReader } from '../../data-stream/incoming/StreamReader';
 import type OutgoingDataStreamManager from '../../data-stream/outgoing/OutgoingDataStreamManager';
 import type Participant from '../../participant/Participant';
-import { Future, compareVersions } from '../../utils';
+import { Future, compareVersions, randomUUID } from '../../utils';
 import {
   MAX_V1_PAYLOAD_BYTES,
   type PerformRpcParams,
@@ -82,7 +82,7 @@ export default class RpcClientManager extends (EventEmitter as new () => TypedEm
     }
 
     const effectiveTimeoutMs = Math.max(responseTimeoutMs, minEffectiveTimeoutMs);
-    const id = crypto.randomUUID();
+    const id = randomUUID();
 
     const completionFuture = new Future<string, RpcError>();
 
@@ -282,5 +282,22 @@ export default class RpcClientManager extends (EventEmitter as new () => TypedEm
         this.pendingResponses.delete(id);
       }
     }
+  }
+
+  /**
+   * No ack or response can arrive once the local participant has left the room.
+   * @internal
+   */
+  handleRoomDisconnected() {
+    for (const { resolve } of this.pendingAcks.values()) {
+      // clears the ack timer
+      resolve();
+    }
+    this.pendingAcks.clear();
+
+    for (const { completionFuture } of this.pendingResponses.values()) {
+      completionFuture.reject?.(RpcError.builtIn('CONNECTION_CLOSED'));
+    }
+    this.pendingResponses.clear();
   }
 }

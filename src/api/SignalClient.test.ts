@@ -1,21 +1,25 @@
 import {
+  AddTrackRequest,
   ClientInfo_Capability,
+  ClientInfo_SDK,
   DisconnectReason,
   JoinRequest,
   JoinResponse,
   LeaveRequest,
   ReconnectResponse,
+  SessionDescription,
   SignalRequest,
   SignalResponse,
   WrappedJoinRequest,
   WrappedJoinRequest_Compression,
 } from '@livekit/protocol';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mutex } from '@livekit/mutex';
 import { ConnectionError, ConnectionErrorReason } from '../room/errors';
 import CriticalTimers from '../room/timers';
-import { Future } from '../room/utils';
-import { SignalClient, SignalConnectionState } from './SignalClient';
+import { Future, setWrapperSdkInfo } from '../room/utils';
+import { version } from '../version';
+import { SignalClient, SignalClientEvent, SignalConnectionState } from './SignalClient';
 import type { WebSocketCloseInfo, WebSocketConnection } from './WebSocketStream';
 import { WebSocketStream } from './WebSocketStream';
 
@@ -281,7 +285,7 @@ describe('SignalClient.connect', () => {
         connection: { readable, writable, protocol: '', extensions: '' },
       });
       const onJoined = vi.fn();
-      signalClient.onJoined = onJoined;
+      signalClient.on(SignalClientEvent.Joined, onJoined);
 
       const joining = signalClient.join(
         'wss://test.livekit.io',
@@ -334,6 +338,37 @@ describe('SignalClient.connect', () => {
 
       const result = await signalClient.join('wss://test.livekit.io', 'test-token', defaultOptions);
       expect(result).toEqual(joinResponse);
+    });
+
+    it('bundles publication metadata with the publisher offer in JOIN', async () => {
+      let capturedUrl = '';
+      mockWebSocketStream({
+        connection: createMockConnection(
+          createMockReadableStream([createSignalResponse('join', createJoinResponse())]),
+        ),
+        onUrl: (url) => {
+          capturedUrl = url;
+        },
+      });
+      const request = new AddTrackRequest({
+        cid: 'sdp-track-id',
+        name: 'microphone',
+        stereo: true,
+        disableDtx: true,
+      });
+      const offer = new SessionDescription({ type: 'offer', sdp: 'test-offer', id: 1 });
+      await signalClient.join(
+        'wss://test.livekit.io',
+        'test-token',
+        defaultOptions,
+        undefined,
+        false,
+        offer,
+        [request],
+      );
+      const joined = await decodeJoinRequestFromUrl(capturedUrl);
+      expect(joined.addTrackRequests).toEqual([request]);
+      expect(joined.publisherOffer).toEqual(offer);
     });
 
     it('does not advertise packet trailer capability by default', async () => {
@@ -526,6 +561,68 @@ describe('SignalClient.connect', () => {
         expect(new URL(capturedUrl).searchParams.get('subscriber_allow_pause')).toBe(expected);
       },
     );
+
+    describe('sdk identity', () => {
+      afterEach(() => {
+        setWrapperSdkInfo(undefined);
+        vi.unstubAllGlobals();
+      });
+
+      async function joinAndCaptureUrl(useV0Path: boolean): Promise<string> {
+        const signalResponse = createSignalResponse('join', createJoinResponse());
+        const mockConnection = createMockConnection(createMockReadableStream([signalResponse]));
+        let capturedUrl = '';
+        mockWebSocketStream({
+          connection: mockConnection,
+          onUrl: (url) => {
+            capturedUrl = url;
+          },
+        });
+        await signalClient.join(
+          'wss://test.livekit.io',
+          'test-token',
+          defaultOptions,
+          undefined,
+          useV0Path,
+        );
+        return capturedUrl;
+      }
+
+      it.each([
+        ['js', undefined],
+        ['reactnative', 'react-native'],
+        ['unityweb', 'unity-web'],
+      ] as const)('sends sdk=%s on the v0 path (%s)', async (expected, scenario) => {
+        if (scenario === 'react-native') {
+          vi.stubGlobal('navigator', { userAgent: '', product: 'ReactNative' });
+        }
+        if (scenario === 'unity-web') {
+          setWrapperSdkInfo({ sdk: 'UNITY_WEB', version: '2.0.1' });
+        }
+
+        const url = await joinAndCaptureUrl(true);
+
+        expect(new URL(url).searchParams.get('sdk')).toBe(expected);
+      });
+
+      it('sends the wrapper version on the v0 path', async () => {
+        setWrapperSdkInfo({ sdk: 'UNITY_WEB', version: '2.0.1' });
+
+        const url = await joinAndCaptureUrl(true);
+
+        expect(new URL(url).searchParams.get('version')).toBe('2.0.1');
+      });
+
+      it('reports the wrapper sdk in the v1 join request', async () => {
+        setWrapperSdkInfo({ sdk: 'UNITY_WEB', version: '2.0.1' });
+
+        const joinRequest = await decodeJoinRequestFromUrl(await joinAndCaptureUrl(false));
+
+        expect(joinRequest.clientInfo?.sdk).toBe(ClientInfo_SDK.UNITY_WEB);
+        expect(joinRequest.clientInfo?.version).toBe('2.0.1');
+        expect(joinRequest.clientInfo?.otherSdks).toBe(`js:${version}`);
+      });
+    });
   });
 
   describe('Happy Path - Reconnect', () => {
@@ -912,7 +1009,7 @@ describe('SignalClient.connect', () => {
       });
 
       const closeReasons: Array<string> = [];
-      signalClient.onClose = (reason) => closeReasons.push(reason);
+      signalClient.on(SignalClientEvent.Close, (reason) => closeReasons.push(reason));
       await signalClient.join('wss://test.livekit.io', 'test-token', defaultOptions);
       expect(signalClient.currentState).toBe(SignalConnectionState.CONNECTED);
 
@@ -941,6 +1038,113 @@ describe('SignalClient.connect', () => {
 
       expect(closeReasons).toEqual([]);
       expect(signalClient.currentState).toBe(SignalConnectionState.RECONNECTING);
+    });
+  });
+
+  describe('Signal stream read errors', () => {
+    async function join() {
+      mockWebSocketStream({
+        connection: createMockConnection(
+          createMockReadableStream([createSignalResponse('join', createJoinResponse())]),
+        ),
+      });
+      const closeReasons: Array<string> = [];
+      signalClient.on(SignalClientEvent.Close, (reason) => closeReasons.push(reason));
+      await signalClient.join('wss://test.livekit.io', 'test-token', defaultOptions);
+      expect(signalClient.currentState).toBe(SignalConnectionState.CONNECTED);
+      return closeReasons;
+    }
+
+    function failingReader(error: unknown) {
+      return { read: () => Promise.reject(error) } as unknown as ReadableStreamDefaultReader<
+        string | ArrayBuffer
+      >;
+    }
+
+    it('logs an unexpected read failure at error level and reports the close', async () => {
+      const closeReasons = await join();
+      const errorSpy = vi.spyOn((signalClient as any).log, 'error');
+
+      const error = new ConnectionError(
+        'WS closed unexpectedly',
+        ConnectionErrorReason.InternalError,
+      );
+      await signalClient.startReadingLoop(failingReader(error));
+
+      expect(errorSpy).toHaveBeenCalledWith('error reading from signal stream', { error });
+      expect(closeReasons).toEqual(['error in reading loop']);
+    });
+
+    it('does not log an error when the read fails because the client closed the connection', async () => {
+      const closeReasons = await join();
+      await signalClient.close();
+      const errorSpy = vi.spyOn((signalClient as any).log, 'error');
+      const debugSpy = vi.spyOn((signalClient as any).log, 'debug');
+
+      const error = new ConnectionError(
+        'WS closed unexpectedly',
+        ConnectionErrorReason.InternalError,
+      );
+      await signalClient.startReadingLoop(failingReader(error));
+
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(debugSpy).toHaveBeenCalledWith(
+        expect.stringContaining('ignoring transport close'),
+        expect.objectContaining({ reason: 'error in reading loop', error }),
+      );
+      expect(closeReasons).toEqual([]);
+    });
+  });
+
+  describe('Messages received while closing', () => {
+    it.each([
+      [
+        'leave',
+        new SignalResponse({
+          message: {
+            case: 'leave',
+            value: new LeaveRequest({ reason: DisconnectReason.CLIENT_INITIATED }),
+          },
+        }),
+      ],
+      [
+        'pongResp',
+        new SignalResponse({
+          message: { case: 'pongResp', value: { lastPingTimestamp: BigInt(Date.now()) } },
+        }),
+      ],
+    ])('does not restart the ping timeout for a %s', async (_, response) => {
+      // the server answers our leave while close() waits for the socket to close
+      let controller!: ReadableStreamDefaultController<ArrayBuffer>;
+      const readable = new ReadableStream<ArrayBuffer>({
+        start(c) {
+          controller = c;
+          c.enqueue(
+            createSignalResponse('join', createJoinResponse()).toBinary().buffer as ArrayBuffer,
+          );
+        },
+      });
+      mockWebSocketStream({ connection: createMockConnection(readable) });
+      await signalClient.join('wss://test.livekit.io', 'test-token', defaultOptions);
+
+      vi.useFakeTimers();
+      try {
+        const warnSpy = vi.spyOn((signalClient as any).log, 'warn');
+        const closing = signalClient.close();
+        // close() has cleared the ping timers and now waits up to 250 ms for the socket to close
+        await vi.advanceTimersByTimeAsync(100);
+        controller.enqueue(response.toBinary().buffer as ArrayBuffer);
+        await vi.advanceTimersByTimeAsync(150);
+        await closing;
+        expect(signalClient.currentState).toBe(SignalConnectionState.DISCONNECTED);
+
+        // pingTimeout is 30 s in the join response
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('ping timeout triggered'));
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -1124,6 +1328,146 @@ describe('SignalClient.connect', () => {
         // drop the unused hanging fetches so they don't leak into later tests
         vi.mocked(fetch).mockReset();
       }
+    });
+  });
+
+  describe('Failure Case - No global Event (React Native)', () => {
+    // Hermes/React Native does not define global Event. The connect abort handler used to
+    // evaluate `instanceof Event` unconditionally, which threw ReferenceError and left the
+    // timeout unable to reject the join (see #2223). WebSocketStream.opened already rejects on
+    // close-before-open (#2179); this covers the remaining Event guard.
+    function mockHangingWebSocket() {
+      vi.mocked(WebSocketStream).mockImplementationOnce(function () {
+        let rejectOpened!: (e: unknown) => void;
+        let resolveClosed!: (info: WebSocketCloseInfo) => void;
+        return {
+          url: 'wss://test.livekit.io',
+          opened: new Promise((_, reject) => (rejectOpened = reject)),
+          closed: new Promise((resolve) => (resolveClosed = resolve)),
+          close: vi.fn(() => {
+            rejectOpened(new Error('aborted during handshake'));
+            resolveClosed({ closeCode: 1006, reason: '' });
+          }),
+          readyState: 0,
+        } as any;
+      });
+    }
+
+    it('still times out a hanging join when global Event is undefined', async () => {
+      const originalEvent = globalThis.Event;
+      vi.useFakeTimers();
+      try {
+        // @ts-expect-error intentional RN-like environment
+        delete globalThis.Event;
+        mockHangingWebSocket();
+
+        const join = expect(
+          signalClient.join('wss://test.livekit.io', 'test-token', defaultOptions),
+        ).rejects.toMatchObject({ reason: ConnectionErrorReason.Timeout });
+        await vi.waitFor(() => expect(WebSocketStream).toHaveBeenCalledTimes(1));
+        await vi.advanceTimersByTimeAsync(defaultOptions.websocketTimeout);
+        await join;
+      } finally {
+        globalThis.Event = originalEvent;
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe.each([
+    ['v0', true],
+    ['v1', false],
+  ])('Last pong time on a resume (%s path)', (_path, useV0Path) => {
+    /** Joins with a `closed` promise the test controls. */
+    async function join() {
+      let closeTransport: (info: WebSocketCloseInfo) => void = () => {};
+      const closed = new Promise<WebSocketCloseInfo>((resolve) => {
+        closeTransport = resolve;
+      });
+      mockWebSocketStream({
+        connection: createMockConnection(
+          createMockReadableStream([createSignalResponse('join', createJoinResponse())]),
+        ),
+        closed,
+      });
+      await signalClient.join(
+        'wss://test.livekit.io',
+        'test-token',
+        defaultOptions,
+        undefined,
+        useV0Path,
+      );
+      return closeTransport;
+    }
+
+    /** Resumes and returns the last pong time that the request carries. */
+    async function resume(): Promise<string | undefined> {
+      let capturedUrl = '';
+      mockWebSocketStream({
+        connection: createMockConnection(
+          createMockReadableStream([
+            createSignalResponse('reconnect', new ReconnectResponse({ iceServers: [] })),
+          ]),
+        ),
+        onUrl: (url) => {
+          capturedUrl = url;
+        },
+      });
+      await signalClient.reconnect('wss://test.livekit.io', 'test-token', 'PA_session');
+      if (useV0Path) {
+        return new URL(capturedUrl).searchParams.get('last_pong_timestamp') ?? undefined;
+      }
+      const { lastPongTimestamp } = await decodeJoinRequestFromUrl(capturedUrl);
+      return lastPongTimestamp ? lastPongTimestamp.toString() : undefined;
+    }
+
+    function pongResp(timestamp: number) {
+      return new SignalResponse({
+        message: {
+          case: 'pongResp',
+          value: { lastPingTimestamp: BigInt(Date.now()), timestamp: BigInt(timestamp) },
+        },
+      });
+    }
+
+    it.each([
+      ['pong', new SignalResponse({ message: { case: 'pong', value: BigInt(1234) } })],
+      ['pongResp', pongResp(1234)],
+    ])('sends the server time of the last %s', async (_, response) => {
+      await join();
+      (signalClient as any).handleSignalResponse(response);
+
+      expect(await resume()).toBe('1234');
+    });
+
+    it('sends nothing when no pong was processed', async () => {
+      await join();
+
+      expect(await resume()).toBeUndefined();
+    });
+
+    it('keeps the time of the last pong processed before the transport was lost', async () => {
+      const closeTransport = await join();
+      (signalClient as any).handleSignalResponse(pongResp(1000));
+
+      closeTransport({ closeCode: 1006, reason: 'transport lost' });
+      await vi.waitFor(() =>
+        expect(signalClient.currentState).toBe(SignalConnectionState.DISCONNECTED),
+      );
+      // the read loop can still deliver a pong from the transport that was given up on
+      (signalClient as any).handleSignalResponse(pongResp(2000));
+
+      expect(await resume()).toBe('1000');
+    });
+
+    it('does not carry the time into a new session', async () => {
+      await join();
+      (signalClient as any).handleSignalResponse(pongResp(1000));
+      await signalClient.close();
+
+      await join();
+
+      expect(await resume()).toBeUndefined();
     });
   });
 

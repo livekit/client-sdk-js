@@ -29,6 +29,7 @@ import {
   UserPacket,
 } from '@livekit/protocol';
 import { EventEmitter } from 'events';
+import { decodeJwt } from 'jose';
 import type TypedEmitter from 'typed-emitter';
 import { ensureTrailingSlash } from '../api/utils';
 import { isFrameMetadataSupported } from '../frameMetadata/utils';
@@ -53,6 +54,7 @@ import TypedPromise from '../utils/TypedPromise';
 import { getBrowser } from '../utils/browserParser';
 import { BackOffStrategy } from './BackOffStrategy';
 import DeviceManager from './DeviceManager';
+import { type PreparePublicationOptions, PreparedPublicationState } from './PreparedPublication';
 import RTCEngine, { type RegionStrategy } from './RTCEngine';
 import { DEFAULT_MAX_AGE_MS, RegionUrlProvider } from './RegionUrlProvider';
 import type { DataChannelKind } from './data-channel/types';
@@ -270,6 +272,12 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
   private bufferedEvents: Array<any> = [];
 
+  /**
+   * the room as it was before the current full reconnect. Every region the full reconnect tries
+   * starts from it, so the region it connects to reports every change since the outage
+   */
+  private roomInfoBeforeRestart?: RoomModel;
+
   private isResuming: boolean = false;
 
   private pendingTrackAddedCallbacks = new Map<Track.SID, Set<() => void>>();
@@ -346,6 +354,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       peers: () => [this.engine?.pcManager?.publisher, this.engine?.pcManager?.subscriber],
       tracks: () => this.telemetryTracks(),
     });
+    this.localParticipant.reservePublication = this.reservePublication;
 
     if (this.options.videoCaptureDefaults.deviceId) {
       this.localParticipant.activeDeviceMap.set(
@@ -376,17 +385,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         // Wrap the listener in a WeakRef closure so navigator.mediaDevices does not
         // strongly retain the Room. When the user drops their Room ref, the
         // FinalizationRegistry callback aborts the controller and removes the listener.
-        const roomRef = new WeakRef(this);
-        onDeviceChange = () => {
-          const self = roomRef.deref();
-          if (!self) {
-            return;
-          }
-          self.handleDeviceChange();
-        };
-        cleanupRegistry.register(this, () => {
-          cleanupController.abort();
-        });
+        onDeviceChange = CoreRoom.createWeakDeviceChangeListener(new WeakRef(this));
+        cleanupRegistry.register(this, cleanupController);
       } else {
         // Legacy browsers without WeakRef/FinalizationRegistry: fall back to a
         // direct listener (matches pre-#1944 behavior).
@@ -421,6 +421,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       simulateConnected: (roomInfo, localParticipantInfo) =>
         this.simulateConnected(roomInfo, localParticipantInfo),
       acquireEmptyAudioStreamTrack: () => this.acquireEmptyAudioStreamTrack(),
+      handleTranscription: (transcription) => this.handleTranscription(transcription),
     };
     const results: ExtensionResult<any, any>[] = [];
     for (const ext of extensions) {
@@ -480,6 +481,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       return;
     }
     this.disposed = true;
+    for (const prepared of this.preparedPublications) prepared.disconnected();
     if (this.state !== ConnectionState.Disconnected) {
       await this.disconnect();
     }
@@ -559,6 +561,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
     this.engine = new RTCEngine(this.options);
     this.engine.logOwner = () => this.telemetryRef;
+    this.engine.preparedPublications = this.preparedPublications;
     this.applySlotsToEngine();
 
     this.engine
@@ -576,6 +579,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         },
       )
       .on(EngineEvent.Disconnected, (reason?: DisconnectReason) => {
+        // the server can end the session while connect() still waits for the transports (e.g. a
+        // DUPLICATE_IDENTITY leave). Cancel that attempt: left running, it times out, fails over to
+        // another region and rejoins with the same token after the room reported Disconnected,
+        // and disconnect() can't stop it since the room already looks disconnected
+        this.abortController?.abort('room disconnected by the server during connection attempt');
         this.handleDisconnect(this.options.stopLocalTrackOnUnpublish, reason);
       })
       .on(EngineEvent.ActiveSpeakersUpdate, this.handleActiveSpeakersUpdate)
@@ -585,7 +593,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         this.clearConnectionReconcile();
         this.isResuming = true;
         this.log.debug('Resuming signal connection');
-        if (this.setAndEmitConnectionState(ConnectionState.SignalReconnecting)) {
+        // During connect(), the room stays `Connecting` and connect() reports the outcome.
+        if (
+          !this.connectFuture &&
+          this.setAndEmitConnectionState(ConnectionState.SignalReconnecting)
+        ) {
           this.emit(RoomEvent.SignalReconnecting);
         }
       })
@@ -595,6 +607,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         this.isResuming = false;
         this.log.debug('Resumed signal connection');
         this.updateSubscriptions();
+        if (this.connectFuture) {
+          // connect() emits `Connected`; as on any initial join, events from before it are dropped.
+          this.bufferedEvents = [];
+          return;
+        }
         if (this.setAndEmitConnectionState(ConnectionState.Connected)) {
           this.emit(RoomEvent.Reconnected);
         }
@@ -608,8 +625,16 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       })
       .on(EngineEvent.Restarting, this.handleRestarting)
       .on(EngineEvent.SignalRestarted, this.handleSignalRestarted)
+      .on(EngineEvent.Restarted, () => {
+        // normally handleSignalRestarted flushes after the restart, but if the room already
+        // reports connected, anything buffered since then would otherwise wait for the next reconnect
+        if (this.state === ConnectionState.Connected) {
+          this.emitBufferedEvents();
+        }
+      })
       .on(EngineEvent.Offline, () => {
-        if (this.setAndEmitConnectionState(ConnectionState.Reconnecting)) {
+        // During connect(), the room stays `Connecting` and connect() reports the outcome.
+        if (!this.connectFuture && this.setAndEmitConnectionState(ConnectionState.Reconnecting)) {
           this.emit(RoomEvent.Reconnecting);
         }
       })
@@ -701,9 +726,19 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   static cleanupRegistry =
     typeof FinalizationRegistry !== 'undefined' &&
     typeof WeakRef !== 'undefined' &&
-    new FinalizationRegistry((cleanup: () => void) => {
-      cleanup();
+    new FinalizationRegistry((cleanupController: AbortController) => {
+      cleanupController.abort();
     });
+
+  /**
+   * Builds the constructor's `devicechange` listener. It lives outside the constructor so that
+   * its closure only captures `roomRef`, not the constructor's context (which holds the Room).
+   */
+  private static createWeakDeviceChangeListener(roomRef: WeakRef<CoreRoom>) {
+    return () => {
+      roomRef.deref()?.handleDeviceChange();
+    };
+  }
 
   /**
    * prepareConnection should be called as soon as the page is loaded, in order
@@ -736,6 +771,46 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     } catch (e) {
       this.log.warn('could not prepare connection', { error: e });
     }
+  }
+
+  private readonly preparedPublications = new Set<PreparedPublicationState>();
+
+  private readonly pendingInitialTrackSubscriptions = new Map<string, PreparedPublicationState>();
+
+  /**
+   * Reserves a sender for a publication whose media is not attached yet, in any room state. A
+   * reservation made before the JOIN offer is built goes into the JOIN. A later one is registered
+   * right after the JOIN answer while connecting, or at once when connected. Returns undefined
+   * when the publication cannot be prepared; the caller then publishes as usual.
+   */
+  private reservePublication = (
+    options: PreparePublicationOptions,
+  ): PreparedPublicationState | undefined => {
+    if (this.disposed) return;
+    let prepared: PreparedPublicationState;
+    try {
+      prepared = this.prepareSessionPublication(options);
+    } catch (error) {
+      this.log.debug('publication cannot be prepared', { ...this.logContext, error });
+      return;
+    }
+    this.engine?.reservePublications();
+    return prepared;
+  };
+
+  /** Snapshot device-free publication intent. */
+  private prepareSessionPublication(options: PreparePublicationOptions): PreparedPublicationState {
+    if (this.disposed) {
+      throw new UnexpectedConnectionState('room has been disposed');
+    }
+    const prepared = this.localParticipant.preparePublication(options, (p) => {
+      this.preparedPublications.delete(p);
+      for (const [sid, owner] of this.pendingInitialTrackSubscriptions) {
+        if (owner === p) this.pendingInitialTrackSubscriptions.delete(sid);
+      }
+    });
+    this.preparedPublications.add(prepared);
+    return prepared;
   }
 
   connect = async (url: string, token: string, opts?: RoomConnectOptions): Promise<void> => {
@@ -936,8 +1011,18 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     return joinResponse;
   };
 
+  /**
+   * Throws if the join response assigns an identity other than the local participant's: the one
+   * from the token on a join, the session's on a full reconnect.
+   */
   private applyJoinResponse = (joinResponse: JoinResponse) => {
     const pi = joinResponse.participant!;
+    const expectedIdentity = this.localParticipant.identity;
+    if (expectedIdentity !== '' && pi.identity !== expectedIdentity) {
+      throw ConnectionError.internal(
+        `server assigned identity "${pi.identity}", expected "${expectedIdentity}"`,
+      );
+    }
 
     this.localParticipant.sid = pi.sid;
     this.localParticipant.identity = pi.identity;
@@ -990,6 +1075,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
     // a concurrent disconnect() or connect() can replace or clear `this.engine` while we await below
     const engine = this.engine;
+    // the join response must assign this identity; '' when the token does not tell
+    this.localParticipant.identity = getTokenIdentity(token) ?? '';
     if (this.regionUrlProvider?.isCloud()) {
       engine.setRegionStrategy(this.createRegionStrategy());
     }
@@ -1091,6 +1178,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     const unlock = await this.disconnectLock.lock();
     try {
       if (this.state === ConnectionState.Disconnected) {
+        for (const prepared of this.preparedPublications) prepared.disconnected();
         this.log.debug('already disconnected');
         return;
       }
@@ -1231,15 +1319,13 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
           },
         });
         postAction = async () => {
-          const onLeave = this.engine.client.onLeave;
-          if (onLeave) {
-            onLeave(
-              new LeaveRequest({
-                reason: DisconnectReason.CLIENT_INITIATED,
-                action: LeaveRequest_Action.RECONNECT,
-              }),
-            );
-          }
+          this.engine.client.emit(
+            'leave',
+            new LeaveRequest({
+              reason: DisconnectReason.CLIENT_INITIATED,
+              action: LeaveRequest_Action.RECONNECT,
+            }),
+          );
         };
         break;
       case 'subscriber-bandwidth':
@@ -1521,7 +1607,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       try {
         if (this.options.webAudioMix) {
           // @ts-expect-error setSinkId is not yet in the typescript type of AudioContext
-          this.audioContext?.setSinkId(deviceId);
+          await this.audioContext?.setSinkId(deviceId);
         }
 
         // also set audio output on all audio elements, even if webAudioMix is enabled in order to workaround echo cancellation not working on chrome with non-default output devices
@@ -1602,6 +1688,19 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       });
       const reconnectedHandler = () => {
         cleanup();
+        // the server can stop sending the track before the room connects, e.g. when the
+        // subscription failed. The subscription error cannot always cancel the deferral: it can
+        // arrive before the `track` event, and in single peer connection mode the deferral is
+        // not keyed by the track sid, as only the answer's mid mapping carries it.
+        // When the server stops sending, the browser removes the track from its stream,
+        // the same signal that ends a track once it is subscribed
+        if (!stream.getTracks().includes(mediaTrack)) {
+          this.log.debug('skipping deferred track, the server no longer sends it', {
+            mediaTrackId: mediaTrack.id,
+            mediaStreamId: stream.id,
+          });
+          return;
+        }
         this.onTrackAdded(mediaTrack, stream, receiver);
       };
       const cleanup = () => {
@@ -1725,6 +1824,16 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       return;
     }
 
+    const preparation = Array.from(this.preparedPublications).find(
+      (plan) => !plan.isCancelled && plan.initialTrackSid === subscribedSid,
+    );
+    if (preparation) {
+      // Device permission can take arbitrarily long. The preparation/room lifecycle,
+      // rather than the ordinary publish timeout, owns these deferred notifications.
+      this.pendingInitialTrackSubscriptions.set(subscribedSid, preparation);
+      return;
+    }
+
     // the track publication may not be registered yet if the server signals
     // the subscription before publishTrack has finished adding the publication.
     // defer with a timeout until LocalTrackPublished fires for the matching trackSid
@@ -1777,23 +1886,46 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     // in case we went from resuming to full-reconnect, make sure to reflect it on the isResuming flag
     this.isResuming = false;
 
+    // a region that failed after its join leaves its room state and held back events behind
+    this.roomInfoBeforeRestart ??= this.roomInfo;
+    this.roomInfo = this.roomInfoBeforeRestart;
+    this.bufferedEvents = [];
+
     // also unwind existing participants & existing subscriptions
     for (const p of this.remoteParticipants.values()) {
       this.handleParticipantDisconnected(p.identity, p);
     }
 
-    if (this.setAndEmitConnectionState(ConnectionState.Reconnecting)) {
+    // During connect(), the room stays `Connecting` and connect() reports the outcome.
+    if (!this.connectFuture && this.setAndEmitConnectionState(ConnectionState.Reconnecting)) {
       this.emit(RoomEvent.Reconnecting);
     }
   };
 
-  private handleSignalRestarted = async (joinResponse: JoinResponse) => {
+  private handleSignalRestarted = async (
+    joinResponse: JoinResponse,
+    restartAttempt: AbortSignal,
+  ) => {
     this.log.debug(`signal reconnected to server, region ${joinResponse.serverRegion}`, {
       region: joinResponse.serverRegion,
     });
     this.bufferedEvents = [];
+    const initialConnection = this.connectFuture !== undefined;
+    const restarted = this.engine.waitForRestarted(restartAttempt);
 
-    this.applyJoinResponse(joinResponse);
+    try {
+      this.applyJoinResponse(joinResponse);
+    } catch (error) {
+      this.log.error('leaving the room after a full reconnect', { ...this.logContext, error });
+      // cancels a connect() that is still waiting for this reconnect
+      this.abortController?.abort(error);
+      this.recreateEngine(true);
+      this.handleDisconnect(
+        this.options.stopLocalTrackOnUnpublish,
+        DisconnectReason.STATE_MISMATCH,
+      );
+      return;
+    }
 
     try {
       // unpublish & republish tracks
@@ -1802,11 +1934,16 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       this.log.error('error trying to re-publish tracks after reconnection', { error });
     }
 
-    try {
-      await this.engine.waitForRestarted();
-      this.log.debug(`fully reconnected to server`, { region: joinResponse.serverRegion });
-    } catch {
-      // reconnection failed, handleDisconnect is being invoked already, just return here
+    // the attempt is aborted when a newer attempt began, on the next region or in a later
+    // restart, or when the engine closed; whatever replaced it reports the outcome
+    if (!(await restarted) || restartAttempt.aborted) {
+      return;
+    }
+    this.log.debug(`fully reconnected to server`, { region: joinResponse.serverRegion });
+    this.roomInfoBeforeRestart = undefined;
+    if (initialConnection) {
+      // connect() emits `Connected`; as on any initial join, events from before it are dropped.
+      this.bufferedEvents = [];
       return;
     }
     this.setAndEmitConnectionState(ConnectionState.Connected);
@@ -1864,9 +2001,13 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   }
 
   private handleDisconnect(shouldStopTracks = true, reason?: DisconnectReason) {
+    this.pendingInitialTrackSubscriptions.clear();
+    for (const prepared of this.preparedPublications) prepared.disconnected();
+
     this.clearConnectionReconcile();
     this.isResuming = false;
     this.bufferedEvents = [];
+    this.roomInfoBeforeRestart = undefined;
     this.transcriptionReceivedTimes.clear();
     this.extensionResults.forEach((result) => result.onDisconnect?.());
     if (this.state === ConnectionState.Disconnected) {
@@ -1960,9 +2101,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
   private handleParticipantUpdates = (participantInfos: ParticipantInfo[]) => {
     // handle changes to participant state, and send events
+    const appliedInfos: ParticipantInfo[] = [];
     for (const info of participantInfos) {
       if (info.identity === this.localParticipant.identity) {
         this.localParticipant.updateInfo(info);
+        appliedInfos.push(info);
         continue;
       }
 
@@ -1973,6 +2116,16 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       }
 
       let remoteParticipant = this.remoteParticipants.get(info.identity);
+
+      // a late update for an older session of this identity must not change the current session
+      if (remoteParticipant?.isOlderSession(info)) {
+        this.log.debug('ignoring update from an older participant session', {
+          remoteIdentity: info.identity,
+          staleSid: info.sid,
+          currentSid: remoteParticipant.sid,
+        });
+        continue;
+      }
 
       // when it's disconnected, send updates
       if (info.state === ParticipantInfo_State.DISCONNECTED) {
@@ -1987,9 +2140,10 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         // create participant if doesn't exist
         this.getOrCreateParticipant(info.identity, info);
       }
+      appliedInfos.push(info);
     }
 
-    this.extensionResults.forEach((result) => result.onParticipantUpdates?.(participantInfos));
+    this.extensionResults.forEach((result) => result.onParticipantUpdates?.(appliedInfos));
   };
 
   private handleParticipantDisconnected(
@@ -2145,7 +2299,10 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         packet.participantIdentity,
       );
     } else if (packet.value.case === 'transcription') {
-      this.handleTranscription(participant, packet.value.value);
+      // Legacy `Transcription` packets are ignored: transcription events are rebuilt from the
+      // `lk.transcription` data stream channel instead (see `TranscriptionStreamConverter`), which
+      // this client advertises support for via client protocol 3.
+      this.log.debug('ignoring legacy transcription data packet', this.logContext);
     } else if (packet.value.case === 'sipDtmf') {
       this.handleSipDtmf(participant, packet.value.value);
     } else if (packet.value.case === 'metrics') {
@@ -2189,10 +2346,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     participant?.emit(ParticipantEvent.SipDTMFReceived, dtmf);
   };
 
-  private handleTranscription = (
-    _remoteParticipant: RemoteParticipant | undefined,
-    transcription: TranscriptionModel,
-  ) => {
+  private handleTranscription = (transcription: TranscriptionModel) => {
     // find the participant
     const participant =
       transcription.transcribedParticipantIdentity === this.localParticipant.identity
@@ -2251,8 +2405,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     const previousDevices = DeviceManager.getInstance().previousDevices;
     // check for available devices, but don't request permissions in order to avoid prompts for kinds that haven't been used before
     const availableDevices = await DeviceManager.getInstance().getDevices(undefined, false);
-    const browser = getBrowser();
-    if (browser?.name === 'Chrome' && browser.os !== 'iOS') {
+    // only a browser that lists a literal `default` device (Chromium) keeps its id when the OS
+    // default changes, so a changed label on the same id is the signal
+    if (availableDevices.some((device) => device.deviceId === 'default')) {
       for (let availableDevice of availableDevices) {
         const previousDevice = previousDevices.find(
           (info) => info.deviceId === availableDevice.deviceId,
@@ -2663,7 +2818,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   private getRemoteParticipantBySid(sid: string): RemoteParticipant | undefined {
     const identity = this.sidToIdentity.get(sid);
     if (identity) {
-      return this.remoteParticipants.get(identity);
+      const participant = this.remoteParticipants.get(identity);
+      // an older session's sid must not resolve to the current session of the same identity
+      if (participant?.sid === sid) {
+        return participant;
+      }
     }
   }
 
@@ -2841,6 +3000,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.telemetry.trackPublished(pub.trackSid);
 
     this.emit(RoomEvent.LocalTrackPublished, pub, this.localParticipant);
+    if (this.pendingInitialTrackSubscriptions.delete(pub.trackSid))
+      this.emitLocalTrackSubscribed(pub);
 
     if (isLocalAudioTrack(pub.track)) {
       const trackIsSilent = await pub.track.checkForSilence();
@@ -3033,6 +3194,7 @@ export type RoomEventCallbacks = {
     participantIdentity?: string,
   ) => void;
   sipDTMFReceived: (dtmf: SipDTMF, participant?: RemoteParticipant) => void;
+  /** @deprecated Use a text stream handler for the `lk.transcription` topic instead. */
   transcriptionReceived: (
     transcription: TranscriptionSegment[],
     participant?: Participant,
@@ -3072,3 +3234,13 @@ export type RoomEventCallbacks = {
   localDataTrackPublished: (track: LocalDataTrack) => void;
   localDataTrackUnpublished: (sid: DataTrackSid) => void;
 };
+
+/** The identity in the token, read like the server does: `sub`, or `jti` if `sub` is empty. */
+function getTokenIdentity(token: string): string | undefined {
+  try {
+    const { sub, jti } = decodeJwt(token);
+    return sub || jti || undefined;
+  } catch {
+    return undefined;
+  }
+}
