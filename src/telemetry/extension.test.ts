@@ -1,15 +1,17 @@
 import { describe, expect, test, vi } from 'vitest';
 import { configureTelemetryHost, runtime } from '.';
+import { setLogExtension } from '../logger';
 import { Room } from '../room/Room';
 import { createRoom } from '../room/createRoom';
+import LocalDataTrack from '../room/data-track/LocalDataTrack';
 import type { RoomDiagnostic } from '../room/extensions';
 import { Track } from '../room/track/Track';
 import { TrackPublication } from '../room/track/TrackPublication';
 import { telemetry } from './extension';
 import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';
+import type { TelemetryScope } from './scope';
 
 /** What core reports reaches telemetry only through the extension: the room's own diagnostics. */
-import type { TelemetryScope } from './scope';
 const diagnose = (room: { localParticipant: { diagnose?: (event: RoomDiagnostic) => void } }) =>
   room.localParticipant.diagnose!;
 
@@ -111,8 +113,6 @@ describe('telemetry extension', () => {
         report({ type: 'subscribed', publication: null as never } as never),
       ).not.toThrow();
       report({ type: 'subscribeFailed', trackSid: 'TR_remote', error: 2 });
-    });
-    const subscribes = records.filter(
       // A subscribed track that plays, then its publisher leaves: the media goes (the status falls
       // back to Desired), then the publication. That is no new intent, so no second span.
       const left = {
@@ -129,6 +129,8 @@ describe('telemetry extension', () => {
       report({ type: 'trackEnded', trackSid: 'TR_left', desired: true });
       report({ ...left, status: Desired });
       report({ type: 'trackEnded', trackSid: 'TR_left' });
+    });
+    const subscribes = records.filter(
       (r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe',
     );
     expect(
@@ -144,5 +146,22 @@ describe('telemetry extension', () => {
       'lk.pii.remote_participant_identity': 'remote',
       'error.type': 'track_notfound',
     });
+  });
+
+  test("a warning about the app's own data exports a fixed message; the local log keeps the detail", async () => {
+    const room = new Room(); // installs the log capture
+    const marker = 'PRIVATE-marker-7f3a';
+    const local: string[] = [];
+    setLogExtension((_level, msg, context) => local.push(msg + JSON.stringify(context)));
+    let unpublished: Promise<void> | undefined;
+    const records = await recorded(() => {
+      diagnose(room)({ type: 'connectStarted', url: 'ws://localhost:7880', token: 't' });
+      unpublished = new LocalDataTrack({ name: marker }, { on() {} } as never).unpublish();
+    });
+    await unpublished;
+    expect(local.join()).toContain(marker);
+    const bodies = records.filter((r): r is LogRecord => r.kind === 'log').map((r) => r.body);
+    expect(bodies).toContain('Data track is not published, so unpublishing has no effect.');
+    expect(JSON.stringify(records)).not.toContain(marker);
   });
 });

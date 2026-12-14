@@ -98,9 +98,10 @@ export default class RpcServerManager extends (EventEmitter as new () => TypedEm
       if (error instanceof RpcError) {
         responseError = error;
       } else {
+        // Fixed message: the method name is the app's text, and telemetry exports only the message.
         this.log.warn(
-          `Uncaught error returned by RPC handler for ${rpcRequest.method}. Returning APPLICATION_ERROR instead.`,
-          error,
+          'Uncaught error returned by RPC handler. Returning APPLICATION_ERROR instead.',
+          { method: rpcRequest.method, error },
         );
         responseError = RpcError.builtIn(
           'APPLICATION_ERROR',
@@ -199,8 +200,8 @@ export default class RpcServerManager extends (EventEmitter as new () => TypedEm
         responseError = error;
       } else {
         this.log.warn(
-          `Uncaught error returned by RPC handler for ${method}. Returning APPLICATION_ERROR instead.`,
-          error,
+          'Uncaught error returned by RPC handler. Returning APPLICATION_ERROR instead.',
+          { method, error },
         );
         responseError = RpcError.builtIn('APPLICATION_ERROR');
       }

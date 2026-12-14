@@ -928,6 +928,9 @@ describe('pipeline', () => {
     const room = telemetry.scope(); // installs the pipeline (and the log capture)
     installed.endpoint = 'http://127.0.0.1:1';
     room.setServer('ws://localhost:7880', 'no-token');
+    expect(mask('failed: wss://user:pass@host/rtc?room=a&access_token=abc123&api_key=k1 (x)')).toBe(
+      'failed: wss://<redacted>@host/rtc?room=a&access_token=<redacted>&api_key=<redacted> (x)',
+    );
     room.setRoom({ sid: 'RM', name: 'masked' });
     const ownLogger = getLogger('livekit-room', () => ({ room: 'masked', [LOG_OWNER]: room }));
     ownLogger.warn(`token ${granted()} leaked`);

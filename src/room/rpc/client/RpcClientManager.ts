@@ -213,9 +213,12 @@ export default class RpcClientManager extends (EventEmitter as new () => TypedEm
 
     const pending = this.pendingResponses.get(associatedRequestId);
     if (pending && pending.participantIdentity !== senderIdentity) {
-      this.log.warn(
-        `RPC response stream for ${associatedRequestId} arrived from unexpected sender ${senderIdentity}, expected ${pending.participantIdentity}. Ignoring.`,
-      );
+      // Fixed message: identities belong in the structured context, which telemetry never exports.
+      this.log.warn('RPC response stream arrived from an unexpected sender. Ignoring.', {
+        requestId: associatedRequestId,
+        senderIdentity,
+        expectedIdentity: pending.participantIdentity,
+      });
       return;
     }
 

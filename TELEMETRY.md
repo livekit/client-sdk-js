@@ -40,7 +40,10 @@ grant of its own, collects nothing and does not poll `getStats()` for telemetry.
 grant on the same project never opts a Room in.
 
 Exported log records are the SDK's own warn and error lines. Only the message text is exported,
-with tokens masked. The structured log context is never exported. Room name and participant
+with credentials masked (a JWT, a bearer value, the user and password of a URL, a secret in a
+query string). The structured log context is never exported. So a warning about the app's own
+data (an identity, an RPC method, a track or topic name, a payload) has a fixed message and puts
+that data in the context. Keep this rule when you add a warning. Room name and participant
 identity travel in `lk.pii.*` attributes, so that a backend can drop or redact them as a group.
 
 `disableTelemetry()` is in effect when it returns. Nothing more is captured or uploaded, every

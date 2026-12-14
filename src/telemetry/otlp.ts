@@ -254,11 +254,16 @@ export function rejectedRecords(body: Uint8Array): number {
   return typeof rejected === 'number' ? rejected : 0;
 }
 
-/** A JWT or bearer value never leaves the device inside a message or a span status (SPEC). */
+/**
+ * A credential never leaves the device inside a message or a span status (SPEC): a JWT, a bearer
+ * value, the user and password of a URL, and a query value whose name says it is a secret.
+ */
 export const mask = (text: string) =>
   text
     .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, '<jwt>')
-    .replace(/(bearer\s+)[\w.~+/=-]+/gi, '$1<token>');
+    .replace(/(bearer\s+)[\w.~+/=-]+/gi, '$1<token>')
+    .replace(/(:\/\/)[^/\s@]+@/g, '$1<redacted>@')
+    .replace(/([?&][\w.-]*(?:token|key|secret|password|signature)=)[^&\s]+/gi, '$1<redacted>');
 
 /** A timer that must not keep a Node host (SSR, tests) alive. */
 export function unref<T>(timer: T): T {

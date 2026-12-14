@@ -218,8 +218,14 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
     encryptionType: Encryption_Type,
   ) {
     if (this.hasTooManyOpenStreams(participantIdentity)) {
+      // Fixed message: an identity belongs in the structured context, which telemetry never exports.
       this.log.error(
-        `Participant ${participantIdentity} already has ${this.maxOpenStreamsPerParticipant} data streams open, dropping stream ${streamHeader.streamId}`,
+        'Participant already has the maximum number of data streams open, dropping stream',
+        {
+          participantIdentity,
+          maxOpenStreams: this.maxOpenStreamsPerParticipant,
+          streamId: streamHeader.streamId,
+        },
       );
       return;
     }
