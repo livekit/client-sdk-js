@@ -1,9 +1,15 @@
 /**
  * Client telemetry: the pipeline the native SDKs get from the Rust core (`livekit-telemetry/SPEC.md`
- * in rust-sdks is the contract), in TypeScript. One pipeline per process, installed with the first
- * Room; one scope per Room. Public API: `disableTelemetry()`, `Room.emitTelemetryEvent()`,
- * `Room.setTelemetryAttribute()`; `configureTelemetryHost()` is the one internal seam React Native wires.
+ * in rust-sdks is the contract), in TypeScript. One pipeline per process, started by the first
+ * Room that installs the `telemetry` extension (`./extension`); one scope per Room. Public API:
+ * `disableTelemetry()`, `Room.emitTelemetryEvent()`, `Room.setTelemetryAttribute()`;
+ * `configureTelemetryHost()` is the one internal seam React Native wires.
  */
+import {
+  ATTR_LK_DEVICE_CAPTURE_DEVICE,
+  ATTR_LK_DEVICE_CAPTURE_REASON,
+  EVENT_LK_DEVICE_CAPTURE_FAILED,
+} from '@livekit/protocol/semconv';
 import { LOG_OWNER, LogLevel, setLogCapture } from '../logger';
 import { getBrowser } from '../utils/browserParser';
 import { version } from '../version';
@@ -18,7 +24,6 @@ export type { DeviceState } from './device';
 export type { Attributes } from './otlp';
 export type { PeerStatsSource, StatsPoller } from './poller';
 export type { TelemetryScope, TelemetrySpan, SpanTrack } from './scope';
-export { disconnectReasonName, enumName } from './scope';
 export type { TelemetryStorage } from './storage';
 export type { TrackRef } from './webrtc';
 
@@ -39,8 +44,6 @@ export interface TelemetryHost {
 }
 
 const pipeline = new Pipeline();
-/** The Room's scope, reachable from its local participant without a field on the public class. */
-const scopes = new WeakMap<object, TelemetryScope>();
 let host: TelemetryHost = {};
 let installed = false;
 let stopDevice: (() => void) | undefined;
@@ -50,7 +53,9 @@ function onLog(level: LogLevel, message: unknown, context?: object, logger?: str
   const body = mask(String(message));
   const severity = level === LogLevel.error ? 'error' : 'warn';
   const carried = (context as Record<symbol, unknown> | undefined)?.[LOG_OWNER];
-  const owner = carried instanceof WeakRef ? carried.deref() : carried;
+  // Hermes builds without `WeakRef` exist: the name alone must not throw.
+  const owner =
+    typeof WeakRef !== 'undefined' && carried instanceof WeakRef ? carried.deref() : carried;
   const roomShaped = context !== undefined && ('roomID' in context || 'room' in context);
   // A line is its Room's by identity only: the Room's logger carries its scope. A Room-shaped
   // context with no scope behind it is nobody's, dropped and counted; a line with no Room context
@@ -125,7 +130,7 @@ export function disableTelemetry(): void {
 }
 
 /** @internal What the SDK calls: every entry point and every object handed out is guarded. */
-export const telemetry = {
+export const runtime = {
   pipeline,
 
   scope(): TelemetryScope {
@@ -137,14 +142,6 @@ export const telemetry = {
     return guarded(new StatsPoller(scope, pipeline, source));
   },
 
-  bind(owner: object, scope: TelemetryScope) {
-    scopes.set(owner, scope);
-  },
-
-  scopeOf(owner: object): TelemetryScope | undefined {
-    return scopes.get(owner);
-  },
-
   /** What a log context carries for the Room's scope: weak, so a retained context never keeps a Room alive. */
   carrier(scope: TelemetryScope | undefined): WeakRef<TelemetryScope> | undefined {
     return scope && typeof WeakRef !== 'undefined' ? new WeakRef(scope) : undefined;
@@ -154,8 +151,11 @@ export const telemetry = {
   captureFailed(error: unknown, device: 'camera' | 'microphone' | 'screen_share') {
     safe(() => {
       const reason = captureFailureReason(error);
-      const attributes = { 'lk.device.capture.device': device, 'lk.device.capture.reason': reason };
-      pipeline.emit('lk.device.capture.failed', attributes, 'warn');
+      const attributes = {
+        [ATTR_LK_DEVICE_CAPTURE_DEVICE]: device,
+        [ATTR_LK_DEVICE_CAPTURE_REASON]: reason,
+      };
+      pipeline.emit(EVENT_LK_DEVICE_CAPTURE_FAILED, attributes, 'warn');
     }, undefined);
   },
 };

@@ -3,6 +3,13 @@
  * SPEC's upload policy — telemetry never wins over media. Each record is stamped with its project
  * when captured and never re-routed; each project keeps its own token, pause and silence.
  */
+import {
+  ATTR_LK_LOG_LOGGER,
+  ATTR_LK_LOG_SOURCE,
+  ATTR_LK_TELEMETRY_CACHE_BATCHES,
+  EVENT_LK_TELEMETRY_REPORT,
+  LkLogSource,
+} from '@livekit/protocol/semconv';
 import log from '../logger';
 import { type DeviceState, cadenceFactor, changes, softHold } from './device';
 import {
@@ -32,7 +39,6 @@ import {
   backoffMs,
   classify,
   cloudHost,
-  fingerprint,
   ingestUrl,
   post,
   readToken,
@@ -60,7 +66,7 @@ interface Project {
   expiresAt?: number;
   /** `false` after a first token without the grant: the project never opted in. */
   granted?: boolean;
-  /** Fingerprints of tokens the collector refused → their expiry; never the token itself, never forgotten before it. */
+  /** Tokens the collector refused → their expiry: never sent again, never forgotten before it. */
   refused: Map<string, number>;
   pausedUntil: number;
   failures: number;
@@ -95,21 +101,14 @@ export class Pipeline {
   /** Rooms in a call, held strongly: they meter uploads and drive the cadence. */
   readonly scopes = new Set<TelemetryScope>();
 
-  /** Every Room's scope, weakly: telemetry never retains a Room nobody uses, and the opt-out still reaches them all. */
-  private tracked = new Set<WeakRef<TelemetryScope>>();
-
   /** Batches the collector took but the store would not delete yet: never sent again, deleted at the next chance. */
   private deleting = new Set<string>();
 
-  private reaper =
-    typeof FinalizationRegistry === 'undefined'
-      ? undefined
-      : new FinalizationRegistry<WeakRef<TelemetryScope>>((ref) => this.tracked.delete(ref));
+  /** The opt-out: every capture path reads it, so nothing is registered or captured after it. */
+  disabled = false;
 
-  /** Fails closed on a runtime without `WeakRef` (none of the supported browsers; Hermes has it): nothing is registered or captured. */
-  disabled = typeof WeakRef === 'undefined';
-
-  private queue: Array<{ record: TelemetryRecord; scope?: TelemetryScope }> = [];
+  /** `owner` is the trace id of the record's Room, never the Room: a queued record retains nothing. */
+  private queue: Array<{ record: TelemetryRecord; owner?: string }> = [];
 
   /** At this many markers nothing new is sent: an accepted batch is never forgotten to make room. */
   private markerCap = MAX_DELETING;
@@ -196,12 +195,12 @@ export class Pipeline {
   }
 
   emit(eventName: string, attributes: Attributes = {}, severity: SeverityName = 'info') {
-    const withName = { 'otel.event.name': eventName, ...attributes };
+    const withName = { ...attributes, 'otel.event.name': eventName };
     this.processRecord({ severity, eventName, body: eventName, attributes: withName });
   }
 
   log(severity: 'warn' | 'error', body: string, logger: string) {
-    const attributes = { 'lk.log.source': 'sdk', 'lk.log.logger': logger };
+    const attributes = { [ATTR_LK_LOG_SOURCE]: LkLogSource.SDK, [ATTR_LK_LOG_LOGGER]: logger };
     this.processRecord({ severity, body, attributes });
   }
 
@@ -220,7 +219,7 @@ export class Pipeline {
     }
     if (!exempt && !this.floodOk()) return;
     record.host ??= owner ? owner.host : this.latestHost;
-    this.queue.push({ record, scope });
+    this.queue.push({ record, owner: scope?.traceId });
     const overflow = this.queue.length - MAX_QUEUE;
     if (overflow > 0) {
       this.queue.splice(0, overflow);
@@ -244,15 +243,6 @@ export class Pipeline {
     return this.projects.get(host) ?? this.projects.set(host, fresh).get(host)!;
   }
 
-  /** @internal A Room exists. Only dead references are ever pruned: a live Room is always reachable for the purge. */
-  track(scope: TelemetryScope) {
-    if (this.disabled) return;
-    const ref = new WeakRef(scope);
-    this.tracked.add(ref);
-    if (this.reaper) this.reaper.register(scope, ref);
-    else for (const old of Array.from(this.tracked)) if (!old.deref()) this.tracked.delete(old);
-  }
-
   /** @internal The Room is in a call. */
   activate(scope: TelemetryScope) {
     this.scopes.add(scope);
@@ -264,21 +254,18 @@ export class Pipeline {
     this.applyCadence();
   }
 
-  private live(): Set<TelemetryScope> {
-    const all = new Set(this.scopes);
-    for (const ref of this.tracked) {
-      const scope = ref.deref();
-      if (scope) all.add(scope);
-    }
-    return all;
-  }
-
   /**
    * A Room's server URL and token (SPEC "Destination and credentials"). Returns the project host
-   * the Room is routed to, `''` under the collector override, `undefined` when the host has no
-   * ingest.
+   * the Room is routed to, `''` under the collector override, `undefined` when the Room has no
+   * ingest: a server that is not LiveKit Cloud, or a Room that never had a grant of its own
+   * (`granted`). Another Room's grant on the same project never opts a Room in.
    */
-  setServer(serverUrl: string, token: string, scope?: TelemetryScope): string | undefined {
+  setServer(
+    serverUrl: string,
+    token: string,
+    scope?: TelemetryScope,
+    granted = readToken(token).granted,
+  ): string | undefined {
     if (this.disabled) return undefined; // no credential is taken after the opt-out
     if (this.endpoint !== undefined) {
       this.project('');
@@ -296,14 +283,18 @@ export class Pipeline {
     }
     const project = this.project(host);
     const claims = readToken(token);
-    // The first token decides whether the project opted in (SPEC); a later token without the
-    // grant does not replace a granted one that is still valid.
-    project.granted ??= claims.granted;
-    if (project.granted && claims.granted && !claims.expired && !this.refused(project, token)) {
+    // A token with the grant opts the project in (SPEC); a later token without the grant does
+    // not replace a granted one that is still valid.
+    project.granted = project.granted || claims.granted;
+    if (claims.granted && !claims.expired && !this.refused(project, token)) {
       project.token = token;
       project.expiresAt = claims.expiresAt;
     }
     if (project.silent === 'token') project.silent = undefined;
+    if (!granted) {
+      this.adopt(scope, undefined);
+      return undefined;
+    }
     this.adopt(scope, host);
     this.wake();
     return host;
@@ -318,13 +309,13 @@ export class Pipeline {
     if (host !== undefined) this.latestHost = host;
     this.queue = this.queue.filter((entry) => {
       if (entry.record.host !== undefined) return true;
-      if (scope !== undefined && entry.scope === scope) {
+      if (scope !== undefined && entry.owner === scope.traceId) {
         if (host === undefined) {
           this.count('policy.no_ingest');
           return false;
         }
         entry.record.host = host;
-      } else if (entry.scope === undefined && host !== undefined) {
+      } else if (entry.owner === undefined && host !== undefined) {
         entry.record.host = host;
       }
       return true;
@@ -349,20 +340,20 @@ export class Pipeline {
   }
 
   /**
-   * A refused token is known by fingerprint until it expires — one without `exp` for the process —
-   * and never forgotten before that (SPEC). The bound is the number of distinct refused tokens
+   * A refused token is known until it expires — one without `exp` for the process — and never
+   * forgotten before that (SPEC). The bound is the number of distinct refused tokens
    * still alive, a few per hour at the SFU's refresh cadence.
    */
   private refused(project: Project, token: string): boolean {
-    for (const [print, until] of Array.from(project.refused)) {
-      if (until <= Date.now()) project.refused.delete(print);
+    for (const [old, until] of Array.from(project.refused)) {
+      if (until <= Date.now()) project.refused.delete(old);
     }
-    return project.refused.has(fingerprint(token));
+    return project.refused.has(token);
   }
 
   private refuse(project: Project, token: string) {
     const until = readToken(token).expiresAt ?? Number.POSITIVE_INFINITY;
-    project.refused.set(fingerprint(token), until);
+    project.refused.set(token, until);
   }
 
   /** A soft hold from a span that owns the uplink (`lk.connect`, `lk.reconnect`). */
@@ -420,7 +411,7 @@ export class Pipeline {
     }
     if (factor === this.cadence) return;
     this.cadence = factor;
-    for (const scope of Array.from(this.live())) scope.cadenceChanged();
+    for (const scope of Array.from(this.scopes)) scope.cadenceChanged();
     // Restarting the timer is what makes a shorter period apply at once (SPEC).
     if (this.timer) {
       this.stop();
@@ -694,8 +685,8 @@ export class Pipeline {
     this.reportDue = false;
     const attributes: Attributes = {
       'session.id': this.processTraceId,
-      'otel.event.name': 'lk.telemetry.report',
-      'lk.telemetry.cache.batches': this.listed().length,
+      'otel.event.name': EVENT_LK_TELEMETRY_REPORT,
+      [ATTR_LK_TELEMETRY_CACHE_BATCHES]: this.listed().length,
     };
     const always = ['uploads.sent', 'uploads.bytes', 'uploads.failed'];
     for (const key of new Set([...always, ...Object.keys(this.counters)])) {
@@ -708,8 +699,8 @@ export class Pipeline {
       kind: 'log',
       timeMs: Date.now(),
       severity: 'info',
-      eventName: 'lk.telemetry.report',
-      body: 'lk.telemetry.report',
+      eventName: EVENT_LK_TELEMETRY_REPORT,
+      body: EVENT_LK_TELEMETRY_REPORT,
       attributes,
       traceId: this.processTraceId,
     };
@@ -723,9 +714,8 @@ export class Pipeline {
     this.queue = [];
     this.holds.clear();
     this.inFlight?.abort('disabled');
-    for (const scope of Array.from(this.live())) scope.purge();
+    for (const scope of Array.from(this.scopes)) scope.purge();
     this.scopes.clear();
-    this.tracked.clear();
     this.deleting.clear();
     this.projects.clear();
     try {

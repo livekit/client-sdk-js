@@ -9,7 +9,7 @@ const token = `${b64({ alg: 'HS256' })}.${b64({ exp: 4102444800, observability: 
 
 test('an opt-out before anything installs the pipeline purges the host cache and silences later Rooms', async () => {
   vi.resetModules();
-  const { configureTelemetryHost, disableTelemetry, telemetry } = await import('.');
+  const { configureTelemetryHost, disableTelemetry, runtime: telemetry } = await import('.');
   const { MemoryStorage } = await import('./storage');
   const fetchMock = vi.fn(async () => new Response('', { status: 200 }));
   vi.stubGlobal('fetch', fetchMock);

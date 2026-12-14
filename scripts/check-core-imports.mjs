@@ -33,6 +33,7 @@ const EXTENSION_MODULES = [
   'src/room/chat/',
   'src/room/simulated-participants/',
   'src/room/rpc/',
+  'src/telemetry/',
   'node_modules/webrtc-adapter/',
 ];
 

@@ -146,19 +146,3 @@ export async function post(
     sent: body.byteLength,
   };
 }
-
-/**
- * A refused token is remembered by this fingerprint, never by value (SPEC): two independent
- * 32-bit hashes (FNV-1a and the ×31 polynomial) plus the length, so a collision needs all three to
- * agree — far beyond what one 32-bit hash gives, and synchronous where `crypto.subtle` is not.
- */
-export function fingerprint(text: string): string {
-  let fnv = 0x811c9dc5;
-  let poly = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    fnv = Math.imul(fnv ^ code, 0x01000193) >>> 0;
-    poly = (Math.imul(poly, 31) + code) >>> 0;
-  }
-  return `${fnv.toString(16)}-${poly.toString(16)}-${text.length}`;
-}

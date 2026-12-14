@@ -3,6 +3,19 @@
  * measures nothing itself: a page says whether it is visible and (on Chromium) what it is connected
  * through; React Native reports the rest through the host hook.
  */
+import {
+  ATTR_LK_DEVICE_APP_STATE,
+  ATTR_LK_DEVICE_LOW_POWER_ENABLED,
+  ATTR_LK_DEVICE_MEMORY_PRESSURE,
+  ATTR_LK_DEVICE_NETWORK_CONSTRAINED,
+  ATTR_LK_DEVICE_NETWORK_EXPENSIVE,
+  ATTR_LK_DEVICE_THERMAL_STATE,
+  EVENT_LK_DEVICE_APP_STATE_CHANGED,
+  EVENT_LK_DEVICE_LOW_POWER_CHANGED,
+  EVENT_LK_DEVICE_MEMORY_CHANGED,
+  EVENT_LK_DEVICE_NETWORK_CHANGED,
+  EVENT_LK_DEVICE_THERMAL_CHANGED,
+} from '@livekit/protocol/semconv';
 import type { Attributes } from './otlp';
 
 export type NetworkType =
@@ -40,26 +53,29 @@ export function changes(prev: DeviceState, next: DeviceState): Array<[string, At
   const changed = (...keys: Array<keyof DeviceState>) =>
     keys.some((k) => next[k] !== undefined && next[k] !== prev[k]);
   if (changed('appState')) {
-    out.push(['lk.device.app_state.changed', { 'lk.device.app_state': next.appState }]);
+    out.push([EVENT_LK_DEVICE_APP_STATE_CHANGED, { [ATTR_LK_DEVICE_APP_STATE]: next.appState }]);
   }
   if (changed('networkType', 'networkExpensive', 'networkConstrained')) {
     out.push([
-      'lk.device.network.changed',
+      EVENT_LK_DEVICE_NETWORK_CHANGED,
       {
         'network.connection.type': next.networkType,
-        'lk.device.network.expensive': next.networkExpensive,
-        'lk.device.network.constrained': next.networkConstrained,
+        [ATTR_LK_DEVICE_NETWORK_EXPENSIVE]: next.networkExpensive,
+        [ATTR_LK_DEVICE_NETWORK_CONSTRAINED]: next.networkConstrained,
       },
     ]);
   }
   if (changed('thermal')) {
-    out.push(['lk.device.thermal.changed', { 'lk.device.thermal.state': next.thermal }]);
+    out.push([EVENT_LK_DEVICE_THERMAL_CHANGED, { [ATTR_LK_DEVICE_THERMAL_STATE]: next.thermal }]);
   }
   if (changed('lowPower')) {
-    out.push(['lk.device.low_power.changed', { 'lk.device.low_power.enabled': next.lowPower }]);
+    out.push([
+      EVENT_LK_DEVICE_LOW_POWER_CHANGED,
+      { [ATTR_LK_DEVICE_LOW_POWER_ENABLED]: next.lowPower },
+    ]);
   }
   if (changed('memory')) {
-    out.push(['lk.device.memory.changed', { 'lk.device.memory.pressure': next.memory }]);
+    out.push([EVENT_LK_DEVICE_MEMORY_CHANGED, { [ATTR_LK_DEVICE_MEMORY_PRESSURE]: next.memory }]);
   }
   return out;
 }

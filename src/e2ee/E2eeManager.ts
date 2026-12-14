@@ -31,7 +31,6 @@ import {
   isVideoTrack,
   randomUUID,
 } from '../room/utils';
-import { telemetry } from '../telemetry';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import type { BaseKeyProvider } from './KeyProvider';
 import { E2EE_FLAG, E2EE_TRACK_ID } from './constants';
@@ -133,7 +132,7 @@ export class E2EEManager
     return {
       room: this.room?.name,
       participant: this.room?.localParticipant.identity,
-      [LOG_OWNER]: this.room ? telemetry.carrier(telemetry.scopeOf(this.room)) : undefined,
+      [LOG_OWNER]: this.room?.logOwner,
     };
   }
 

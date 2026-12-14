@@ -3,6 +3,40 @@
  * calls. A scope is never ended — a Room's last record is simply its last (SPEC).
  */
 import { DisconnectReason, ReconnectReason } from '@livekit/protocol';
+import {
+  ATTR_LK_CONNECT_ATTEMPT,
+  ATTR_LK_DISCONNECT_REASON,
+  ATTR_LK_LOG_LOGGER,
+  ATTR_LK_LOG_SOURCE,
+  ATTR_LK_OUTCOME,
+  ATTR_LK_PARTICIPANT_ID,
+  ATTR_LK_PII_PARTICIPANT_IDENTITY,
+  ATTR_LK_PII_REMOTE_PARTICIPANT_IDENTITY,
+  ATTR_LK_PII_ROOM_NAME,
+  ATTR_LK_RECONNECT_ATTEMPTS,
+  ATTR_LK_RECONNECT_MODE,
+  ATTR_LK_RECONNECT_REASON,
+  ATTR_LK_ROOM_ID,
+  ATTR_LK_RTC_BYTES,
+  ATTR_LK_RTC_QUALITY_LIMITATION_CPU_MS,
+  ATTR_LK_TRACK_DIRECTION,
+  ATTR_LK_TRACK_ID,
+  ATTR_LK_TRACK_KIND,
+  ATTR_LK_TRACK_SOURCE,
+  CHECKPOINT_EARLY_PC_CREATED,
+  CHECKPOINT_FIRST_MEDIA,
+  CHECKPOINT_JOIN_RECV,
+  CHECKPOINT_PC_CREATED,
+  CHECKPOINT_SUBSCRIBED,
+  EVENT_LK_ROOM_DISCONNECTED,
+  EVENT_LK_RTC_STATS_SAMPLE,
+  LkDisconnectReason,
+  LkLogSource,
+  SPAN_LK_CONNECT,
+  SPAN_LK_PUBLISH,
+  SPAN_LK_RECONNECT,
+  SPAN_LK_SUBSCRIBE,
+} from '@livekit/protocol/semconv';
 import log from '../logger';
 import {
   type Attributes,
@@ -15,6 +49,7 @@ import {
   unref,
 } from './otlp';
 import type { Pipeline } from './pipeline';
+import { readToken } from './transport';
 import {
   type Layers,
   type Sample,
@@ -36,6 +71,7 @@ export interface RoomIdentity {
 export interface SpanTrack {
   sid: string;
   kind: 'audio' | 'video';
+  /** A registry value: `SOURCE_CAMERA`, `SOURCE_MICROPHONE`, … */
   source?: string;
   remoteIdentity?: string;
 }
@@ -167,7 +203,7 @@ export class TelemetrySpan {
       // Cancellation is `Unset` like success: only a failure is an error (SPEC).
       status: outcome === 'error' ? 2 : 0,
       statusMessage: message,
-      attributes: { ...this.attributes, 'lk.outcome': outcome, 'error.type': error },
+      attributes: { ...this.attributes, [ATTR_LK_OUTCOME]: outcome, 'error.type': error },
       events: this.events,
     });
   }
@@ -201,6 +237,9 @@ export class TelemetryScope {
 
   /** `false` once a server is known that has no ingest: this Room's records are dropped at the door (SPEC). */
   collects?: boolean;
+
+  /** This Room had a token with the observability grant under its current connection. */
+  private granted = false;
 
   /** Has a server and has not disconnected: the pipeline meters uploads while any Room is in a call. */
   inCall = false;
@@ -247,9 +286,7 @@ export class TelemetryScope {
 
   private open = new Set<TelemetrySpan>();
 
-  constructor(private pipeline: Pipeline) {
-    pipeline.track(this); // weakly: a Room nobody uses is not retained by telemetry
-  }
+  constructor(private pipeline: Pipeline) {}
 
   /** Nothing is captured after the opt-out. */
   admits(): boolean {
@@ -273,10 +310,10 @@ export class TelemetryScope {
   attributes(): Attributes {
     return {
       'session.id': this.traceId,
-      'lk.room.sid': this.identity.sid,
-      'lk.room.name': this.identity.name,
-      'lk.participant.sid': this.identity.participantSid,
-      'lk.participant.identity': this.identity.participantIdentity,
+      [ATTR_LK_ROOM_ID]: this.identity.sid,
+      [ATTR_LK_PII_ROOM_NAME]: this.identity.name,
+      [ATTR_LK_PARTICIPANT_ID]: this.identity.participantSid,
+      [ATTR_LK_PII_PARTICIPANT_IDENTITY]: this.identity.participantIdentity,
       ...this.custom,
     };
   }
@@ -285,7 +322,10 @@ export class TelemetryScope {
   setServer(serverUrl: string, token: string) {
     if (!this.admits()) return; // no destination or credential is retained after the opt-out
     this.serverUrl = serverUrl;
-    this.host = this.pipeline.setServer(serverUrl, token, this);
+    // A Room collects under a grant of its own only. A refresh may drop the grant (today's SFU
+    // does) without withdrawing it; another Room's grant on the same project never counts.
+    this.granted ||= readToken(token).granted;
+    this.host = this.pipeline.setServer(serverUrl, token, this, this.granted);
     this.collects = this.host !== undefined;
     this.inCall = true;
     this.pipeline.activate(this);
@@ -297,6 +337,7 @@ export class TelemetryScope {
       owner.collects = this.collects;
     };
     this.open.forEach((span) => adopt(span.owner));
+    this.onWake?.(); // a grant that arrives with a refresh starts the stats polling
   }
 
   refreshToken(token: string) {
@@ -308,9 +349,13 @@ export class TelemetryScope {
     this.identity = replace ? { ...identity } : { ...this.identity, ...identity };
   }
 
+  /** The SDK owns these keys (SPEC): an app attribute can never set or replace one. */
   private validKey(key: string) {
     return (
-      key.length > 0 && utf8(key) <= MAX_KEY_BYTES && !key.startsWith('lk.') && key !== 'session.id'
+      key.length > 0 &&
+      utf8(key) <= MAX_KEY_BYTES &&
+      !/^(lk|otel|code)\./.test(key) &&
+      !['session.id', 'error.type', 'network.connection.type'].includes(key)
     );
   }
 
@@ -386,11 +431,11 @@ export class TelemetryScope {
       eventName,
       // Log viewers key their line on the body, and not every backend surfaces event_name yet.
       body: eventName,
-      attributes: { ...owner.attributes, 'otel.event.name': eventName, ...attributes },
+      attributes: { ...owner.attributes, ...attributes, 'otel.event.name': eventName },
       traceId: this.traceId,
       host: owner.host,
     };
-    this.pipeline.record(record, this, eventName === 'lk.rtc.stats.sample', owner);
+    this.pipeline.record(record, this, eventName === EVENT_LK_RTC_STATS_SAMPLE, owner);
   }
 
   /** The open connect or reconnect span: what a publish nests under. */
@@ -402,7 +447,7 @@ export class TelemetryScope {
   ambient(): TelemetrySpan | undefined {
     const publish = Array.from(this.open)
       .reverse()
-      .find((span) => span.name === 'lk.publish' && !span.ended);
+      .find((span) => span.name === SPAN_LK_PUBLISH && !span.ended);
     return publish ?? this.uplink();
   }
 
@@ -414,7 +459,11 @@ export class TelemetryScope {
         timeMs: Date.now(),
         severity,
         body,
-        attributes: { ...this.attributes(), 'lk.log.source': 'sdk', 'lk.log.logger': logger },
+        attributes: {
+          ...this.attributes(),
+          [ATTR_LK_LOG_SOURCE]: LkLogSource.SDK,
+          [ATTR_LK_LOG_LOGGER]: logger,
+        },
         traceId: this.traceId,
         spanId: this.ambient()?.spanId,
         host: this.host,
@@ -434,14 +483,15 @@ export class TelemetryScope {
     this.unread.clear();
     this.lastCpuMs.clear();
     this.connection += 1;
+    this.granted = false;
     this.setRoom({}, true);
     this.setServer(url, token);
     this.connectSpan?.end('cancelled');
     this.reconnectSpan?.end('cancelled'); // a new connection supersedes a reconnect in progress
     this.reconnectSpan = undefined;
-    this.connectSpan = this.start('lk.connect', {
+    this.connectSpan = this.start(SPAN_LK_CONNECT, {
       kind: SpanKind.client,
-      attributes: { 'lk.connect.attempt': 1 },
+      attributes: { [ATTR_LK_CONNECT_ATTEMPT]: 1 },
       hold: true,
     });
   }
@@ -454,12 +504,13 @@ export class TelemetryScope {
   connectStep(name: string) {
     const span = this.connectSpan;
     if (!span) return;
-    if (name === 'pc_created' && !span.has('join_recv')) {
-      span.step('early_pc_created');
+    if (name === CHECKPOINT_PC_CREATED && !span.has(CHECKPOINT_JOIN_RECV)) {
+      span.step(CHECKPOINT_EARLY_PC_CREATED);
       return;
     }
     span.step(name);
-    if (name === 'join_recv' && span.has('early_pc_created')) span.step('pc_created');
+    if (name === CHECKPOINT_JOIN_RECV && span.has(CHECKPOINT_EARLY_PC_CREATED))
+      span.step(CHECKPOINT_PC_CREATED);
   }
 
   /** `error` is the thrown value, or a reason name to report as `error.type` (`signal_close`, `reconnect_failed`). */
@@ -472,15 +523,15 @@ export class TelemetryScope {
   reconnectAttempt(mode: 'quick' | 'full', reason?: ReconnectReason) {
     if (!this.reconnectSpan || this.reconnectSpan.ended) {
       this.reconnectAttempts = 0;
-      this.reconnectSpan = this.start('lk.reconnect', {
+      this.reconnectSpan = this.start(SPAN_LK_RECONNECT, {
         kind: SpanKind.client,
-        attributes: { 'lk.reconnect.reason': reconnectReasonName(reason) },
+        attributes: { [ATTR_LK_RECONNECT_REASON]: reconnectReasonName(reason) },
         hold: true,
       });
     }
     this.reconnectAttempts += 1;
-    this.reconnectSpan.setAttribute('lk.reconnect.mode', mode);
-    this.reconnectSpan.setAttribute('lk.reconnect.attempts', this.reconnectAttempts);
+    this.reconnectSpan.setAttribute(ATTR_LK_RECONNECT_MODE, mode);
+    this.reconnectSpan.setAttribute(ATTR_LK_RECONNECT_ATTEMPTS, this.reconnectAttempts);
     this.reconnectSpan.step(`attempt ${this.reconnectAttempts} ${mode}`);
   }
 
@@ -496,12 +547,12 @@ export class TelemetryScope {
   /** The intent to subscribe exists: autoSubscribe at publish or join, or a manual subscribe (SPEC: the core owns `lk.subscribe`). */
   subscribeStarted(track: SpanTrack) {
     if (!this.admits() || this.pending.has(track.sid)) return;
-    const span = this.start('lk.subscribe', {
+    const span = this.start(SPAN_LK_SUBSCRIBE, {
       attributes: {
-        'lk.track.sid': track.sid,
-        'lk.track.kind': track.kind,
-        'lk.track.source': track.source,
-        'lk.participant.remote_identity': track.remoteIdentity,
+        [ATTR_LK_TRACK_ID]: track.sid,
+        [ATTR_LK_TRACK_KIND]: track.kind,
+        [ATTR_LK_TRACK_SOURCE]: track.source,
+        [ATTR_LK_PII_REMOTE_PARTICIPANT_IDENTITY]: track.remoteIdentity,
       },
     });
     const end = scheduled(() => this.endSubscribe(track.sid, 'error', 'timed_out'));
@@ -515,16 +566,21 @@ export class TelemetryScope {
 
   subscribed(track: SpanTrack) {
     this.subscribeStarted(track);
-    this.pending.get(track.sid)?.span.step('subscribed');
+    this.pending.get(track.sid)?.span.step(CHECKPOINT_SUBSCRIBED);
   }
 
   subscribeFailed(sid: string, error: string) {
     this.endSubscribe(sid, 'error', error);
   }
 
-  trackEnded(sid: string) {
+  /**
+   * The track's media is gone: its windows ship. `desired`: the app asked for the track again
+   * meanwhile, so this late removal belongs to the earlier subscription and the pending subscribe
+   * stays open.
+   */
+  trackEnded(sid: string, desired = false) {
     const pending = this.pending.get(sid);
-    if (pending) {
+    if (pending && !desired) {
       const timedOut = Date.now() >= pending.deadline;
       this.endSubscribe(sid, timedOut ? 'error' : 'cancelled', timedOut ? 'timed_out' : undefined);
     }
@@ -577,14 +633,14 @@ export class TelemetryScope {
       }
       entry.window.add(sample);
       this.unread.delete(ref.sid);
-      if (ref.direction === 'inbound' && (sample.counters['lk.rtc.bytes'] ?? 0) > 0) {
+      if (ref.direction === 'inbound' && (sample.counters[ATTR_LK_RTC_BYTES] ?? 0) > 0) {
         const pending = this.pending.get(ref.sid);
         if (pending) {
-          pending.span.step('first_media');
+          pending.span.step(CHECKPOINT_FIRST_MEDIA);
           this.endSubscribe(ref.sid, 'ok');
         }
       }
-      const cpuMs = sample.counters['lk.rtc.quality_limitation.cpu_ms'];
+      const cpuMs = sample.counters[ATTR_LK_RTC_QUALITY_LIMITATION_CPU_MS];
       if (cpuMs !== undefined) {
         const last = this.lastCpuMs.get(ref.sid);
         if (last !== undefined && cpuMs > last) {
@@ -647,17 +703,20 @@ export class TelemetryScope {
     if (!entry) return;
     this.windows.delete(key);
     if (entry.window.samples === 0) return;
-    this.emit('lk.rtc.stats.sample', {
-      'lk.track.sid': entry.ref.sid,
-      'lk.track.kind': entry.ref.kind,
-      'lk.track.direction': entry.ref.direction,
+    this.emit(EVENT_LK_RTC_STATS_SAMPLE, {
+      [ATTR_LK_TRACK_ID]: entry.ref.sid,
+      [ATTR_LK_TRACK_KIND]: entry.ref.kind,
+      [ATTR_LK_TRACK_DIRECTION]: entry.ref.direction,
       ...entry.window.attributes(),
     });
   }
 
-  /** The Room left connected for good — never on a reconnect. */
-  disconnected(reason?: DisconnectReason, override?: string) {
-    const name = override ?? disconnectReasonName(reason);
+  /** The Room left connected for good — never on a reconnect. `gaveUp`: the engine stopped reconnecting. */
+  disconnected(reason = DisconnectReason.UNKNOWN_REASON, gaveUp = false) {
+    // The protobuf names are the registry's values; the client giving up has one of its own.
+    const name = gaveUp
+      ? LkDisconnectReason.RECONNECT_FAILED
+      : (DisconnectReason[reason] ?? LkDisconnectReason.UNKNOWN_REASON);
     for (const sid of Array.from(this.pending.keys())) this.trackEnded(sid);
     this.closeWindows();
     this.unread.clear();
@@ -666,9 +725,9 @@ export class TelemetryScope {
     this.cpuLimitedUntil = 0;
     this.armWindows(); // nothing left to time: the idle timer goes too
     this.emit(
-      'lk.room.disconnected',
-      { 'lk.disconnect.reason': name },
-      name === 'client_initiated' ? 'info' : 'warn',
+      EVENT_LK_ROOM_DISCONNECTED,
+      { [ATTR_LK_DISCONNECT_REASON]: name },
+      name === LkDisconnectReason.CLIENT_INITIATED ? 'info' : 'warn',
     );
     this.inCall = false;
     this.pipeline.forget(this);
@@ -691,6 +750,7 @@ export class TelemetryScope {
     this.serverUrl = undefined;
     this.host = undefined;
     this.collects = undefined;
+    this.granted = false;
     this.inCall = false;
     for (const span of this.open) {
       span.purge();

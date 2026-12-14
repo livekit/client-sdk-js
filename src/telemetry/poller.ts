@@ -1,6 +1,7 @@
 /**
  * One `getStats()` per peer connection, paced by the scope — never per track, never while opted
- * out. A read without an answer in 5 s is skipped; a wake-up only ever moves the next read closer.
+ * out, never for a Room whose records have no ingest. A read without an answer in 5 s is skipped;
+ * a wake-up only ever moves the next read closer.
  */
 import { unref } from './otlp';
 import type { Pipeline } from './pipeline';
@@ -51,7 +52,7 @@ export class StatsPoller {
   }
 
   private arm() {
-    if (!this.running || this.reading) return;
+    if (!this.running || this.reading || this.scope.collects === false) return;
     const delay = this.scope.statsPollIntervalMs();
     const at = Date.now() + delay;
     if (at >= this.deadline) return; // an earlier deadline stands
@@ -80,15 +81,20 @@ export class StatsPoller {
       for (const peer of this.source.peers()) {
         if (!current()) break;
         let report: RTCStatsReport | undefined;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
         try {
           const pending = peer?.getStats();
           if (!pending) continue;
           report = await Promise.race([
             pending,
-            new Promise<undefined>((resolve) => unref(setTimeout(resolve, READ_TIMEOUT_MS))),
+            new Promise<undefined>((resolve) => {
+              timeout = unref(setTimeout(() => resolve(undefined), READ_TIMEOUT_MS));
+            }),
           ]);
         } catch {
           continue; // one connection's failing read never costs the other its reading
+        } finally {
+          clearTimeout(timeout);
         }
         if (!current()) break;
         if (report) this.scope.recordPeerStats(report, tracks);

@@ -28,7 +28,6 @@ import {
   setPublishFrameMetadata,
 } from '../../frameMetadata/utils';
 import type { InternalRoomOptions } from '../../options';
-import { telemetry } from '../../telemetry';
 import type { NonSharedUint8Array } from '../../type-polyfills/non-shared-typed-arrays';
 import TypedPromise from '../../utils/TypedPromise';
 import { cloneDeep } from '../../utils/cloneDeep';
@@ -50,7 +49,7 @@ import {
   UnexpectedConnectionState,
 } from '../errors';
 import { EngineEvent, ParticipantEvent, TrackEvent } from '../events';
-import type { CoreSlots } from '../extensions';
+import type { CoreSlots, RoomDiagnostic } from '../extensions';
 import LocalAudioTrack from '../track/LocalAudioTrack';
 import LocalTrack from '../track/LocalTrack';
 import LocalTrackPublication from '../track/LocalTrackPublication';
@@ -189,6 +188,9 @@ export class LocalParticipant extends Participant {
    * announced without waiting for capture or for the connection. @internal
    */
   reservePublication?: (options: PreparePublicationOptions) => PreparedPublicationState | undefined;
+
+  /** @internal Set by the room: hands a diagnostic to the extensions that observe it. */
+  diagnose?: (event: RoomDiagnostic) => void;
 
   private pendingPublishPromises = new Map<LocalTrack, Promise<LocalTrackPublication>>();
 
@@ -582,6 +584,7 @@ export class LocalParticipant extends Participant {
             tr.stop();
           });
           if (e instanceof Error) {
+            this.diagnose?.({ type: 'captureFailed', source, error: e });
             this.emit(ParticipantEvent.MediaDevicesError, e, sourceToKind(source));
           }
           prepared?.cancel().catch(() => {});
@@ -986,20 +989,19 @@ export class LocalParticipant extends Participant {
     return this.publishSpanned(track, options, false);
   }
 
-  /** One `lk.publish` span per attempt, republishes included; nested under the open connect/reconnect span, when any. */
+  /** Reports each publish attempt, republishes included, to the extensions that observe the room. */
   private async publishSpanned(
     track: LocalTrack | MediaStreamTrack,
     options: TrackPublishOptions | undefined,
     isRepublish: boolean,
     prepared?: PreparedPublicationState,
   ) {
-    const scope = telemetry.scopeOf(this);
-    const span = scope?.start('lk.publish', {
-      parent: scope.uplink(),
-      attributes: {
-        'lk.track.kind': track.kind,
-        'lk.track.source': 'source' in track ? track.source : undefined,
-      },
+    const publish = {};
+    this.diagnose?.({
+      type: 'publishStarted',
+      publish,
+      kind: track.kind,
+      source: 'source' in track ? track.source : undefined,
     });
     try {
       const publication = await this.publishOrRepublishTrack(
@@ -1009,12 +1011,10 @@ export class LocalParticipant extends Participant {
         false,
         prepared,
       );
-      span?.setAttribute('lk.track.sid', publication.trackSid);
-      span?.setAttribute('lk.track.source', publication.source);
-      span?.end('ok');
+      this.diagnose?.({ type: 'publishEnded', publish, publication });
       return publication;
     } catch (error) {
-      span?.fail(error);
+      this.diagnose?.({ type: 'publishEnded', publish, error });
       throw error;
     }
   }

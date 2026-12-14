@@ -1,5 +1,6 @@
 import type {
   DataPacket,
+  DisconnectReason,
   Encryption_Type,
   ParticipantInfo,
   PublishDataTrackResponse,
@@ -14,6 +15,9 @@ import type RTCEngine from './RTCEngine';
 import type { ByteStreamWriter } from './data-stream/outgoing/StreamWriter';
 import type { VideoPublisher } from './participant/LocalParticipant';
 import type RemoteParticipant from './participant/RemoteParticipant';
+import type RemoteTrackPublication from './track/RemoteTrackPublication';
+import type { Track } from './track/Track';
+import type { TrackPublication } from './track/TrackPublication';
 import type { StreamBytesOptions } from './types';
 
 /**
@@ -56,6 +60,57 @@ export interface ConnectionHooks {
    * room, before the room emits `RoomEvent.Disconnected`.
    */
   onDisconnect?(): void;
+}
+
+/**
+ * A moment in a room's life that only core sees, for an extension that observes the room
+ * (`telemetry`). `publish` is one object per publish attempt, so its two events pair up.
+ * @experimental
+ */
+export type RoomDiagnostic =
+  | { type: 'connectStarted'; url: string; token: string }
+  | { type: 'connectStep'; step: 'join_recv' | 'pc_connected' }
+  /** A join response was applied: the room and local participant ids are known. */
+  | { type: 'joined' }
+  | { type: 'roomInfo'; sid: string; name: string }
+  /** `error` absent: connected. */
+  | { type: 'connectEnded'; error?: unknown }
+  /** A full reconnect completed. A resume is the engine's `Resumed`. */
+  | { type: 'reconnected' }
+  /** The intent to subscribe exists: a remote publication under autoSubscribe, or `setSubscribed(true)`. */
+  | {
+      type: 'subscribeStarted';
+      publication: RemoteTrackPublication;
+      participant: RemoteParticipant;
+    }
+  | { type: 'subscribed'; publication: RemoteTrackPublication; participant: RemoteParticipant }
+  /** A manual `setSubscribed(true)` is an intent; `setSubscribed(false)` before media ends it. */
+  | {
+      type: 'subscriptionStatus';
+      publication: RemoteTrackPublication;
+      status: TrackPublication.SubscriptionStatus;
+      participant: RemoteParticipant;
+    }
+  | { type: 'subscribeFailed'; trackSid: string; error?: number }
+  /**
+   * A track left the room, or its media was removed. `desired`: the app still wants the track, so
+   * a late removal must not end a newer subscribe intent.
+   */
+  | { type: 'trackEnded'; trackSid: string; desired?: boolean }
+  | { type: 'trackPublished'; trackSid: string }
+  | { type: 'publishStarted'; publish: object; kind: string; source?: Track.Source }
+  | { type: 'publishEnded'; publish: object; publication?: TrackPublication; error?: unknown }
+  | { type: 'captureFailed'; source: Track.Source; error: unknown }
+  /** The room left connected for good; `reason` is absent when the engine gave up reconnecting. */
+  | { type: 'disconnected'; reason?: DisconnectReason };
+
+/**
+ * What an extension that observes the room receives.
+ * @experimental
+ */
+export interface DiagnosticsHooks {
+  /** Runs synchronously at each {@link RoomDiagnostic}. Must not throw. */
+  onDiagnostic?(event: RoomDiagnostic): void;
 }
 
 /**
@@ -126,6 +181,7 @@ export type ExtensionResult<RoomApi = {}, LocalParticipantApi = {}> = Partial<
 > &
   EngineHooks &
   ConnectionHooks &
+  DiagnosticsHooks &
   ParticipantHooks &
   DataPacketOwner &
   Partial<CoreSlots> &
@@ -157,6 +213,11 @@ export interface CoreSlots {
   byteStreamOpener: (options?: StreamBytesOptions) => Promise<ByteStreamWriter>;
   /** The video publish pipeline (`video`). Without one, publishing a video track throws. */
   videoPublisher: VideoPublisher;
+  /**
+   * What the room's log contexts carry under `LOG_OWNER` (`telemetry`), so a warning is filed
+   * under the room that logged it.
+   */
+  logOwner: object;
 }
 
 /**
@@ -172,6 +233,7 @@ export const SLOT_KEYS = [
   'frameMetadataOptions',
   'byteStreamOpener',
   'videoPublisher',
+  'logOwner',
 ] as const satisfies readonly (keyof CoreSlots)[];
 
 /** @experimental */

@@ -257,7 +257,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   private reconnectAttempts: number = 0;
 
-  /** Why the current reconnect started — the two events below carry it to telemetry. */
+  /** Why the current reconnect started. `Resuming` and `Restarting` carry it. */
   private reconnectReason?: ReconnectReason;
 
   private reconnectStart: number = 0;
@@ -393,8 +393,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.on(EngineEvent.Restarting, abortPendingNegotiations);
   }
 
-  /** @internal The Room this engine serves (looked up lazily: the engine exists before the Room's scope), for telemetry to file its warnings by identity. */
-  logOwner?: () => object | undefined;
+  /** @internal What the log contexts carry under `LOG_OWNER`: the room's `logOwner` slot. */
+  logOwner?: object;
 
   /** @internal */
   get logContext() {
@@ -403,7 +403,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       roomID: this.latestJoinResponse?.room?.sid,
       participant: this.latestJoinResponse?.participant?.identity,
       participantID: this.participantSid,
-      [LOG_OWNER]: this.logOwner?.(),
+      [LOG_OWNER]: this.logOwner,
     };
   }
 

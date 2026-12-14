@@ -1,0 +1,125 @@
+import { describe, expect, test, vi } from 'vitest';
+import { configureTelemetryHost, runtime } from '.';
+import { Room } from '../room/Room';
+import { createRoom } from '../room/createRoom';
+import type { RoomDiagnostic } from '../room/extensions';
+import { Track } from '../room/track/Track';
+import { TrackPublication } from '../room/track/TrackPublication';
+import { telemetry } from './extension';
+import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';
+
+/** What core reports reaches telemetry only through the extension: the room's own diagnostics. */
+const diagnose = (room: { localParticipant: { diagnose?: (event: RoomDiagnostic) => void } }) =>
+  room.localParticipant.diagnose!;
+
+async function recorded(run: () => void): Promise<TelemetryRecord[]> {
+  const records: TelemetryRecord[] = [];
+  runtime.pipeline.onBatch = (batch) => records.push(...batch);
+  run();
+  await runtime.pipeline.flush(true);
+  return records;
+}
+
+describe('telemetry extension', () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => new Response('', { status: 200 })),
+  );
+  configureTelemetryHost({ endpoint: 'http://127.0.0.1:1' }); // the local collector override: no Cloud rules
+
+  test('the full Room carries it; a light room has no telemetry unless it lists the extension', async () => {
+    expect(typeof new Room().emitTelemetryEvent).toBe('function');
+    const light = createRoom();
+    expect('emitTelemetryEvent' in light).toBe(false);
+    const listed = createRoom(undefined, [telemetry]);
+    expect(typeof listed.setTelemetryAttribute).toBe('function');
+    const records = await recorded(() => {
+      diagnose(light)({ type: 'connectStarted', url: 'ws://localhost:7880', token: 'light' });
+      diagnose(light)({ type: 'connectEnded', error: new Error('light') });
+      diagnose(listed)({ type: 'connectStarted', url: 'ws://localhost:7880', token: 'listed' });
+      diagnose(listed)({ type: 'connectEnded', error: new Error('listed') });
+    });
+    const connects = records.filter((r) => r.kind === 'span' && r.name === 'lk.connect');
+    expect(connects.map((r) => (r as SpanRecord).statusMessage)).toEqual(['listed']);
+  });
+
+  test('a failed screen share is a screen share failure, and overlapping publishes never cross', async () => {
+    const room = new Room();
+    const report = diagnose(room);
+    const [first, second] = [{}, {}];
+    const records = await recorded(() => {
+      report({ type: 'connectStarted', url: 'ws://localhost:7880', token: 't' });
+      report({
+        type: 'captureFailed',
+        source: Track.Source.ScreenShare,
+        error: new DOMException('denied', 'NotAllowedError'),
+      });
+      report({
+        type: 'publishStarted',
+        publish: first,
+        kind: 'video',
+        source: Track.Source.Camera,
+      });
+      report({ type: 'publishStarted', publish: second, kind: 'audio' });
+      report({ type: 'publishEnded', publish: second, error: new TypeError('second') });
+      report({
+        type: 'publishEnded',
+        publish: first,
+        publication: { trackSid: 'TR_first', source: Track.Source.Camera } as TrackPublication,
+      });
+    });
+    const failure = records.find(
+      (r): r is LogRecord => r.kind === 'log' && r.eventName === 'lk.device.capture.failed',
+    );
+    expect(failure?.attributes).toMatchObject({
+      'lk.device.capture.device': 'screen_share',
+      'lk.device.capture.reason': 'permission_denied',
+    });
+    const publishes = records.filter(
+      (r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.publish',
+    );
+    expect(publishes.map((span) => span.attributes)).toEqual([
+      expect.objectContaining({ 'lk.track.kind': 'audio', 'lk.outcome': 'error' }),
+      expect.objectContaining({
+        'lk.track.kind': 'video',
+        'lk.track_id': 'TR_first',
+        'lk.track_source': 'SOURCE_CAMERA',
+        'lk.outcome': 'ok',
+      }),
+    ]);
+    expect(publishes[0].attributes['error.type']).toBe('TypeError');
+  });
+
+  test('a late media removal does not end a newer subscribe intent, and a failing handler never throws into the room', async () => {
+    const room = new Room();
+    const report = diagnose(room);
+    const publication = { trackSid: 'TR_remote', kind: Track.Kind.Video, source: 'camera' };
+    const subscription = {
+      type: 'subscriptionStatus' as const,
+      publication: publication as never,
+      participant: { identity: 'remote' } as never,
+    };
+    const { Desired, Unsubscribed } = TrackPublication.SubscriptionStatus;
+    const records = await recorded(() => {
+      report({ type: 'connectStarted', url: 'ws://localhost:7880', token: 't' });
+      report({ ...subscription, status: Desired });
+      report({ ...subscription, status: Unsubscribed }); // the app changed its mind: cancelled
+      report({ ...subscription, status: Desired }); // and asked again before the media was removed
+      report({ type: 'trackEnded', trackSid: 'TR_remote', desired: true }); // the first one's removal
+      expect(() =>
+        report({ type: 'subscribed', publication: null as never } as never),
+      ).not.toThrow();
+      report({ type: 'subscribeFailed', trackSid: 'TR_remote', error: 2 });
+    });
+    const subscribes = records.filter(
+      (r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe',
+    );
+    expect(subscribes.map((span) => span.attributes['lk.outcome'])).toEqual(['cancelled', 'error']);
+    expect(subscribes[1].attributes).toMatchObject({
+      'lk.track_id': 'TR_remote',
+      'lk.track_source': 'SOURCE_CAMERA',
+      'lk.pii.remote_participant_identity': 'remote',
+      'error.type': 'track_notfound',
+    });
+  });
+});

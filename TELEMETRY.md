@@ -6,9 +6,20 @@ in rust-sdks. The Swift, Kotlin and Dart SDKs get it from the Rust core; a brows
 that core, so `src/telemetry/` is the same pipeline in TypeScript, and `@livekit/react-native`
 reuses it (it only wires `configureTelemetryHost()`: a file cache, device state, resource names).
 
+Telemetry is a room extension. Core (`CoreRoom`, `LocalParticipant`, `RTCEngine`) knows nothing
+about it: core reports a `RoomDiagnostic` to every installed extension through the `onDiagnostic`
+hook (`src/room/extensions.ts`), and `extension.ts` is the one place that turns those reports and
+the engine's events into spans, RTC windows and events. The full `Room` lists the extension. A
+room built with `createRoom()` from `livekit-client/core` collects nothing unless the app lists
+`telemetry`, and `pnpm check:core` makes sure that the core bundle contains no telemetry module.
+
+Every fixed name and enum value comes from the generated `@livekit/protocol/semconv`. A unit test
+pins what the pipeline sends to that registry.
+
 | File | Role |
 |---|---|
-| `index.ts` | installs the pipeline with the first Room; `disableTelemetry()`; the host hook; SDK warn/error capture |
+| `extension.ts` | the `telemetry` room extension: maps diagnostics and engine events to the scope, owns the stats poller, adds `emitTelemetryEvent()` and `setTelemetryAttribute()` to the room |
+| `index.ts` | starts the pipeline with the first Room that installs the extension; `disableTelemetry()`; the host hook; SDK warn/error capture |
 | `scope.ts` | one per Room: trace id, Room attributes, `lk.connect` / `lk.reconnect` / `lk.publish` / `lk.subscribe`, RTC windows, the two app calls |
 | `pipeline.ts` | queue → write-ahead cache → one request in flight; projects, tokens, holds, budget, the answer table, the self-report, opt-out |
 | `transport.ts` | Cloud URL rules, token claims, answer classification, Retry-After, backoff, the request |
@@ -16,5 +27,22 @@ reuses it (it only wires `configureTelemetryHost()`: a file cache, device state,
 | `webrtc.ts`, `poller.ts` | one `getStats()` per peer connection → SPEC readings → windows |
 | `storage.ts`, `device.ts` | the cache interface and memory store; device state → events, cadence, holds |
 
-Tests: `telemetry.test.ts` (unit, mock fetch) and `telemetry.browser.test.ts` (the whole story in
-Chromium against `livekit-server --dev` and a local collector; see the PR for the commands).
+Tests: `telemetry.test.ts` and `extension.test.ts` (unit, mock fetch) and
+`telemetry.browser.test.ts` (the whole story in Chromium against `livekit-server --dev` and a
+local collector; see the PR for the commands).
+
+## What a Room sends, and when it sends nothing
+
+A Room sends telemetry only when all of these are true: the server URL is a LiveKit Cloud project
+host over TLS, a token of this Room carried the observability grant under the current connection,
+and the app did not call `disableTelemetry()`. A Room on a self-hosted server, or one without a
+grant of its own, collects nothing and does not poll `getStats()` for telemetry. Another Room's
+grant on the same project never opts a Room in.
+
+Exported log records are the SDK's own warn and error lines. Only the message text is exported,
+with tokens masked. The structured log context is never exported. Room name and participant
+identity travel in `lk.pii.*` attributes, so that a backend can drop or redact them as a group.
+
+`disableTelemetry()` is in effect when it returns. Nothing more is captured or uploaded, every
+record that was not sent yet is deleted, and no credential is kept. The call is not remembered
+across page loads, so an app calls it on every start before it creates the first Room.

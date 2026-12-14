@@ -68,9 +68,13 @@ let logCapture: LogCapture | undefined;
  */
 export const LOG_OWNER: unique symbol = Symbol('livekit.logOwner');
 
-/** @internal */
+/**
+ * @internal Installed by the `telemetry` extension, never at module load: until the first capture
+ * is set no logger is wrapped, so a room without telemetry logs exactly as before.
+ */
 export function setLogCapture(capture?: LogCapture) {
   logCapture = capture;
+  if (capture) loggers.forEach(captureWarnings);
 }
 
 const captured = new WeakSet<log.Logger>();
@@ -121,7 +125,8 @@ function captureWarnings(logger: log.Logger) {
   wrap();
 }
 
-livekitLoggers.forEach(captureWarnings);
+/** Every SDK logger, so a capture set later reaches the ones that already exist. loglevel keeps them for the page's life anyway. */
+const loggers = new Set<log.Logger>(livekitLoggers);
 
 /**
  * Get a named logger. When `ctxFn` is supplied, every log call
@@ -136,7 +141,8 @@ livekitLoggers.forEach(captureWarnings);
 export function getLogger(name: string, ctxFn?: ContextProvider) {
   const logger = log.getLogger(name);
   logger.setDefaultLevel(livekitLogger.getLevel());
-  captureWarnings(logger);
+  loggers.add(logger);
+  if (logCapture) captureWarnings(logger);
   if (!ctxFn) {
     return logger as StructuredLogger;
   }

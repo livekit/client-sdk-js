@@ -1,5 +1,5 @@
 import { describe, expect, inject, test, vi } from 'vitest';
-import { configureTelemetryHost, disableTelemetry, telemetry } from '.';
+import { configureTelemetryHost, disableTelemetry, runtime as telemetry } from '.';
 import { getLogger } from '../logger';
 import { Room } from '../room/Room';
 import { RoomEvent } from '../room/events';
@@ -78,7 +78,7 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     // connect, with a correlation attribute set before the first record
     const publisher = new Room();
     publisher.setTelemetryAttribute('app.call_id', marker);
-    publisher.setTelemetryAttribute('lk.room.sid', 'spoof'); // reserved: rejected, counted
+    publisher.setTelemetryAttribute('lk.room_id', 'spoof'); // reserved: rejected, counted
     await publisher.connect(url, publisherToken);
     const media = mockMedia();
     await publisher.localParticipant.publishTrack(media.audio, {
@@ -181,17 +181,17 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     // two publishes, both republished by the full reconnect
     const publishes = spans('lk.publish');
     expect(publishes.length).toBeGreaterThanOrEqual(4);
-    expect(publishes.map((s) => s.attributes['lk.track.source'])).toEqual(
-      expect.arrayContaining(['camera', 'microphone']),
+    expect(publishes.map((s) => s.attributes['lk.track_source'])).toEqual(
+      expect.arrayContaining(['SOURCE_CAMERA', 'SOURCE_MICROPHONE']),
     );
     for (const publish of publishes) {
       expect(publish.attributes['lk.outcome']).toBe('ok');
-      expect(publish.attributes['lk.track.sid']).toMatch(/^TR_/);
+      expect(publish.attributes['lk.track_id']).toMatch(/^TR_/);
       expect(publish.attributes['app.call_id']).toBe(marker);
     }
     for (const subscribe of okSubscribes()) {
       expect(subscribe.events.map((e) => e.name)).toEqual(['subscribed', 'first_media']);
-      expect(subscribe.attributes['lk.participant.remote_identity']).toBe('publisher');
+      expect(subscribe.attributes['lk.pii.remote_participant_identity']).toBe('publisher');
     }
     // one span per cycle: a resume that turns into a restart is attempt 2 of the same span
     const reconnects = spans('lk.reconnect');
@@ -213,14 +213,14 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
 
     // events
     const disconnects = events('lk.room.disconnected');
-    const reasons = disconnects.map((d) => d.attributes['lk.disconnect.reason']);
-    expect(reasons.filter((r) => r === 'client_initiated').length).toBeGreaterThanOrEqual(2);
+    const reasons = disconnects.map((d) => d.attributes['lk.disconnect_reason']);
+    expect(reasons.filter((r) => r === 'CLIENT_INITIATED').length).toBeGreaterThanOrEqual(2);
     expect(reasons.length).toBeGreaterThanOrEqual(3); // the refused connect reports its own
     expect(disconnects.some((d) => d.attributes['app.call_id'] === marker)).toBe(true);
     expect(events('custom.e2e.checkpoint')[0].attributes).toMatchObject({
       step: 'reconnected',
       'app.call_id': marker,
-      'lk.room.name': publisher.name,
+      'lk.pii.room_name': publisher.name,
     });
     const warning = records.find(
       (r): r is LogRecord => r.kind === 'log' && r.body === 'e2e: a warning for telemetry',
@@ -228,7 +228,7 @@ describe.skipIf(!!unavailable)('telemetry story', () => {
     expect(warning?.attributes).toMatchObject({
       'lk.log.source': 'sdk',
       'lk.log.logger': 'livekit-room',
-      'lk.room.name': publisher.name,
+      'lk.pii.room_name': publisher.name,
     });
     for (const name of [
       'lk.device.app_state.changed',
