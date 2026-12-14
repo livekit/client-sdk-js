@@ -515,7 +515,7 @@ export class E2EEManager
         this.setLocalParticipantCryptorEnabled(this.room.localParticipant.isE2EEEnabled);
       });
 
-    room.localParticipant.on(ParticipantEvent.LocalSenderCreated, async (sender, track) => {
+    room.localParticipant.on(ParticipantEvent.LocalSenderCreated, (sender, track) => {
       this.setupE2EESender(track, sender);
     });
 

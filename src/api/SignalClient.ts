@@ -501,7 +501,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     return new Promise<JoinResponse | ReconnectResponse | undefined>(async (resolve, reject) => {
       try {
         let alreadyAborted = false;
-        const abortHandler = async (eventOrError: Event | Error) => {
+        const abortHandler = (eventOrError: Event | Error) => {
           if (alreadyAborted) {
             return;
           }
