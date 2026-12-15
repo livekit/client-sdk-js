@@ -355,6 +355,44 @@ describe('restartTrack', () => {
   });
 });
 
+describe('setDeviceId', () => {
+  afterEach(() => {
+    // @ts-expect-error removes the own property again, which uncovers happy-dom's
+    delete navigator.mediaDevices;
+  });
+
+  it('keeps the capture when asked for the camera it already uses', async () => {
+    const track = new LocalVideoTrack(videoCapture({ deviceId: 'camera-1' }));
+    const restartTrack = vi.spyOn(track, 'restartTrack').mockResolvedValue();
+
+    // Room.switchActiveDevice passes a new { exact } object on every call
+    await expect(track.setDeviceId({ exact: 'camera-1' })).resolves.toBe(true);
+
+    expect(restartTrack).not.toHaveBeenCalled();
+  });
+
+  it('asks for the camera it was last given when the capture restarts later', async () => {
+    const getUserMedia = vi.fn(async () => ({
+      getTracks: () => [Object.assign(videoCapture({}), { applyConstraints: vi.fn() })],
+    }));
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    const capture = Object.assign(videoCapture({ deviceId: 'camera-1' }), { stop: vi.fn() });
+    const track = new LocalVideoTrack(capture, { deviceId: 'camera-0' }, false);
+
+    await track.setDeviceId({ exact: 'camera-1' });
+    await track.restartTrack();
+
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(getUserMedia).toHaveBeenCalledWith({
+      audio: false,
+      video: { deviceId: { exact: 'camera-1' }, facingMode: undefined },
+    });
+  });
+});
+
 describe('setProcessor', () => {
   it('rejects with a TrackInvalidError and destroys the processor when the track is stopped during init', async () => {
     const track = new LocalVideoTrack(Object.assign(videoCapture({}), { stop: vi.fn() }));

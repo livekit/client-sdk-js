@@ -296,15 +296,14 @@ export default abstract class LocalTrack<
   }
 
   async setDeviceId(deviceId: ConstrainDOMString): Promise<boolean> {
+    this._constraints.deviceId = deviceId;
+
     if (
-      this._constraints.deviceId === deviceId &&
       this._mediaStreamTrack.getSettings().deviceId === unwrapConstraint(deviceId) &&
       this._mediaStreamTrack.readyState === 'live'
     ) {
       return true;
     }
-
-    this._constraints.deviceId = deviceId;
 
     // when track is muted, underlying media stream track is stopped and
     // will be restarted later
