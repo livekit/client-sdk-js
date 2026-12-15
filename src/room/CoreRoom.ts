@@ -1082,6 +1082,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       if (err instanceof ConnectionError) {
         resultingError.reason = err.reason;
         resultingError.status = err.status;
+        resultingError.cause = err.cause;
       }
       this.log.debug(`error trying to establish signal connection`, {
         error: err,

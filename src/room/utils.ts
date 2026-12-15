@@ -978,6 +978,7 @@ export function getDisconnectReasonFromConnectionError(e: ConnectionError) {
     case ConnectionErrorReason.NotAllowed:
       return DisconnectReason.USER_REJECTED;
     case ConnectionErrorReason.ServerUnreachable:
+    case ConnectionErrorReason.LocalConfiguration:
       return DisconnectReason.JOIN_FAILURE;
     default:
       return DisconnectReason.UNKNOWN_REASON;

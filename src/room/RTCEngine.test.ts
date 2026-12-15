@@ -5,6 +5,7 @@ import {
   Encryption_Type,
   JoinResponse,
   ConnectionQuality as ProtoConnectionQuality,
+  ReconnectResponse,
   UserPacket,
 } from '@livekit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1770,6 +1771,64 @@ describe('RTCEngine.resumeConnection', () => {
 
     await expect(resume).resolves.toBeUndefined();
     expect(reconnect).not.toHaveBeenCalled();
+  });
+});
+
+describe('a peer connection configuration the browser rejects', () => {
+  const rejection = new DOMException(
+    "Failed to execute 'setConfiguration' on 'RTCPeerConnection': Attempted to modify the PeerConnection's configuration in an unsupported way.",
+    'InvalidModificationError',
+  );
+
+  function primeEngine() {
+    const engine = new RTCEngine(roomOptionDefaults);
+    const pcManager = {
+      publisher: { createInitialOffer: vi.fn().mockResolvedValue(undefined) },
+      getIceSessions: vi.fn().mockResolvedValue({}),
+      updateConfiguration: vi.fn(() => {
+        throw rejection;
+      }),
+    };
+    const internals = engine as unknown as {
+      url: string;
+      token: string;
+      pcManager: unknown;
+      resumeConnection: (abortSignal: AbortSignal) => Promise<void>;
+    };
+    internals.pcManager = pcManager;
+    return { engine, internals, pcManager };
+  }
+
+  it('fails the join as a local configuration error caused by the browser error', async () => {
+    const { engine, pcManager } = primeEngine();
+    const join = vi
+      .spyOn(engine.client, 'join')
+      .mockResolvedValue(new JoinResponse({ participant: { sid: 'PA_local' } }));
+
+    const joining = engine.join('wss://test.livekit.io', 'token', {
+      autoSubscribe: true,
+      maxRetries: 3,
+      websocketTimeout: 15_000,
+    });
+
+    await expect(joining).rejects.toMatchObject({
+      reason: ConnectionErrorReason.LocalConfiguration,
+      cause: rejection,
+    });
+    expect(pcManager.updateConfiguration).toHaveBeenCalledTimes(1);
+    expect(join).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails a resume as a local configuration error caused by the browser error', async () => {
+    const { engine, internals } = primeEngine();
+    internals.url = 'wss://test.livekit.io';
+    internals.token = 'token';
+    vi.spyOn(engine.client, 'reconnect').mockResolvedValue(new ReconnectResponse());
+
+    await expect(internals.resumeConnection(new AbortController().signal)).rejects.toMatchObject({
+      reason: ConnectionErrorReason.LocalConfiguration,
+      cause: rejection,
+    });
   });
 });
 
