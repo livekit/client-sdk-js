@@ -215,18 +215,13 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
     options: DataTrackOptions,
     signal?: AbortSignal,
   ): Promise<Throws<DataTrackHandle, DataTrackPublishError>> {
-    const handle = this.handleAllocator.get();
+    const handle = this.handleAllocator.get((h) => this.descriptors.has(h));
     if (!handle) {
       throw DataTrackPublishError.limitReached();
     }
 
     const timeoutSignal = abortSignalTimeout(PUBLISH_TIMEOUT_MILLISECONDS);
     const combinedSignal = signal ? abortSignalAny([signal, timeoutSignal]) : timeoutSignal;
-
-    if (this.descriptors.has(handle)) {
-      // @throws-transformer ignore - this should be treated as a "panic" and not be caught
-      throw new Error('Descriptor for handle already exists');
-    }
 
     const descriptor = Descriptor.pending();
     this.descriptors.set(handle, descriptor);
