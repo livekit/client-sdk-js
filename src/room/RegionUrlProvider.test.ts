@@ -1105,6 +1105,20 @@ describe('RegionUrlProvider', () => {
       expect(fetchMock).toHaveBeenCalledTimes(fetchesAtConnect + 1);
     });
 
+    it('restarts failing auto-refetch retries when a room connects after the cleanup', async () => {
+      const provider = new RegionUrlProvider('wss://test.livekit.cloud', 'token');
+      fetchMock.mockRejectedValue(new Error('Fetch failed'));
+
+      // a reconnect with a new token retries the region list until it loads
+      provider.updateToken('new-token');
+      await vi.advanceTimersByTimeAsync(30_000);
+      const fetchesAtConnect = fetchMock.mock.calls.length;
+      provider.notifyConnected();
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(fetchMock).toHaveBeenCalledTimes(fetchesAtConnect + 1);
+    });
+
     it('handles disconnect without prior connect gracefully', () => {
       const provider = new RegionUrlProvider('wss://test.livekit.cloud', 'token');
       const hostname = provider.getServerUrl().hostname;

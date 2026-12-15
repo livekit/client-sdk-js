@@ -183,9 +183,13 @@ export class RegionUrlProvider {
     RegionUrlProvider.cancelCleanup(hostname);
 
     // the cleanup may have stopped the refetch while the connection attempt was still running
-    const settings = RegionUrlProvider.cache.get(hostname);
-    if (settings && !RegionUrlProvider.settingsTimeouts.has(hostname)) {
-      RegionUrlProvider.scheduleRefetch(this.serverUrl, this.token, settings.maxAgeInMs);
+    if (!RegionUrlProvider.settingsTimeouts.has(hostname)) {
+      const settings = RegionUrlProvider.cache.get(hostname);
+      RegionUrlProvider.scheduleRefetch(
+        this.serverUrl,
+        this.token,
+        settings?.maxAgeInMs ?? DEFAULT_MAX_AGE_MS,
+      );
     }
   }
 
