@@ -559,8 +559,6 @@ The library runs in the browser. You can install and import it on the latest rel
 
 We do not test older Node.js versions. When a line reaches its end of life, a minor release can drop it. The changelog of that release names the line. We do not treat this as a breaking change.
 
-Version 2.22.0 is the last version that installs with strict engine checks on Node.js below 22.22.
-
 <!--BEGIN_REPO_NAV-->
 <br/><table>
 <thead><tr><th colspan="2">LiveKit Ecosystem</th></tr></thead>
