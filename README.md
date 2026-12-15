@@ -555,9 +555,9 @@ Also when targeting legacy browsers, older than the ones specified in our browse
 
 ## Node.js Support
 
-The library runs in the browser. You can install, bundle and import it on each Node.js release line before its [end of life](https://github.com/nodejs/Release#release-schedule). This covers server-side rendering and unit tests. Our CI imports the built package and creates a `Room` on each of these lines.
+The library runs in the browser. You can install and import it on the latest release of each Node.js line before its [end of life](https://github.com/nodejs/Release#release-schedule). This covers server-side rendering and unit tests. Our CI installs the built package, imports it and creates a `Room` on each of these lines.
 
-We do not test older Node.js versions.
+We do not test older Node.js versions. When a line reaches its end of life, a minor release can drop it.
 
 <!--BEGIN_REPO_NAV-->
 <br/><table>

@@ -82,7 +82,8 @@ user-facing API.
   `@livekit/throws-transformer` (a devDependency). If `dist` still shows an old inferred type after
   a type-only change, delete `node_modules/.cache/rollup-plugin-typescript2`: its cache misses those.
 
-- **Node support:** the policy is that the built package loads on every Node line that is not EOL.
+- **Node support:** the policy is that the built package installs and loads on the latest release
+  of every Node line that is not EOL. A minor release can drop a line after its EOL.
   The `node-import` job in `test.yaml` builds on one Node version, then runs
   `scripts/check-built-imports.mjs` and `pnpm check:published-types` on each line of its matrix.
   The second installs the tarball with `npm --engine-strict`, so a dependency whose `engines`
