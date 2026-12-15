@@ -371,6 +371,32 @@ describe('setDeviceId', () => {
     expect(restartTrack).not.toHaveBeenCalled();
   });
 
+  it('restarts when a replacement in flight moves the capture off the requested camera', async () => {
+    const track = new LocalVideoTrack(
+      Object.assign(videoCapture({ deviceId: 'camera-1' }), { stop: vi.fn() }),
+    );
+    const replacement = videoCapture({ deviceId: 'camera-2' });
+    let senderReplaced!: () => void;
+    // holds only the replacement, not the capture the constructor hands to the sender
+    track.sender = {
+      replaceTrack: async (capture: MediaStreamTrack) => {
+        if (capture === replacement) {
+          await new Promise<void>((resolve) => (senderReplaced = resolve));
+        }
+      },
+    } as unknown as RTCRtpSender;
+    const restartTrack = vi.spyOn(track, 'restartTrack').mockResolvedValue();
+
+    const replace = track.replaceTrack(replacement, false);
+    await vi.waitFor(() => expect(senderReplaced).toBeDefined());
+    const switched = track.setDeviceId({ exact: 'camera-1' });
+    senderReplaced();
+    await replace;
+    await switched;
+
+    expect(restartTrack).toHaveBeenCalledOnce();
+  });
+
   it('asks for the camera it was last given when the capture restarts later', async () => {
     const getUserMedia = vi.fn(async () => ({
       getTracks: () => [Object.assign(videoCapture({}), { applyConstraints: vi.fn() })],
