@@ -39,6 +39,10 @@ describe('RegionUrlProvider', () => {
     // @ts-ignore - accessing private static field for testing
     RegionUrlProvider.cache = new Map();
     // @ts-ignore - accessing private static field for testing
+    RegionUrlProvider.settingsTimeouts = new Map();
+    // @ts-ignore - accessing private static field for testing
+    RegionUrlProvider.connectionTrackers = new Map();
+    // @ts-ignore - accessing private static field for testing
     if (RegionUrlProvider.settingsTimeout) {
       // @ts-ignore
       clearTimeout(RegionUrlProvider.settingsTimeout);
@@ -518,6 +522,7 @@ describe('RegionUrlProvider', () => {
         );
 
       await provider.getNextBestRegionUrl();
+      provider.notifyConnected();
       expect(fetchMock).toHaveBeenCalledTimes(1);
 
       // Advance time to trigger auto-refetch
@@ -548,6 +553,7 @@ describe('RegionUrlProvider', () => {
         );
 
       await provider.getNextBestRegionUrl();
+      provider.notifyConnected();
       expect(fetchMock).toHaveBeenCalledTimes(1);
 
       // Advance time to trigger auto-refetch (which will fail)
@@ -1028,6 +1034,75 @@ describe('RegionUrlProvider', () => {
 
       // NOW cleanup should be scheduled
       expect(tracker?.cleanupTimeout).toBeDefined();
+    });
+
+    it('stops auto-refetch 30s after a connection attempt that never connected', async () => {
+      const provider = new RegionUrlProvider('wss://test.livekit.cloud', 'token');
+      fetchMock.mockResolvedValue(
+        createMockResponse(
+          200,
+          createMockRegionSettings([{ region: 'us-west', url: 'wss://us-west.livekit.cloud' }]),
+        ),
+      );
+
+      // Room.connect stores the region list before it connects, then the attempt fails
+      provider.setServerReportedRegions(await provider.fetchRegionSettings());
+      provider.notifyDisconnected();
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      const fetchesAtCleanup = fetchMock.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(fetchMock).toHaveBeenCalledTimes(fetchesAtCleanup);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      ['succeeds', 200],
+      ['fails', 500],
+    ])('does not restart a refetch that %s after the cleanup stopped it', async (_, status) => {
+      const provider = new RegionUrlProvider('wss://test.livekit.cloud', 'token');
+      const settings = createMockRegionSettings([
+        { region: 'us-west', url: 'wss://us-west.livekit.cloud' },
+      ]);
+      fetchMock.mockResolvedValueOnce(
+        createMockResponse(200, settings, { 'Cache-Control': 'max-age=30' }),
+      );
+      await provider.getNextBestRegionUrl();
+      provider.notifyConnected();
+      provider.notifyDisconnected();
+
+      let respond!: (response: Response) => void;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => (respond = resolve)));
+      fetchMock.mockResolvedValue(createMockResponse(200, settings));
+      // the refetch fires first and is still waiting for its response when the cleanup runs
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      respond(createMockResponse(status, settings));
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('restarts auto-refetch when a room connects after the cleanup stopped it', async () => {
+      const provider = new RegionUrlProvider('wss://test.livekit.cloud', 'token');
+      fetchMock.mockResolvedValue(
+        createMockResponse(
+          200,
+          createMockRegionSettings([{ region: 'us-west', url: 'wss://us-west.livekit.cloud' }]),
+        ),
+      );
+
+      // a connection attempt that takes longer than the cleanup delay
+      provider.setServerReportedRegions(await provider.fetchRegionSettings());
+      await vi.advanceTimersByTimeAsync(30_000);
+      const fetchesAtConnect = fetchMock.mock.calls.length;
+      provider.notifyConnected();
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(fetchMock).toHaveBeenCalledTimes(fetchesAtConnect + 1);
     });
 
     it('handles disconnect without prior connect gracefully', () => {

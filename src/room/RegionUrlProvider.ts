@@ -83,7 +83,9 @@ export class RegionUrlProvider {
       setTimeout(async () => {
         try {
           const newSettings = await RegionUrlProvider.fetchRegionSettings(url, token);
-          RegionUrlProvider.updateCachedRegionSettings(url, token, newSettings, true);
+          // stopRefetch may have run while the request was in flight
+          const isActive = RegionUrlProvider.settingsTimeouts.has(url.hostname);
+          RegionUrlProvider.updateCachedRegionSettings(url, token, newSettings, isActive);
         } catch (error: unknown) {
           if (
             error instanceof ConnectionError &&
@@ -93,11 +95,21 @@ export class RegionUrlProvider {
             return;
           }
           log.debug('auto refetching of region settings failed', { error });
+          if (!RegionUrlProvider.settingsTimeouts.has(url.hostname)) {
+            return;
+          }
           // continue retrying with the same max age
           RegionUrlProvider.scheduleRefetch(url, token, maxAgeInMs);
         }
       }, maxAgeInMs),
     );
+
+    // a refetch started while no room is connected, e.g. before a connect that then fails, stops
+    // after the cleanup delay unless a room connects
+    const tracker = RegionUrlProvider.connectionTrackers.get(url.hostname);
+    if (!tracker?.connectionCount && !tracker?.cleanupTimeout) {
+      RegionUrlProvider.scheduleCleanup(url.hostname);
+    }
   }
 
   private static updateCachedRegionSettings(
@@ -123,7 +135,8 @@ export class RegionUrlProvider {
   private static scheduleCleanup(hostname: string) {
     let tracker = RegionUrlProvider.connectionTrackers.get(hostname);
     if (!tracker) {
-      return;
+      tracker = { connectionCount: 0 };
+      RegionUrlProvider.connectionTrackers.set(hostname, tracker);
     }
 
     // Cancel any existing cleanup timeout
@@ -168,6 +181,12 @@ export class RegionUrlProvider {
 
     // Cancel any scheduled cleanup since we have an active connection
     RegionUrlProvider.cancelCleanup(hostname);
+
+    // the cleanup may have stopped the refetch while the connection attempt was still running
+    const settings = RegionUrlProvider.cache.get(hostname);
+    if (settings && !RegionUrlProvider.settingsTimeouts.has(hostname)) {
+      RegionUrlProvider.scheduleRefetch(this.serverUrl, this.token, settings.maxAgeInMs);
+    }
   }
 
   notifyDisconnected() {
