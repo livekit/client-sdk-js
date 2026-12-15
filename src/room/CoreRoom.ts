@@ -1101,6 +1101,10 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         abortController,
       );
     } catch (e) {
+      // without a leave the server keeps this attempt's participant until its own timeout.
+      if (!engine.client.isDisconnected && !abortController.signal.aborted) {
+        await engine.client.sendLeave(DisconnectReason.JOIN_FAILURE);
+      }
       await engine.close();
       this.recreateEngine(false, engine);
       throw e;
