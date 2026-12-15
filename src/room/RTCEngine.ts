@@ -2133,6 +2133,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         packet.value = {
           case: 'encryptedPacket',
           value: new EncryptedPacket({
+            encryptionType: Encryption_Type.GCM,
             encryptedValue: encryptedData.payload,
             iv: encryptedData.iv,
             keyIndex: encryptedData.keyIndex,

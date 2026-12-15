@@ -1,6 +1,8 @@
 import {
   DataPacket,
   DataPacket_Kind,
+  EncryptedPacket,
+  Encryption_Type,
   JoinResponse,
   ConnectionQuality as ProtoConnectionQuality,
   UserPacket,
@@ -514,6 +516,38 @@ describe('RTCEngine', () => {
       });
       await engine.sendDataPacket(lossyPacket, DataChannelKind.LOSSY);
       expect(lossyStat()).toBeGreaterThan(0);
+    });
+  });
+
+  describe('data channel encryption type', () => {
+    it('marks outgoing encrypted packets as GCM', async () => {
+      const engine = new RTCEngine(roomOptionDefaults);
+      const dc = new FakeDataChannel();
+      Object.assign(engine as unknown as Record<string, unknown>, {
+        _isClosed: false,
+        ensurePublisherConnected: vi.fn().mockResolvedValue(undefined),
+        e2eeManager: {
+          isDataChannelEncryptionEnabled: true,
+          encryptData: vi.fn(async (payload: Uint8Array) => ({
+            payload,
+            iv: new Uint8Array(12),
+            keyIndex: 0,
+          })),
+        },
+      });
+      attachFakeChannel(engine, 'reliableChannel', dc);
+
+      await engine.sendDataPacket(
+        new DataPacket({
+          kind: DataPacket_Kind.RELIABLE,
+          value: { case: 'user', value: new UserPacket({ payload: new Uint8Array([1, 2, 3]) }) },
+        }),
+        DataChannelKind.RELIABLE,
+      );
+
+      const sent = DataPacket.fromBinary(dc.send.mock.calls[0][0]);
+      expect(sent.value.case).toBe('encryptedPacket');
+      expect((sent.value.value as EncryptedPacket).encryptionType).toBe(Encryption_Type.GCM);
     });
   });
 
