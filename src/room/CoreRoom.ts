@@ -2964,6 +2964,17 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.emit(RoomEvent.MediaDevicesError, e, kind);
   };
 
+  // Playback can be refused (e.g. no user activation left on mobile); that is already reported
+  // through `AudioPlaybackStatusChanged`, so do not leak it as an unhandled rejection.
+  private onAudioStreamAcquired = () => {
+    this.startAudio().catch((error) =>
+      this.log.debug('Could not start audio after an audio stream was acquired', {
+        ...this.logContext,
+        error,
+      }),
+    );
+  };
+
   private onLocalParticipantPermissionsChanged = (prevPermissions?: ParticipantPermission) => {
     this.emit(RoomEvent.ParticipantPermissionsChanged, prevPermissions, this.localParticipant);
   };
