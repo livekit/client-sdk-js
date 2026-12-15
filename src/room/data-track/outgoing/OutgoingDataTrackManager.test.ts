@@ -161,6 +161,81 @@ describe('DataTrackOutgoingManager', () => {
     await expect(publishRequestPromise).rejects.toStrictEqual(DataTrackPublishError.cancelled());
   });
 
+  it('should hold a cancelled handle until the SFU confirms teardown', async () => {
+    const manager = new OutgoingDataTrackManager();
+    const managerEvents = subscribeToEvents<DataTrackOutgoingManagerCallbacks>(manager, [
+      'sfuPublishRequest',
+      'sfuUnpublishRequest',
+    ]);
+
+    const controller = new AbortController();
+    const publishPromise = new LocalDataTrack({ name: 'test' }, manager).publish(controller.signal);
+    const { handle } = await managerEvents.waitFor('sfuPublishRequest');
+    controller.abort();
+    await expect(publishPromise).rejects.toStrictEqual(DataTrackPublishError.cancelled());
+    await managerEvents.waitFor('sfuUnpublishRequest');
+
+    // A late publish response does not release the handle.
+    manager.receivedSfuPublishResponse(handle, {
+      type: 'ok',
+      data: { sid: 'late-sid', pubHandle: handle, name: 'test', usesE2ee: false },
+    });
+    expect(manager.getDescriptor(handle)?.type).toStrictEqual('retiring');
+
+    // A full reconnect asks the new session to confirm absence again.
+    manager.sfuWillRepublishTracks();
+    expect((await managerEvents.waitFor('sfuUnpublishRequest')).handle).toStrictEqual(handle);
+    expect(manager.getDescriptor(handle)?.type).toStrictEqual('retiring');
+
+    manager.receivedSfuUnpublishResponse(handle);
+    expect(manager.getDescriptor(handle)).toBeNull();
+  });
+
+  it('should skip a retiring handle when wrapping around, and reuse it once confirmed', async () => {
+    const manager = new OutgoingDataTrackManager();
+    const managerEvents = subscribeToEvents<DataTrackOutgoingManagerCallbacks>(manager, [
+      'sfuPublishRequest',
+      'sfuUnpublishRequest',
+    ]);
+    const publish = async (name: string) => {
+      const track = new LocalDataTrack({ name }, manager);
+      const publishPromise = track.publish();
+      const { handle } = await managerEvents.waitFor('sfuPublishRequest');
+      manager.receivedSfuPublishResponse(handle, {
+        type: 'ok',
+        data: { sid: `sid-${name}`, pubHandle: handle, name, usesE2ee: false },
+      });
+      await publishPromise;
+      return { track, handle };
+    };
+
+    const first = await publish('first');
+    expect(first.handle).toStrictEqual(1);
+
+    // Unpublish, but the SFU has not confirmed yet.
+    const unpublishPromise = first.track.unpublish();
+    await managerEvents.waitFor('sfuUnpublishRequest');
+
+    // Exhaust the handle space so that the allocator wraps around.
+    (manager as any).handleAllocator.value = 0xffff;
+    const second = await publish('second');
+    expect(second.handle).toStrictEqual(2);
+
+    manager.receivedSfuUnpublishResponse(first.handle);
+    await unpublishPromise;
+
+    (manager as any).handleAllocator.value = 0xffff;
+    const third = await publish('third');
+    expect(third.handle).toStrictEqual(1);
+
+    // The old track does not resolve to the new publication on the same handle.
+    expect(first.track.isPublished()).toStrictEqual(false);
+    await expect(first.track.tryPush({ payload: new Uint8Array([0x01]) })).rejects.toMatchObject({
+      reason: DataTrackPushFrameErrorReason.TrackUnpublished,
+    });
+    expect(third.track.isPublished()).toStrictEqual(true);
+  });
+
   it('should test track publishing (cancellation before it starts)', async () => {
     const manager = new OutgoingDataTrackManager();
     const managerEvents = subscribeToEvents<DataTrackOutgoingManagerCallbacks>(manager, [

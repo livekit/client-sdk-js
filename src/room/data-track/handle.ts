@@ -54,17 +54,27 @@ export const DataTrackHandle = {
   },
 };
 
-/** Manage allocating new handles which don't conflict over the lifetime of the client. */
+/**
+ * Allocates track handles for new publications.
+ *
+ * Handles are allocated in increasing order, wrapping around once the handle space is exhausted,
+ * and skipping handles that are still in use. This makes reuse of a recently freed handle as
+ * unlikely as possible.
+ */
 export class DataTrackHandleAllocator {
+  /** Last allocated handle value. */
   value = 0;
 
-  /** Returns a unique track handle for the next publication, if one can be obtained. */
-  get(): DataTrackHandle | null {
-    this.value += 1;
-    if (this.value > U16_MAX_SIZE) {
-      return null;
+  /** Returns a track handle for the next publication for which `inUse` returns false, if one can
+   * be obtained. */
+  get(inUse: (handle: DataTrackHandle) => boolean): DataTrackHandle | null {
+    for (let i = 0; i < U16_MAX_SIZE; i += 1) {
+      this.value = this.value >= U16_MAX_SIZE ? 1 : this.value + 1;
+      if (!inUse(this.value)) {
+        return this.value;
+      }
     }
-    return this.value;
+    return null;
   }
 
   reset() {
