@@ -1140,6 +1140,7 @@ describe('peer connection configuration rejected during connect()', () => {
 
     expect(error).toMatchObject({
       reason: ConnectionErrorReason.LocalConfiguration,
+      reasonName: 'LocalConfiguration',
       cause: rejection,
     });
     expect(join).toHaveBeenCalledTimes(1);
