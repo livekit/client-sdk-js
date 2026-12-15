@@ -83,12 +83,13 @@ user-facing API.
   a type-only change, delete `node_modules/.cache/rollup-plugin-typescript2`: its cache misses those.
 
 - **Node support:** the policy is that the built package installs and loads on the latest release
-  of every Node line that is not EOL. A minor release can drop a line after its EOL.
+  of every Node line in Active LTS or Maintenance status. A minor release can drop a line after
+  its EOL: the PR that removes it from the matrix adds a `minor` changeset that names the line.
   The `node-import` job in `test.yaml` builds on one Node version, then runs
   `scripts/check-built-imports.mjs` and `pnpm check:published-types` on each line of its matrix.
   The second installs the tarball with `npm --engine-strict`, so a dependency whose `engines`
-  field excludes one of these lines fails CI. Update the matrix when a line is released or
-  reaches EOL.
+  field excludes one of these lines fails CI. Update the matrix when a line becomes Active
+  LTS or reaches EOL.
 
 - **Public tests:** `tests/public` is the compatibility contract. `pnpm test:public` runs it against
   the current source. `pnpm check:breaks` (break-check) restores the folder from the newest release

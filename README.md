@@ -555,9 +555,11 @@ Also when targeting legacy browsers, older than the ones specified in our browse
 
 ## Node.js Support
 
-The library runs in the browser. You can install and import it on the latest release of each Node.js line before its [end of life](https://github.com/nodejs/Release#release-schedule). This covers server-side rendering and unit tests. Our CI installs the built package, imports it and creates a `Room` on each of these lines.
+The library runs in the browser. You can install and import it on the latest release of each Node.js line in Active LTS or Maintenance status of the [Node.js release schedule](https://github.com/nodejs/Release#release-schedule). This covers server-side rendering and unit tests. Our CI installs the built package, imports it and creates a `Room` on each of these lines.
 
-We do not test older Node.js versions. When a line reaches its end of life, a minor release can drop it.
+We do not test older Node.js versions. When a line reaches its end of life, a minor release can drop it. The changelog of that release names the line. We do not treat this as a breaking change.
+
+Version 2.22.0 is the last version that installs with strict engine checks on Node.js below 22.22.
 
 <!--BEGIN_REPO_NAV-->
 <br/><table>

@@ -53,8 +53,8 @@ jobs:
       run: pnpm publint
 
   # Policy: the built package installs, loads and creates a room on the latest release of every
-  # Node line that has not reached end of life (https://github.com/nodejs/Release). Add a line when
-  # it is released. Drop it at its EOL, in a minor release.
+  # Node line in Active LTS or Maintenance status (https://github.com/nodejs/Release). Add a line
+  # when it becomes Active LTS. Drop it at its EOL, with a `minor` changeset that names the line.
   node-import:
     name: Import the built package (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
