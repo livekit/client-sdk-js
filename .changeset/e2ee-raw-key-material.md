@@ -8,4 +8,4 @@ Send end-to-end encryption keys to the worker as raw key material, so that a key
 
 - Pass the raw material in place of a `CryptoKey`: a `string` is imported with PBKDF2, an `ArrayBuffer` with HKDF. A `CryptoKey` still works, but it does not reach the worker while an iPhone or iPad is locked.
 - Code that reads `KeyInfo.key` as a `CryptoKey` (from `getKeys()` or a `KeyProviderEvent.SetKey` listener) must narrow the type first.
-- An override of `onSetEncryptionKey` must accept `KeyMaterial`.
+- `ExternalE2EEKeyProvider` now passes the raw `string` or `ArrayBuffer`. A subclass that overrides `onSetEncryptionKey`, a `KeyProviderEvent.SetKey` listener on it, and a reader of its `getKeys()` receive that raw material in place of a `CryptoKey`. A provider that passes a `CryptoKey` itself still receives a `CryptoKey`.
