@@ -127,6 +127,18 @@ async function flushed(pipeline: Pipeline) {
   await pipeline.flush();
 }
 
+/**
+ * Waits until no pass runs and none is queued behind it. A request is real asynchronous work that
+ * the fake clock does not drive, so a test that awaits one pass can end while the next one starts.
+ */
+async function settled(pipeline: Pipeline) {
+  const passing = () => (pipeline as unknown as { flushing?: Promise<void> }).flushing;
+  while (passing()) {
+    await passing();
+    await Promise.resolve(); // a flush that waited for that pass starts its own now
+  }
+}
+
 describe('transport rules', () => {
   test('derives the ingest only from a Cloud host over TLS', () => {
     expect(cloudHost('wss://proj.livekit.cloud')).toBe('proj.livekit.cloud');
@@ -483,16 +495,19 @@ describe('pipeline', () => {
     join.connectEnded('error', 'ConnectionError');
     await flushed(pipeline);
     expect(calls).toHaveLength(1); // 503: paused for 5 s
-    const passing = () => (pipeline as unknown as { flushing?: Promise<void> }).flushing;
     // Another Room connects: the pass asked for now meets its hold and stops before the project.
     const other = new TelemetryScope(pipeline);
     other.connectStarted('wss://proj-b.livekit.cloud', granted({ jti: 'b' }));
     vi.advanceTimersByTime(1);
-    await passing();
+    await settled(pipeline);
     expect(calls).toHaveLength(1);
     other.connectEnded('cancelled'); // the hold ends before the pause does
+    // The pass that the release asked for ends before the clock moves: it finds the project
+    // paused and asks for the pass at the end of the pause.
+    vi.advanceTimersByTime(1);
+    await settled(pipeline);
     await vi.advanceTimersByTimeAsync(5_000); // the pause ends, long before the next tick
-    await passing();
+    await settled(pipeline);
     const own = calls.filter((call) => call.headers.Authorization === `Bearer ${token}`);
     expect(own.length).toBeGreaterThan(1); // the join's batches, under its token, before it expires
   });
@@ -515,7 +530,7 @@ describe('pipeline', () => {
     release();
     const start = Date.now();
     vi.advanceTimersByTime(1); // the pass that the release asked for, no flush
-    await (pipeline as unknown as { flushing?: Promise<void> }).flushing;
+    await settled(pipeline);
     expect(Date.now() - start).toBe(1); // long before the next tick and the token's expiry
     const after = calls.slice(1); // the batch, and what the block itself recorded
     expect(after.length).toBeGreaterThan(0);
