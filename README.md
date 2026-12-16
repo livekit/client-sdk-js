@@ -370,7 +370,9 @@ A record carries the ids of the session, the room, the participant and the track
 carries the SDK name and version and the browser name and version. Room name and participant
 identity have attribute names that start with `lk.pii.`, so that a backend can drop them as a
 group. Media, message payloads and the text of exceptions never leave the device. An exported
-SDK warning is a fixed message, and the log context stays local.
+SDK warning is a fixed message, and the log context stays local. The export of warnings and errors
+does not depend on `setLogLevel`: a room exports them also at `error` or `silent`. Only
+`disableTelemetry()` stops it.
 
 To opt out, call `disableTelemetry()`. After the call returns, no room collects anything, nothing
 is uploaded, and every record that was not sent yet is deleted. The SDK does not remember the
