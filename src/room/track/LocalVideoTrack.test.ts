@@ -363,6 +363,8 @@ describe('setDeviceId', () => {
 
   it('keeps the capture when asked for the camera it already uses', async () => {
     const track = new LocalVideoTrack(videoCapture({ deviceId: 'camera-1' }));
+    // the constructor adopts the capture under the track lock, which defers the check
+    await new Promise((resolve) => setTimeout(resolve, 0));
     const restartTrack = vi.spyOn(track, 'restartTrack').mockResolvedValue();
 
     // Room.switchActiveDevice passes a new { exact } object on every call
@@ -397,6 +399,29 @@ describe('setDeviceId', () => {
     expect(restartTrack).toHaveBeenCalledOnce();
   });
 
+  it('stops the new capture when the track is stopped right after a switch', async () => {
+    const replacement = Object.assign(videoCapture({ deviceId: 'camera-2' }), {
+      applyConstraints: vi.fn(),
+      stop: vi.fn(),
+    });
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [replacement] }));
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    const track = new LocalVideoTrack(
+      Object.assign(videoCapture({ deviceId: 'camera-1' }), { stop: vi.fn() }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const switched = track.setDeviceId({ exact: 'camera-2' });
+    track.stop();
+    await switched;
+
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(replacement.stop).toHaveBeenCalled();
+  });
+
   it('asks for the camera it was last given when the capture restarts later', async () => {
     const getUserMedia = vi.fn(async () => ({
       getTracks: () => [Object.assign(videoCapture({}), { applyConstraints: vi.fn() })],
@@ -407,6 +432,7 @@ describe('setDeviceId', () => {
     });
     const capture = Object.assign(videoCapture({ deviceId: 'camera-1' }), { stop: vi.fn() });
     const track = new LocalVideoTrack(capture, { deviceId: 'camera-0' }, false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     await track.setDeviceId({ exact: 'camera-1' });
     await track.restartTrack();

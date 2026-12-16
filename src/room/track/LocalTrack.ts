@@ -296,18 +296,14 @@ export default abstract class LocalTrack<
   }
 
   async setDeviceId(deviceId: ConstrainDOMString): Promise<boolean> {
-    // under the lock so a replacement or restart in flight has settled the capture first
-    const unlock = await this.trackChangeLock.lock();
-    try {
-      this._constraints.deviceId = deviceId;
-      if (
-        this._mediaStreamTrack.getSettings().deviceId === unwrapConstraint(deviceId) &&
-        this._mediaStreamTrack.readyState === 'live'
-      ) {
-        return true;
-      }
-    } finally {
-      unlock();
+    this._constraints.deviceId = deviceId;
+    if (
+      // a change in flight may still move the capture, so it is left to the restart queued behind it
+      !this.trackChangeLock.isLocked() &&
+      this._mediaStreamTrack.getSettings().deviceId === unwrapConstraint(deviceId) &&
+      this._mediaStreamTrack.readyState === 'live'
+    ) {
+      return true;
     }
 
     // when track is muted, underlying media stream track is stopped and
