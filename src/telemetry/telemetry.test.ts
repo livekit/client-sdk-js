@@ -473,6 +473,44 @@ describe('pipeline', () => {
     expect(pipeline.stats().cached).toBe(0);
   });
 
+  test('a pass that a hold stops keeps the pass at the end of a pause', async () => {
+    const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '5' } }]);
+    // A failed join whose token has 30 s left: the next tick would find it expired.
+    const token = jwt({ exp: Math.floor(Date.now() / 1000) + 30, observability: { write: true } });
+    const join = new TelemetryScope(pipeline);
+    join.connectStarted(CLOUD, token);
+    join.emit('custom.join');
+    join.connectEnded('error', 'ConnectionError');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1); // 503: paused for 5 s
+    const passing = () => (pipeline as unknown as { flushing?: Promise<void> }).flushing;
+    // Another Room connects: the pass asked for now meets its hold and stops before the project.
+    const other = new TelemetryScope(pipeline);
+    other.connectStarted('wss://proj-b.livekit.cloud', granted({ jti: 'b' }));
+    vi.advanceTimersByTime(1);
+    await passing();
+    expect(calls).toHaveLength(1);
+    other.connectEnded('cancelled'); // the hold ends before the pause does
+    await vi.advanceTimersByTimeAsync(5_000); // the pause ends, long before the next tick
+    await passing();
+    const own = calls.filter((call) => call.headers.Authorization === `Bearer ${token}`);
+    expect(own.length).toBeGreaterThan(1); // the join's batches, under its token, before it expires
+  });
+
+  test('the opt-out during a held pass leaves no pass behind for a pause', async () => {
+    const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '5' } }]);
+    connectedScope(pipeline).emit('custom.a');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1);
+    pipeline.hold({}, true);
+    vi.advanceTimersByTime(1); // the pass that the token asked for meets the hold
+    pipeline.disable(); // before that pass asks the paused project again
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(0); // no pass is left behind for the pause
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls).toHaveLength(1);
+  });
+
   test('the opt-out cancels the pass that waits for a pause to end', async () => {
     const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '5' } }]);
     connectedScope(pipeline).emit('custom.a');

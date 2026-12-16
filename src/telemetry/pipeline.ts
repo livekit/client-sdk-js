@@ -580,7 +580,9 @@ export class Pipeline {
 
   /**
    * One upload pass after `delay`. Only the earliest pass asked for is kept, and the opt-out cancels
-   * it. The pass spends the interval allowance like any other.
+   * it. The pass spends the interval allowance like any other. An earlier pass replaces the timer
+   * of a pause end, and a hold can stop it before it reaches that project: after it, every pause
+   * that did not end yet asks for its pass again.
    */
   private wake(delay: number) {
     const at = Date.now() + delay;
@@ -590,7 +592,9 @@ export class Pipeline {
     this.waking = unref(
       setTimeout(() => {
         this.waking = undefined;
-        this.flush().catch(() => {});
+        this.flush()
+          .catch(() => {})
+          .then(() => this.projects.forEach((project) => this.wakeAfter(project)));
       }, delay),
     );
   }
