@@ -8,6 +8,7 @@ import {
   UpdateSubscription,
   UpdateTrackSettings,
 } from '@livekit/protocol';
+import type { RoomOptions } from '../../options';
 import { TrackInvalidError } from '../errors';
 import { TrackEvent } from '../events';
 import type { LoggerOptions } from '../types';
@@ -43,6 +44,9 @@ export default class RemoteTrackPublication extends TrackPublication {
 
   // last protection requested through setFecProtection, undefined if never requested
   protected requestedFecProtection?: FecProtection;
+
+  // false when the room disables FlexFEC, which makes setFecProtection a no-op
+  protected flexFecEnabled = true;
 
   constructor(
     kind: Track.Kind,
@@ -223,18 +227,27 @@ export default class RemoteTrackPublication extends TrackPublication {
   /**
    * Requests FlexFEC repair packets from the server for this video track.
    *
-   * The server only sends repair packets when downstream FlexFEC is enabled on the server and
-   * `flexfec-03` was negotiated for the subscription; otherwise the request has no effect.
-   * Receiving FlexFEC needs no client option.
+   * With {@link RoomOptions.flexFec} enabled, the default, every subscribed video track requests
+   * `{ mode: 'adaptive' }` until this changes it; when disabled, `flexfec-03` is not negotiated
+   * and this logs a warning and does nothing. The server only sends repair packets when downstream
+   * FlexFEC is enabled on the server and `flexfec-03` was negotiated for the subscription;
+   * otherwise the request has no effect.
    *
-   * The protection can be set before the track is subscribed, is kept across resubscriptions, and
-   * changes without renegotiation. `{ mode: 'disabled' }`, the default, stops the repair packets.
+   * The protection can be set before the track is subscribed, is kept across resubscriptions and
+   * full reconnects, and changes without renegotiation. `{ mode: 'disabled' }` stops the repair
+   * packets.
    *
    * @throws {@link TrackInvalidError} if this is not a video track.
    */
   setFecProtection(protection: FecProtection) {
     if (this.kind !== Track.Kind.Video) {
       throw new TrackInvalidError('FEC protection is only supported for video tracks');
+    }
+    if (!this.flexFecEnabled) {
+      this.log.warn('ignoring FEC protection, FlexFEC is disabled for this room', {
+        ...this.logContext,
+      });
+      return;
     }
     if (
       this.requestedFecProtection !== undefined &&
@@ -250,11 +263,27 @@ export default class RemoteTrackPublication extends TrackPublication {
   }
 
   /**
-   * The FlexFEC protection last requested with `setFecProtection()`, `{ mode: 'disabled' }` when
-   * none was requested.
+   * The FlexFEC protection last requested, by `setFecProtection()` or by the room's adaptive
+   * default, `{ mode: 'disabled' }` when none was requested.
    */
   get fecProtection(): FecProtection {
     return this.requestedFecProtection ? { ...this.requestedFecProtection } : { mode: 'disabled' };
+  }
+
+  /**
+   * The protection last requested, undefined if none was.
+   * @internal
+   */
+  getRequestedFecProtection(): FecProtection | undefined {
+    return this.requestedFecProtection ? { ...this.requestedFecProtection } : undefined;
+  }
+
+  /**
+   * Called by the room with {@link RoomOptions.flexFec}, before the publication is announced.
+   * @internal
+   */
+  setFlexFecEnabled(enabled: boolean) {
+    this.flexFecEnabled = enabled;
   }
 
   /** @internal */

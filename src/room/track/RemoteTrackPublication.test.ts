@@ -131,6 +131,32 @@ describe('RemoteTrackPublication FEC protection', () => {
     expect(pub.fecProtection).toEqual(protection);
   });
 
+  it('sends every switch in order, so the latest one is in effect', () => {
+    pub.setTrack(videoTrack());
+
+    pub.setFecProtection({ mode: 'adaptive' });
+    pub.setFecProtection({ mode: 'fixed', level: 'low' });
+    pub.setFecProtection({ mode: 'disabled' });
+
+    expect(sent.map((s) => s.fec?.mode)).toEqual([
+      FECProtectionMode.FEC_MODE_ADAPTIVE,
+      FECProtectionMode.FEC_MODE_FIXED,
+      FECProtectionMode.FEC_MODE_DISABLED,
+    ]);
+  });
+
+  it('ignores protection when the room disables FlexFEC', () => {
+    pub.setFlexFecEnabled(false);
+    pub.setTrack(videoTrack());
+    sent = [];
+
+    pub.setFecProtection({ mode: 'fixed', level: 'high' });
+
+    expect(sent).toHaveLength(0);
+    expect(pub.getRequestedFecProtection()).toBeUndefined();
+    expect(pub.fecProtection).toEqual({ mode: 'disabled' });
+  });
+
   it('throws for audio tracks', () => {
     const audioPub = new RemoteTrackPublication(
       Track.Kind.Audio,

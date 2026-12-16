@@ -87,7 +87,7 @@ import RemoteTrackPublication from './track/RemoteTrackPublication';
 import { Track } from './track/Track';
 import type { TrackPublication } from './track/TrackPublication';
 import type { TrackProcessor } from './track/processor/types';
-import type { AdaptiveStreamSettings } from './track/types';
+import type { AdaptiveStreamSettings, FecProtection } from './track/types';
 import {
   getLogContextFromTrack,
   getNewAudioContext,
@@ -263,6 +263,13 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
    * starts from it, so the region it connects to reports every change since the outage
    */
   private roomInfoBeforeRestart?: RoomModel;
+
+  /**
+   * FEC protection requested for remote video tracks before a full reconnect, keyed by track SID.
+   * The server forgets subscription settings with the old session, so each entry is restored when
+   * the same track is published again.
+   */
+  private fecProtectionsToRestore = new Map<Track.SID, FecProtection>();
 
   private isResuming: boolean = false;
 
@@ -1854,6 +1861,17 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.roomInfo = this.roomInfoBeforeRestart;
     this.bufferedEvents = [];
 
+    // remember requested FEC protection, so it can be restored on the new session. Entries of an
+    // earlier attempt are kept: a retried restart finds no participants left to read them from
+    for (const p of this.remoteParticipants.values()) {
+      for (const pub of p.trackPublications.values()) {
+        const protection = pub.getRequestedFecProtection();
+        if (protection) {
+          this.fecProtectionsToRestore.set(pub.trackSid, protection);
+        }
+      }
+    }
+
     // also unwind existing participants & existing subscriptions
     for (const p of this.remoteParticipants.values()) {
       this.handleParticipantDisconnected(p.identity, p);
@@ -1988,6 +2006,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
       this.remoteParticipants.clear();
       this.sidToIdentity.clear();
+      this.fecProtectionsToRestore.clear();
       this.activeSpeakers = [];
       this.releaseDummyAudioElement?.();
       this.releaseAcquiredEmptyAudioTracks();
@@ -2541,6 +2560,25 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
   }
 
+  /**
+   * Requests FEC protection for a newly published remote video track before the app sees it: the
+   * protection requested before a full reconnect, else adaptive. Without a track yet, it is sent
+   * once the subscription has one.
+   */
+  private applyFecDefaults(publication: RemoteTrackPublication) {
+    const restored = this.fecProtectionsToRestore.get(publication.trackSid);
+    this.fecProtectionsToRestore.delete(publication.trackSid);
+    publication.setFlexFecEnabled(this.options.flexFec);
+    if (
+      !this.options.flexFec ||
+      publication.kind !== Track.Kind.Video ||
+      publication.getRequestedFecProtection() !== undefined
+    ) {
+      return;
+    }
+    publication.setFecProtection(restored ?? { mode: 'adaptive' });
+  }
+
   private createParticipant(identity: string, info?: ParticipantInfo): RemoteParticipant {
     let participant: RemoteParticipant;
     if (info) {
@@ -2602,6 +2640,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     // and remote participant joined the room
     participant
       .on(ParticipantEvent.TrackPublished, (trackPublication: RemoteTrackPublication) => {
+        this.applyFecDefaults(trackPublication);
         this.emitWhenConnected(RoomEvent.TrackPublished, trackPublication, participant);
       })
       .on(

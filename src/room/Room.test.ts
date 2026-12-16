@@ -652,6 +652,110 @@ describe('full reconnect', () => {
   });
 });
 
+describe('FlexFEC room switch', () => {
+  const videoSid = 'TR_video';
+  const audioSid = 'TR_audio';
+
+  function publish(room: Room, trackSids: string[] = [videoSid, audioSid]) {
+    room.engine.emit(EngineEvent.ParticipantUpdate, [
+      new ParticipantInfo({
+        sid: 'PA_remote',
+        identity: 'remote',
+        state: ParticipantInfo_State.ACTIVE,
+        tracks: trackSids.map(
+          (sid) =>
+            new TrackInfo({
+              sid,
+              type: sid === audioSid ? TrackType.AUDIO : TrackType.VIDEO,
+            }),
+        ),
+      }),
+    ]);
+  }
+
+  function publication(room: Room, trackSid: string) {
+    return room.getParticipantByIdentity('remote')?.getTrackPublicationBySid(trackSid);
+  }
+
+  function connectedRoom(options?: ConstructorParameters<typeof Room>[0]) {
+    const room = new Room(options);
+    room.state = ConnectionState.Connected;
+    return room;
+  }
+
+  it('is enabled by default', () => {
+    expect(roomOptionDefaults.flexFec).toBe(true);
+  });
+
+  it('requests adaptive protection for subscribed video by default', () => {
+    const room = connectedRoom();
+    const published = vi.fn((pub: RemoteTrackPublication) => pub.fecProtection);
+    room.on(RoomEvent.TrackPublished, published);
+
+    publish(room);
+
+    expect(publication(room, videoSid)?.fecProtection).toEqual({ mode: 'adaptive' });
+    expect(publication(room, audioSid)?.getRequestedFecProtection()).toBeUndefined();
+    // set before the app is told about the publication
+    expect(published).toHaveReturnedWith({ mode: 'adaptive' });
+  });
+
+  it('lets each track switch protection', () => {
+    const room = connectedRoom();
+    publish(room, [videoSid, 'TR_video2']);
+
+    publication(room, videoSid)?.setFecProtection({ mode: 'fixed', level: 'high' });
+    publication(room, 'TR_video2')?.setFecProtection({ mode: 'disabled' });
+
+    expect(publication(room, videoSid)?.fecProtection).toEqual({ mode: 'fixed', level: 'high' });
+    expect(publication(room, 'TR_video2')?.fecProtection).toEqual({ mode: 'disabled' });
+  });
+
+  it('requests nothing and ignores per-track protection when disabled', () => {
+    const room = connectedRoom({ flexFec: false });
+    publish(room);
+    const pub = publication(room, videoSid)!;
+
+    pub.setFecProtection({ mode: 'fixed', level: 'high' });
+
+    expect(pub.getRequestedFecProtection()).toBeUndefined();
+    expect(pub.fecProtection).toEqual({ mode: 'disabled' });
+  });
+
+  it('restores requested protection after a full reconnect', () => {
+    const room = connectedRoom();
+    publish(room);
+    publication(room, videoSid)?.setFecProtection({ mode: 'minimum', level: 'medium' });
+
+    room.engine.emit(EngineEvent.Restarting);
+    expect(room.getParticipantByIdentity('remote')).toBeUndefined();
+    // a failed attempt restarts again with no participants left to read the protection from
+    room.engine.emit(EngineEvent.Restarting);
+    publish(room, [videoSid, 'TR_video2']);
+
+    expect(publication(room, videoSid)?.fecProtection).toEqual({
+      mode: 'minimum',
+      level: 'medium',
+    });
+    expect(publication(room, 'TR_video2')?.fecProtection).toEqual({ mode: 'adaptive' });
+  });
+
+  it('restores a protection only once', () => {
+    const room = connectedRoom();
+    publish(room);
+    publication(room, videoSid)?.setFecProtection({ mode: 'disabled' });
+    room.engine.emit(EngineEvent.Restarting);
+    publish(room);
+    expect(publication(room, videoSid)?.fecProtection).toEqual({ mode: 'disabled' });
+
+    // the track is unpublished and published again under the same SID on the same session
+    publish(room, [audioSid]);
+    publish(room);
+
+    expect(publication(room, videoSid)?.fecProtection).toEqual({ mode: 'adaptive' });
+  });
+});
+
 describe('audio context ownership', () => {
   class StubAudioContext {
     state: AudioContextState = 'running';

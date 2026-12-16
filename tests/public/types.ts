@@ -19,6 +19,7 @@ import {
 const options: RoomOptions = {
   adaptiveStream: true,
   dynacast: true,
+  flexFec: false,
   videoCaptureDefaults: { resolution: VideoPresets.h720.resolution },
 };
 const room = new Room(options);

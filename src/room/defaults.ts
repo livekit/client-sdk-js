@@ -31,6 +31,7 @@ export const roomOptionDefaults: InternalRoomOptions = {
   webAudioMix: false,
   singlePeerConnection: true,
   regionRefresh: 'background',
+  flexFec: true,
 } as const;
 
 export const roomConnectOptionDefaults: InternalRoomConnectOptions = {

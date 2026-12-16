@@ -43,8 +43,9 @@ export type FecProtectionLevel = 'low' | 'medium' | 'high';
  * FlexFEC protection for a subscribed video track, see
  * {@link RemoteTrackPublication.setFecProtection}.
  *
- * - `disabled`: no repair packets. This is the default.
- * - `adaptive`: repair packets follow the observed packet loss.
+ * - `disabled`: no repair packets.
+ * - `adaptive`: repair packets follow the observed packet loss. Rooms with FlexFEC enabled, the
+ *   default, request this for every subscribed video track.
  * - `fixed`: a constant amount of repair packets at `level`, regardless of packet loss.
  * - `minimum`: repair packets rise with packet loss but never drop below `level`.
  */
