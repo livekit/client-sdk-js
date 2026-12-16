@@ -1192,6 +1192,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     try {
       this.pcManager?.updateConfiguration(config);
     } catch (error) {
+      if (error instanceof UnexpectedConnectionState) {
+        throw error;
+      }
       const detail = error instanceof Error ? `: ${error.message}` : '';
       throw ConnectionError.localConfiguration(
         `could not apply the RTC configuration${detail}`,

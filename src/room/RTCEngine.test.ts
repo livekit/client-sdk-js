@@ -1780,13 +1780,13 @@ describe('a peer connection configuration the browser rejects', () => {
     'InvalidModificationError',
   );
 
-  function primeEngine() {
+  function primeEngine(error: Error = rejection) {
     const engine = new RTCEngine(roomOptionDefaults);
     const pcManager = {
       publisher: { createInitialOffer: vi.fn().mockResolvedValue(undefined) },
       getIceSessions: vi.fn().mockResolvedValue({}),
       updateConfiguration: vi.fn(() => {
-        throw rejection;
+        throw error;
       }),
     };
     const internals = engine as unknown as {
@@ -1829,6 +1829,32 @@ describe('a peer connection configuration the browser rejects', () => {
       reason: ConnectionErrorReason.LocalConfiguration,
       cause: rejection,
     });
+  });
+
+  it('lets a closed peer connection error out of the join unwrapped', async () => {
+    const closed = new UnexpectedConnectionState('PC closed, cannot configure');
+    const { engine } = primeEngine(closed);
+    vi.spyOn(engine.client, 'join').mockResolvedValue(
+      new JoinResponse({ participant: { sid: 'PA_local' } }),
+    );
+
+    const joining = engine.join('wss://test.livekit.io', 'token', {
+      autoSubscribe: true,
+      maxRetries: 3,
+      websocketTimeout: 15_000,
+    });
+
+    await expect(joining).rejects.toBe(closed);
+  });
+
+  it('lets a closed peer connection error out of a resume unwrapped', async () => {
+    const closed = new UnexpectedConnectionState('PC closed, cannot configure');
+    const { engine, internals } = primeEngine(closed);
+    internals.url = 'wss://test.livekit.io';
+    internals.token = 'token';
+    vi.spyOn(engine.client, 'reconnect').mockResolvedValue(new ReconnectResponse());
+
+    await expect(internals.resumeConnection(new AbortController().signal)).rejects.toBe(closed);
   });
 });
 
