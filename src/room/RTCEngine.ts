@@ -127,6 +127,13 @@ const leaveReconnect = 'leave-reconnect';
 const connectionQualityLostTimeout = 10 * 1000;
 const reliabeReceiveStateTTL = 30_000;
 
+/**
+ * How long a resume waits for the answer to the offer it carried before restarting ICE over the
+ * signal channel instead. One answer round trip on a connection that has just completed its
+ * resume handshake, generous enough for a mobile RTT.
+ */
+const resumeOfferAnswerTimeout = 3_000;
+
 const initialMediaSectionsAudio = 3;
 const initialMediaSectionsVideo = 3;
 
@@ -674,19 +681,28 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    * offer, or when no answer arrives within the peer connection timeout. @internal
    */
   async initialOfferAnswered(): Promise<boolean> {
-    const publisher = this.pcManager?.publisher;
     const initialOfferId = this.initialOfferId;
-    if (!publisher || initialOfferId === undefined) return false;
-    if (publisher.latestAcknowledgedOfferId >= initialOfferId) return true;
+    if (initialOfferId === undefined) return false;
+    return this.offerAnswered(initialOfferId, this.peerConnectionTimeout);
+  }
+
+  /**
+   * Resolves true once an answer to `offerId` (or to a newer offer) has been applied on the
+   * publisher, false if none arrives within `timeout`.
+   */
+  private async offerAnswered(offerId: number, timeout: number): Promise<boolean> {
+    const publisher = this.pcManager?.publisher;
+    if (!publisher) return false;
+    if (publisher.latestAcknowledgedOfferId >= offerId) return true;
     return new Promise<boolean>((resolve) => {
-      const timeout = setTimeout(() => done(false), this.peerConnectionTimeout);
+      const timer = setTimeout(() => done(false), timeout);
       const done = (result: boolean) => {
-        clearTimeout(timeout);
+        clearTimeout(timer);
         publisher.off(PCEvents.OfferAnswered, onAnswered);
         resolve(result);
       };
-      const onAnswered = (offerId: number) => {
-        if (offerId >= initialOfferId) done(true);
+      const onAnswered = (answeredOfferId: number) => {
+        if (answeredOfferId >= offerId) done(true);
       };
       publisher.on(PCEvents.OfferAnswered, onAnswered);
     });
@@ -1941,11 +1957,30 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.log.info('resume cancelled after the ICE session snapshot');
       return;
     }
+    // Carry the ICE restart offer in the resume request itself. Sent in a second round trip on a
+    // freshly opened signal socket, the offer is lost whenever that socket dies before the offer
+    // is written -- the client then pings with an ICE ufrag the server never learned about, and
+    // the server rejects every one of them until the resume times out.
+    const restartOffer = this.client.canSendOfferWithJoinRequest
+      ? await this.pcManager.createPublisherIceRestartOffer()
+      : undefined;
+
     let res: ReconnectResponse | undefined;
     try {
       this.setupSignalClientCallbacks();
-      res = await this.client.reconnect(this.url, this.token, this.participantSid, reason);
+      res = await this.client.reconnect(
+        this.url,
+        this.token,
+        this.participantSid,
+        reason,
+        restartOffer
+          ? toProtoSessionDescription(restartOffer.offer, restartOffer.offerId)
+          : undefined,
+      );
     } catch (error) {
+      // the offer went down with the resume request; leaving it pending would defer every later
+      // renegotiation on this publisher while waiting for an answer that cannot arrive
+      this.pcManager.discardPendingPublisherOffer();
       let message = '';
       if (error instanceof Error) {
         message = error.message;
@@ -1976,7 +2011,18 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       throw new Error('simulated failure');
     }
 
-    await this.pcManager.triggerIceRestart();
+    if (restartOffer) {
+      // A server that ignored the offer in the resume request, or an answer lost on the way back,
+      // leaves the restart undelivered. Noticing costs one answer round trip, where waiting for
+      // the transports to come up costs the whole peer connection timeout.
+      if (!(await this.offerAnswered(restartOffer.offerId, resumeOfferAnswerTimeout))) {
+        this.log.warn('no answer to the offer carried in the resume request, restarting ICE');
+        this.pcManager.discardPendingPublisherOffer();
+        await this.pcManager.triggerIceRestart();
+      }
+    } else {
+      await this.pcManager.triggerIceRestart();
+    }
 
     await this.waitForPCReconnected(sessionsBeforeRestart);
 
