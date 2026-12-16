@@ -626,10 +626,18 @@ export class Pipeline {
     // One pass at a time; a flush asked for during a pass runs right after it, never skipped.
     while (this.flushing) await this.flushing;
     if (this.disabled) return;
-    this.flushing = this.pass(force).finally(() => {
-      this.flushing = undefined;
+    // Marked before the pass runs: a forced pass reaches `fetch` without yielding, and a flush
+    // asked for from inside that call must wait, not start a second pass.
+    let done = () => {};
+    this.flushing = new Promise<void>((resolve) => {
+      done = resolve;
     });
-    await this.flushing;
+    try {
+      await this.pass(force);
+    } finally {
+      this.flushing = undefined;
+      done();
+    }
   }
 
   private async pass(force?: boolean): Promise<void> {
@@ -719,7 +727,7 @@ export class Pipeline {
         this.endpoint !== undefined
           ? `${this.endpoint.replace(/\/$/, '')}/v1/${meta.kind}`
           : ingestUrl(meta.host, meta.kind);
-      const answer = await this.send(url, encoded, token);
+      const answer = await this.send(url, encoded, token, force);
       // An answer that lands after the opt-out is dropped: the purge already ran.
       if (this.disabled) break;
       // The answer is applied to the host's entry of now: the one from before the request can be
@@ -800,13 +808,14 @@ export class Pipeline {
     url: string,
     encoded: Uint8Array,
     token: string | undefined,
+    urgent?: boolean,
   ): Promise<Answer & { bytes: number }> {
     if (encoded.byteLength > MAX_BATCH_BYTES) return { kind: 'oversized', bytes: 0 }; // halved like a 413, before any request
     const controller = new AbortController();
     this.inFlight = controller;
     const timeout = unref(setTimeout(() => controller.abort('timeout'), EXPORT_TIMEOUT_MS));
     try {
-      const raw = await post(url, encoded, token, controller.signal);
+      const raw = await post(url, encoded, token, controller.signal, urgent);
       let rejected = 0;
       try {
         if (raw.status < 300) rejected = rejectedRecords(raw.body);

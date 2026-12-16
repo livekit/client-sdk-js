@@ -3531,3 +3531,16 @@ describe('pipeline', () => {
     expect(pipeline.stats()).toMatchObject({ cached: 0, queued: 0 });
   });
 });
+
+test('a forced flush starts its request before it yields, uncompressed: a page hide gets no later turn', async () => {
+  const pipeline = new Pipeline();
+  connectedScope(pipeline).emit('custom.last');
+  const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(''));
+  vi.stubGlobal('fetch', fetchMock);
+  const pass = pipeline.flush(true);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>;
+  expect(headers['Content-Encoding']).toBeUndefined();
+  await pass;
+  offline();
+});

@@ -128,8 +128,11 @@ export async function post(
   encoded: Uint8Array,
   token: string | undefined,
   signal: AbortSignal,
+  urgent?: boolean,
 ): Promise<{ status: number; retryAfter: string | null; body: Uint8Array; sent: number }> {
-  const { body, encoding } = await compress(encoded);
+  // `urgent` (page hide, background): the request must exist before this call yields, because
+  // `keepalive` protects only a request that started. Compression is asynchronous, so it is skipped.
+  const { body, encoding } = urgent ? { body: encoded } : await compress(encoded);
   const headers: Record<string, string> = {
     'Content-Type': 'application/x-protobuf',
     Priority: 'u=7',
