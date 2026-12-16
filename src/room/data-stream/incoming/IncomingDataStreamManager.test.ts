@@ -2275,6 +2275,45 @@ describe('IncomingDataStreamManager', () => {
       await expect(appReaders[0].readAll()).resolves.toBe('The chunk costs a word.');
     });
 
+    it.each([
+      [
+        'a JSON transcript',
+        [
+          '{"text":"Hello","start_time":0}\n{"text":"wor',
+          'ld","start_time":1.5}\n',
+          '{"text":"again"}\n',
+        ],
+        1,
+      ],
+      ['a transcript that lost its first chunk', ['The ', 'lost ', 'chunk.'], 0],
+    ])('should still error on a gap in %s', async (_case, chunks, lostIndex) => {
+      const manager = new IncomingDataStreamManager();
+      manager.setConnected(true);
+      const readerPromise = new Promise<TextStreamReader>((resolve) => {
+        manager.registerTextStreamHandler(TRANSCRIPTION_TOPIC, (reader) => resolve(reader));
+      });
+
+      const streamId = crypto.randomUUID();
+      manager.handleDataStreamPacket(
+        headerPacket(streamId, 'textHeader', {
+          topic: TRANSCRIPTION_TOPIC,
+          compression: DataStream_CompressionType.NONE,
+        }),
+        Encryption_Type.NONE,
+      );
+      for (const [index, chunk] of chunks.entries()) {
+        if (index === lostIndex) continue;
+        manager.handleDataStreamPacket(
+          chunkPacket(streamId, index, new TextEncoder().encode(chunk)),
+          Encryption_Type.NONE,
+        );
+      }
+      manager.handleDataStreamPacket(trailerPacket(streamId), Encryption_Type.NONE);
+
+      const reader = await readerPromise;
+      await expect(reader.readAll()).rejects.toThrow('Missing chunk(s)');
+    });
+
     it('should emit transcriptionStreamArrived alongside an application handler', async () => {
       const manager = new IncomingDataStreamManager();
       manager.setConnected(true);
