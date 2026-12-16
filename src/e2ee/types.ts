@@ -24,7 +24,7 @@ export interface SetKeyMessage extends BaseMessage {
   data: {
     participantIdentity?: string;
     isPublisher: boolean;
-    key: CryptoKey;
+    key: KeyMaterial;
     keyIndex?: number;
     updateCurrentKeyIndex: boolean;
   };
@@ -124,7 +124,10 @@ export interface RatchetMessage extends BaseMessage {
   data: {
     participantIdentity: string;
     keyIndex?: number;
-    ratchetResult: RatchetResult;
+    // The worker posts no `CryptoKey`: WebKit cannot clone one while the device is locked
+    chainKey: ArrayBuffer;
+    /** The algorithm name to import `chainKey` with. */
+    algorithm: string;
   };
 }
 
@@ -262,8 +265,17 @@ export type KeyProviderOptions = {
   keySize: 128 | 256;
 };
 
+/**
+ * Key material with `deriveBits` and `deriveKey` usages: an imported `CryptoKey`, or the raw
+ * material, which the worker imports (a `string` with PBKDF2, an `ArrayBuffer` with HKDF).
+ *
+ * Prefer the raw material. WebKit reads the Keychain to send a `CryptoKey` to the worker, and that
+ * fails while an iPhone or iPad is locked.
+ */
+export type KeyMaterial = CryptoKey | ArrayBuffer | string;
+
 export type KeyInfo = {
-  key: CryptoKey;
+  key: KeyMaterial;
   participantIdentity?: string;
   keyIndex?: number;
 };

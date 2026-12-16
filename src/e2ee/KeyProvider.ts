@@ -3,8 +3,7 @@ import type TypedEventEmitter from 'typed-emitter';
 import log from '../logger';
 import { KEY_PROVIDER_DEFAULTS } from './constants';
 import { type KeyProviderCallbacks, KeyProviderEvent } from './events';
-import type { KeyInfo, KeyProviderOptions, RatchetResult } from './types';
-import { createKeyMaterialFromBuffer, createKeyMaterialFromString } from './utils';
+import type { KeyInfo, KeyMaterial, KeyProviderOptions, RatchetResult } from './types';
 
 /**
  * @experimental
@@ -25,11 +24,13 @@ export class BaseKeyProvider extends (EventEmitter as new () => TypedEventEmitte
 
   /**
    * callback to invoke once a key has been set for a participant
-   * @param key
+   * @param key the raw key material (a `string` for PBKDF2, an `ArrayBuffer` for HKDF) or an
+   * imported `CryptoKey`. Prefer the raw material: WebKit cannot send a `CryptoKey` to the worker
+   * while an iPhone or iPad is locked.
    * @param participantIdentity
    * @param keyIndex
    */
-  protected onSetEncryptionKey(key: CryptoKey, participantIdentity?: string, keyIndex?: number) {
+  protected onSetEncryptionKey(key: KeyMaterial, participantIdentity?: string, keyIndex?: number) {
     const keyInfo: KeyInfo = { key, participantIdentity, keyIndex };
     if (!this.options.sharedKey && !participantIdentity) {
       throw new Error(
@@ -108,10 +109,7 @@ export class ExternalE2EEKeyProvider extends BaseKeyProvider {
    * @param key
    */
   async setKey(key: string | ArrayBuffer) {
-    const derivedKey =
-      typeof key === 'string'
-        ? await createKeyMaterialFromString(key)
-        : await createKeyMaterialFromBuffer(key);
-    this.onSetEncryptionKey(derivedKey);
+    // The worker imports the key. The copy keeps the key when the app clears its buffer.
+    this.onSetEncryptionKey(typeof key === 'string' ? key : key.slice(0));
   }
 }

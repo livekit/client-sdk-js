@@ -17,6 +17,7 @@ import type {
   RatchetResult,
   ScriptTransformOptions,
 } from '../types';
+import { importKeyMaterial } from '../utils';
 import { DataCryptor } from './DataCryptor';
 import { ErrorRateLimiter } from './ErrorRateLimiter';
 import { FrameCryptor, setLocalEncryptionEnabled } from './FrameCryptor';
@@ -182,14 +183,15 @@ onmessage = (ev) => {
         break;
 
       case 'setKey':
+        const key = await importKeyMaterial(data.key);
         if (useSharedKey) {
-          await setSharedKey(data.key, data.keyIndex, data.updateCurrentKeyIndex);
+          await setSharedKey(key, data.keyIndex, data.updateCurrentKeyIndex);
         } else if (data.participantIdentity) {
           workerLogger.info(
             `set participant sender key ${data.participantIdentity} index ${data.keyIndex}`,
           );
           await getParticipantKeyHandler(data.participantIdentity).setKey(
-            data.key,
+            key,
             data.keyIndex,
             data.updateCurrentKeyIndex,
           );
@@ -405,7 +407,8 @@ function emitRatchetedKeys(
     data: {
       participantIdentity,
       keyIndex,
-      ratchetResult,
+      chainKey: ratchetResult.chainKey,
+      algorithm: ratchetResult.cryptoKey.algorithm.name,
     },
   };
   postMessage(msg);

@@ -79,6 +79,42 @@ describe('e2ee worker', () => {
     });
   });
 
+  it('imports raw key material and posts a ratcheted key without a CryptoKey', async () => {
+    post({
+      kind: 'init',
+      data: { keyProviderOptions: { ...KEY_PROVIDER_DEFAULTS, sharedKey: false }, loglevel: 4 },
+    });
+    post({
+      kind: 'setKey',
+      data: {
+        participantIdentity: 'raw-key',
+        isPublisher: true,
+        key: 'passphrase',
+        keyIndex: 0,
+        updateCurrentKeyIndex: true,
+      },
+    });
+    post({
+      kind: 'encryptDataRequest',
+      data: { uuid: 'raw-key-1', payload: new Uint8Array(8), participantIdentity: 'raw-key' },
+    });
+    await vi.waitFor(() =>
+      expect(replies.find((msg) => msg.kind === 'encryptDataResponse')?.data).toMatchObject({
+        uuid: 'raw-key-1',
+      }),
+    );
+
+    post({ kind: 'ratchetRequest', data: { participantIdentity: 'raw-key', keyIndex: 0 } });
+    await vi.waitFor(() =>
+      expect(replies.find((msg) => msg.kind === 'ratchetKey')?.data).toEqual({
+        participantIdentity: 'raw-key',
+        keyIndex: 0,
+        chainKey: expect.any(ArrayBuffer),
+        algorithm: 'PBKDF2',
+      }),
+    );
+  });
+
   it('keeps sender and receiver cryptors with the same track id apart', async () => {
     // Set up the worker with encryption enabled and a key for the local participant
     post({

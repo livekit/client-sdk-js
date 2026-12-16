@@ -7,9 +7,9 @@ import { Track } from '../room/track/Track';
 import type { VideoCodec } from '../room/track/options';
 import { subscribeToEvents } from '../utils/subscribeToEvents';
 import { E2EEManager } from './E2eeManager';
-import { BaseKeyProvider } from './KeyProvider';
-import { type E2EEManagerCallbacks, EncryptionEvent } from './events';
-import type { KeyProviderOptions } from './types';
+import { BaseKeyProvider, ExternalE2EEKeyProvider } from './KeyProvider';
+import { type E2EEManagerCallbacks, EncryptionEvent, KeyProviderEvent } from './events';
+import type { KeyProviderOptions, RatchetResult } from './types';
 import { createKeyMaterialFromString } from './utils';
 
 /**
@@ -495,6 +495,75 @@ describe('E2EEManager key posting', () => {
 
     room.emit(RoomEvent.SignalConnected);
     expect(takePostedKeys(worker)).toEqual([[0, false]]);
+    manager.dispose();
+  });
+
+  it('posts the raw key material of ExternalE2EEKeyProvider', async () => {
+    installE2EEShims();
+    const worker = new FakeWorker();
+    const keyProvider = new ExternalE2EEKeyProvider();
+    const manager = new E2EEManager({ keyProvider, worker: worker as unknown as Worker }, false);
+    manager.setup(new Room());
+
+    await keyProvider.setKey('passphrase');
+
+    const postedKeys = worker.postMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m: any) => m?.kind === 'setKey')
+      .map((m: any) => m.data.key);
+    expect(postedKeys).toEqual(['passphrase']);
+    manager.dispose();
+  });
+
+  it('posts a CryptoKey again once the page is visible after a DataCloneError', async () => {
+    const { room, worker, keyProvider, manager } = makeKeyManager({ sharedKey: true });
+    manager.setup(room);
+    takePostedKeys(worker);
+
+    // WebKit cannot clone a CryptoKey while the device is locked
+    const visibilityState = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    worker.postMessage.mockImplementationOnce(() => {
+      throw new DOMException('The object can not be cloned.', 'DataCloneError');
+    });
+    await keyProvider.setKey('first', 0);
+    // the failed attempt
+    expect(takePostedKeys(worker)).toEqual([[0, true]]);
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(takePostedKeys(worker)).toEqual([]);
+
+    visibilityState.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(takePostedKeys(worker)).toEqual([[0, true]]);
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(takePostedKeys(worker)).toEqual([]);
+    visibilityState.mockRestore();
+    manager.dispose();
+  });
+
+  it('emits KeyRatcheted with a key imported from the chain key that the worker posts', async () => {
+    const { room, worker, keyProvider, manager } = makeKeyManager({ sharedKey: false });
+    manager.setup(room);
+    const ratcheted = new Promise<[RatchetResult, string | undefined, number | undefined]>(
+      (resolve) => keyProvider.on(KeyProviderEvent.KeyRatcheted, (...args) => resolve(args)),
+    );
+
+    const chainKey = crypto.getRandomValues(new Uint8Array(32)).buffer;
+    worker.onmessage?.(
+      new MessageEvent('message', {
+        data: {
+          kind: 'ratchetKey',
+          data: { participantIdentity: 'alice', keyIndex: 1, chainKey, algorithm: 'HKDF' },
+        },
+      }),
+    );
+
+    const [ratchetResult, participantIdentity, keyIndex] = await ratcheted;
+    expect(ratchetResult.chainKey).toBe(chainKey);
+    expect(ratchetResult.cryptoKey.algorithm.name).toBe('HKDF');
+    expect([...ratchetResult.cryptoKey.usages].sort()).toEqual(['deriveBits', 'deriveKey']);
+    expect([participantIdentity, keyIndex]).toEqual(['alice', 1]);
     manager.dispose();
   });
 });

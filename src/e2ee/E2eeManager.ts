@@ -22,6 +22,7 @@ import {
   isSafariBased,
   isScriptTransformSupportedForWorker,
   isVideoTrack,
+  isWeb,
   randomUUID,
 } from '../room/utils';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
@@ -49,7 +50,7 @@ import type {
   SifTrailerMessage,
   UpdateCodecMessage,
 } from './types';
-import { isE2EESupported } from './utils';
+import { importKey, isE2EESupported } from './utils';
 
 export interface BaseE2EEManager {
   /** @internal */
@@ -252,6 +253,9 @@ export class E2EEManager
       this.worker.onmessage = null;
       this.worker.onerror = null;
     }
+    if (isWeb()) {
+      document.removeEventListener('visibilitychange', this.retryKeysWhenVisible);
+    }
     this.removeAllListeners();
   }
 
@@ -343,12 +347,18 @@ export class E2EEManager
         }
         break;
       case 'ratchetKey':
-        this.keyProvider.emit(
-          KeyProviderEvent.KeyRatcheted,
-          data.ratchetResult,
-          data.participantIdentity,
-          data.keyIndex,
-        );
+        importKey(data.chainKey, data.algorithm, 'derive')
+          .then((cryptoKey) => {
+            this.keyProvider.emit(
+              KeyProviderEvent.KeyRatcheted,
+              { chainKey: data.chainKey, cryptoKey },
+              data.participantIdentity,
+              data.keyIndex,
+            );
+          })
+          .catch((error) => {
+            this.log.error('could not import the ratcheted key', { error });
+          });
         break;
 
       case 'decryptDataResponse':
@@ -505,13 +515,7 @@ export class E2EEManager
         if (!this.room) {
           throw new TypeError(`expected room to be present on signal connect`);
         }
-        const latestKeyIndex = keyProvider.getLatestManuallySetKeyIndex();
-        keyProvider
-          .getKeys()
-          .filter((keyInfo) => !this.keysPostedToWorker.has(keyInfo))
-          .forEach((keyInfo) => {
-            this.postKey(keyInfo, latestKeyIndex === (keyInfo.keyIndex ?? 0));
-          });
+        this.postPendingKeys();
         this.setLocalParticipantCryptorEnabled(this.room.localParticipant.isE2EEEnabled);
       });
 
@@ -627,9 +631,43 @@ export class E2EEManager
         updateCurrentKeyIndex,
       },
     };
-    this.worker.postMessage(msg);
+    try {
+      this.worker.postMessage(msg);
+    } catch (error) {
+      if ((error as Error | undefined)?.name !== 'DataCloneError') {
+        throw error;
+      }
+      // WebKit reads the Keychain to clone a `CryptoKey`, which fails while the device is locked.
+      // Raw key material does not have this limit.
+      this.log.warn('could not post the key to the worker, will retry when the page is visible', {
+        error,
+        participantIdentity,
+        keyIndex,
+      });
+      document.addEventListener('visibilitychange', this.retryKeysWhenVisible);
+      return;
+    }
     this.keysPostedToWorker.add(keyInfo);
   }
+
+  private postPendingKeys() {
+    const latestKeyIndex = this.keyProvider.getLatestManuallySetKeyIndex();
+    this.keyProvider
+      .getKeys()
+      .filter((keyInfo) => !this.keysPostedToWorker.has(keyInfo))
+      .forEach((keyInfo) => {
+        this.postKey(keyInfo, latestKeyIndex === (keyInfo.keyIndex ?? 0));
+      });
+  }
+
+  private retryKeysWhenVisible = () => {
+    if (document.visibilityState !== 'visible') {
+      return;
+    }
+    // postKey adds the listener again when a key still cannot be posted
+    document.removeEventListener('visibilitychange', this.retryKeysWhenVisible);
+    this.postPendingKeys();
+  };
 
   private postEnable(enabled: boolean, participantIdentity: string, local = false) {
     if (this.worker) {

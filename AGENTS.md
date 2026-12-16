@@ -249,6 +249,9 @@ Managers (e.g. `RpcClientManager`, `RpcServerManager`, `OutgoingDataTrackManager
   `resolve`/`reject` callbacks and a `.promise` property.
 - Error classes use a `Reasoned` pattern: `DataTrackSubscribeError<Reason>` with a `reason` enum
   and static factory methods (`.timeout()`, `.cancelled()`, `.disconnected()`).
+- Never post a `CryptoKey` between the page and the E2EE worker when raw bytes exist. WebKit wraps
+  every cloned `CryptoKey` with a Keychain key, so `postMessage` throws `DataCloneError` while an
+  iPhone or iPad is locked. Post the raw material (`KeyMaterial`) and import on the other side.
 - Browser version checks are helpers named for the behavior (`supportsPauseUpstream()`), not inline
   compares. WebKit thresholds go through `compareWebKitVersion()` in `src/room/utils.ts`. It returns
   `undefined` when the user agent cannot tell: in-app web views send no `Version/` token, iPadOS
