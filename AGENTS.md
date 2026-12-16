@@ -253,6 +253,11 @@ Managers (e.g. `RpcClientManager`, `RpcServerManager`, `OutgoingDataTrackManager
 - Pass the type up through internal callers with the same return type. Stop it at the last
   internal layer with a catch that rethrows the caught error (see `RTCEngine.sendDataPacket` and
   `LocalDataTrack.publish`). A caught error is `unknown`, so the check accepts the rethrow.
+- A `Throws` type names every error of the method, browser errors too. To declare the errors of
+  a browser method, add an overload with a `Throws` return type to
+  `src/type-polyfills/native-throws.d.ts`. The check then reports each caller of that method.
+  The check does not look inside a `try` that has only a `finally` block. Read those blocks
+  yourself.
 - `Future<T, E>` is a local utility similar to a deferred promise — it exposes
   `resolve`/`reject` callbacks and a `.promise` property.
 - Error classes use a `Reasoned` pattern: `DataTrackSubscribeError<Reason>` with a `reason` enum
