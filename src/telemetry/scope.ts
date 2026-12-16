@@ -846,14 +846,14 @@ export class TelemetryScope {
   private armWindows() {
     clearTimeout(this.windowTimer);
     this.windowTimer = undefined;
-    let due = Number.POSITIVE_INFINITY;
+    let due = Infinity;
     for (const { window } of this.windows.values()) {
       due = Math.min(due, window.started + this.pipeline.statsWindowMs);
     }
     for (const known of this.layers.values()) {
       for (const { at } of known.values()) due = Math.min(due, at + LAYER_IDLE_MS);
     }
-    if (due === Number.POSITIVE_INFINITY) return;
+    if (due === Infinity) return;
     const wait = Math.max(0, due - Date.now());
     this.windowTimer = unref(
       setTimeout(

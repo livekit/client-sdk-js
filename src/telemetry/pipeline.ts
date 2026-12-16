@@ -513,7 +513,7 @@ export class Pipeline {
   }
 
   private refuse(token: string) {
-    this.refusedTokens.set(token, readToken(token).expiresAt ?? Number.POSITIVE_INFINITY);
+    this.refusedTokens.set(token, readToken(token).expiresAt ?? Infinity);
   }
 
   /** A soft hold from a span that owns the uplink (`lk.connect`, `lk.reconnect`). */
@@ -640,7 +640,7 @@ export class Pipeline {
     this.stalled = false;
     if (force) this.reportDue = true;
     this.persist(force);
-    let budget = force || !this.inCall() ? Number.POSITIVE_INFINITY : this.allowance;
+    let budget = force || !this.inCall() ? Infinity : this.allowance;
     let pending: string[];
     try {
       pending = this.storage.pending();

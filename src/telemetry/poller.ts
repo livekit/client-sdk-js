@@ -20,7 +20,7 @@ export interface PeerStatsSource {
 export class StatsPoller {
   private timer?: ReturnType<typeof setTimeout>;
 
-  private deadline = Number.POSITIVE_INFINITY;
+  private deadline = Infinity;
 
   private reading = false;
 
@@ -52,7 +52,7 @@ export class StatsPoller {
     this.running = false;
     clearTimeout(this.timer);
     this.timer = undefined;
-    this.deadline = Number.POSITIVE_INFINITY;
+    this.deadline = Infinity;
     this.endRead?.(); // a read in flight is given up now: no timer of it stays
   }
 
@@ -69,7 +69,7 @@ export class StatsPoller {
 
   private async poll() {
     this.timer = undefined;
-    this.deadline = Number.POSITIVE_INFINITY;
+    this.deadline = Infinity;
     if (!this.running || this.pipeline.disabled) return;
     this.reading = true;
     // One poll belongs to one connection: its peers, its generation. The gate runs before every
