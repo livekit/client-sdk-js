@@ -51,6 +51,7 @@ function getPipeline(): Pipeline {
 }
 let host: TelemetryHost = {};
 let installed = false;
+let started = false;
 let stopDevice: (() => void) | undefined;
 
 const MAX_LOG_BODY_BYTES = 1024;
@@ -99,8 +100,12 @@ function applyHost() {
     'browser.name': browser?.name,
     'browser.version': browser?.version,
   };
+  if (started) observeDevice();
+}
+
+function observeDevice() {
   stopDevice?.();
-  const report = (state: DeviceState) => pipeline.deviceState(state);
+  const report = (state: DeviceState) => getPipeline().deviceState(state);
   stopDevice = (host.observeDevice?.(report) ?? observeBrowser(report)) || undefined;
 }
 
@@ -111,6 +116,20 @@ function install() {
   if (pipeline.disabled) return;
   safe(() => {
     applyHost();
+    pipeline.onIngest = start;
+  }, undefined);
+}
+
+/**
+ * What runs for the whole process starts with the first Room that has an ingest: the upload timer,
+ * the device listeners and the log capture. An app whose Rooms are all self-hosted gets none.
+ */
+function start() {
+  if (started) return;
+  started = true;
+  const pipeline = getPipeline();
+  safe(() => {
+    observeDevice();
     setLogCapture(onLog);
     pipeline.start();
     if (typeof window !== 'undefined') {

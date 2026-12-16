@@ -174,6 +174,9 @@ export class Pipeline {
   /** Local e2e runs point everything here (the `LK_TELEMETRY_ENDPOINT` of the native cores): no Cloud rules, no tokens. */
   endpoint?: string;
 
+  /** Called each time a Room is routed to an ingest: the process-wide work starts with the first. */
+  onIngest?: () => void;
+
   /** Test tap: every batch as it is cached. */
   onBatch?: (records: TelemetryRecord[]) => void;
 
@@ -396,6 +399,7 @@ export class Pipeline {
     if (this.endpoint !== undefined) {
       this.project('');
       this.adopt(scope, '');
+      this.onIngest?.();
       return '';
     }
     const host = cloudHost(serverUrl);
@@ -437,6 +441,7 @@ export class Pipeline {
     }
     this.adopt(scope, host, pin);
     this.wake(0);
+    this.onIngest?.();
     return host;
   }
 
