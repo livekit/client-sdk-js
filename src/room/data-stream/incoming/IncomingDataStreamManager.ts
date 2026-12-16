@@ -433,6 +433,11 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
           );
         }
 
+        // A transcript is display text, streamed while the speech plays. A lost chunk costs it a few
+        // words, but failing the stream would freeze the rest of the segment. Other text streams
+        // can carry payloads (such as JSON) that a hole would corrupt, so they still fail on a gap.
+        const skipGaps = streamHeader.topic === TRANSCRIPTION_TOPIC;
+
         const group: TextStreamControllerGroup = {
           info,
           sendingParticipantIdentity: participantIdentity,
@@ -470,7 +475,7 @@ export default class IncomingDataStreamManager extends (EventEmitter as new () =
               info,
               compressed
                 ? inflateRawChunkStream(stream, streamHeader.streamId, this.maxPayloadByteLength)
-                : stream.pipeThrough(ensureOrderedChunks(streamHeader.streamId)),
+                : stream.pipeThrough(ensureOrderedChunks(streamHeader.streamId, { skipGaps })),
               // `totalLength` is the pre-compression size, and the reader sees decompressed bytes,
               // so it applies to both paths.
               bigIntToNumber(streamHeader.totalLength),
@@ -628,12 +633,14 @@ function createInlineStream(
  *
  * Reassembly (and, for compressed streams, a stateful decompressor) silently corrupts on duplicated
  * or out-of-order input, so duplicates are dropped (with a warning - in-order delivery is expected
- * on the reliable channel, but reconnect handling may replay) and a gap is a hard error. Empty
+ * on the reliable channel, but reconnect handling may replay) and a gap is a hard error, unless
+ * `skipGaps` is set for a stream whose reader can live with missing text. Empty
  * chunks consume their index and are then dropped, so they never reach the reader. Applied to every
  * chunked stream, compressed or not.
  */
 function ensureOrderedChunks(
   streamId: string,
+  { skipGaps = false }: { skipGaps?: boolean } = {},
 ): TransformStream<DataStream_Chunk, DataStream_Chunk> {
   let lastChunkIndex = -1;
   return new TransformStream({
@@ -645,7 +652,11 @@ function ensureOrderedChunks(
         );
         return;
       }
-      if (index > lastChunkIndex + 1) {
+      if (index > lastChunkIndex + 1 && skipGaps) {
+        log.warn(
+          `skipping missing chunk(s) ${lastChunkIndex + 1}..${index - 1} for data stream ${streamId}`,
+        );
+      } else if (index > lastChunkIndex + 1) {
         throw new DataStreamError(
           `Missing chunk(s) ${lastChunkIndex + 1}..${index - 1} for data stream ${streamId} - cannot reassemble payload`,
           DataStreamErrorReason.Incomplete,
