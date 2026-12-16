@@ -2,4 +2,10 @@
 'livekit-client': minor
 ---
 
-Send end-to-end encryption keys to the worker as raw key material, so that a key set while an iPhone or iPad is locked reaches the worker. `ExternalE2EEKeyProvider.setKey` does this on its own. A custom key provider can pass a `string` or an `ArrayBuffer` to `onSetEncryptionKey` in place of a `CryptoKey`, and `KeyInfo.key` has the new `KeyMaterial` type. A `CryptoKey` that cannot be posted is posted again when the page becomes visible.
+Send end-to-end encryption keys to the worker as raw key material, so that a key set while an iPhone or iPad is locked reaches the worker. `ExternalE2EEKeyProvider.setKey` does this on its own. A `CryptoKey` that cannot be posted is posted again when the page becomes visible.
+
+**Custom key providers:** the signature of `BaseKeyProvider.onSetEncryptionKey` changes. Its `key` parameter is now `KeyMaterial` (`CryptoKey | ArrayBuffer | string`), and `KeyInfo.key` has the same type.
+
+- Pass the raw material in place of a `CryptoKey`: a `string` is imported with PBKDF2, an `ArrayBuffer` with HKDF. A `CryptoKey` still works, but it does not reach the worker while an iPhone or iPad is locked.
+- Code that reads `KeyInfo.key` as a `CryptoKey` (from `getKeys()` or a `KeyProviderEvent.SetKey` listener) must narrow the type first.
+- An override of `onSetEncryptionKey` must accept `KeyMaterial`.
