@@ -133,6 +133,8 @@ const originOf = (serverUrl: string) => {
     return 'invalid';
   }
 };
+/** A hard hold: the browser says it has no network. */
+const offline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
 const FLOOD_LIMIT = 300;
 const FLOOD_WINDOW_MS = 10 * 60_000;
 /** Distinct projects and distinct non-Cloud origins a long-lived process remembers. */
@@ -220,6 +222,9 @@ export class Pipeline {
   private waking?: ReturnType<typeof setTimeout>;
 
   private wakingAt = 0;
+
+  /** The last pass stopped at a hold or offline: the end of that block asks for a pass. */
+  private stalled = false;
 
   private projects = new Map<string, Project>();
 
@@ -515,6 +520,16 @@ export class Pipeline {
   hold(owner: object, up: boolean) {
     if (up) this.holds.add(owner);
     else this.holds.delete(owner);
+    this.resume();
+  }
+
+  /**
+   * A pass that a hold or offline stopped runs again as soon as nothing blocks, not at the next
+   * tick: a short-lived token can expire by then, and the pass at the end of a pause can be the
+   * one that was stopped. Only the end of a block asks, so a block that stays never spins.
+   */
+  private resume() {
+    if (this.stalled && !offline() && !this.holds.size && !softHold(this.device)) this.wake(0);
   }
 
   /** Soft holds last at most 60 s on their own clock; then one batch goes out and the hold starts over. */
@@ -544,6 +559,7 @@ export class Pipeline {
       for (const scope of this.scopes) scope.closeWindows();
       this.flush(true).catch(() => {});
     }
+    this.resume(); // back online, or out of Low Data Mode
   }
 
   /** Re-arms the export timer and every Room's deadlines when the factor changed: a shorter period applies at once (SPEC). */
@@ -586,7 +602,7 @@ export class Pipeline {
    */
   private wake(delay: number) {
     const at = Date.now() + delay;
-    if (this.waking && this.wakingAt <= at) return;
+    if (this.disabled || (this.waking && this.wakingAt <= at)) return;
     clearTimeout(this.waking);
     this.wakingAt = at;
     this.waking = unref(
@@ -621,6 +637,7 @@ export class Pipeline {
     // timer fires puts its batch in the set after the callback, and this pass runs after it.
     if (this.due) this.scarce.clear();
     this.due = false;
+    this.stalled = false;
     if (force) this.reportDue = true;
     this.persist(force);
     let budget = force || !this.inCall() ? Number.POSITIVE_INFINITY : this.allowance;
@@ -658,8 +675,10 @@ export class Pipeline {
       // The policy is evaluated before every request (SPEC): holds pause everything, a project's
       // own pause, silence or missing token only its batches.
       // A forced pass drains without the allowance only: it stays within every hold and pause.
-      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
-      if (offline || this.held()) break;
+      if (offline() || this.held()) {
+        this.stalled = true;
+        break;
+      }
       // The collector override (local test runs) and Cloud never mix: a batch that was cached for
       // a Cloud project is not sent to the override, and an override batch never goes to Cloud.
       // Each waits in the cache for its own destination, or for its expiry.

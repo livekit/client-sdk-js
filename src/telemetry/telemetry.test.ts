@@ -497,6 +497,76 @@ describe('pipeline', () => {
     expect(own.length).toBeGreaterThan(1); // the join's batches, under its token, before it expires
   });
 
+  /**
+   * A Room whose token has 30 s left gets a 503 for 5 s. `block` stops uploads before the pause
+   * ends and returns its release, called only after the pause end's pass met the block. The batch
+   * then goes out under that token at once, with no flush asked for.
+   */
+  async function pastDeadline(block: (scope: TelemetryScope) => () => void) {
+    const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '5' } }]);
+    const token = jwt({ exp: Math.floor(Date.now() / 1000) + 30, observability: { write: true } });
+    const scope = connectedScope(pipeline, token);
+    scope.emit('custom.a');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1); // 503: paused for 5 s
+    const release = block(scope);
+    await vi.advanceTimersByTimeAsync(10_000); // the pause ends while the block stays
+    expect(calls).toHaveLength(1);
+    release();
+    const start = Date.now();
+    vi.advanceTimersByTime(1); // the pass that the release asked for, no flush
+    await (pipeline as unknown as { flushing?: Promise<void> }).flushing;
+    expect(Date.now() - start).toBe(1); // long before the next tick and the token's expiry
+    const after = calls.slice(1); // the batch, and what the block itself recorded
+    expect(after.length).toBeGreaterThan(0);
+    expect(after.every((call) => call.headers.Authorization === `Bearer ${token}`)).toBe(true);
+    expect((await Promise.all(after.map(textOf))).join()).toContain('custom.a');
+    expect(vi.getTimerCount()).toBe(0); // nothing blocks and nothing waits: no pass spins
+    pipeline.hold(scope, true);
+    pipeline.hold(scope, false);
+    expect(vi.getTimerCount()).toBe(0); // the pass went through: a later release asks nothing
+  }
+
+  test('the end of offline sends a batch whose pause ended while offline', async () => {
+    const online = vi.spyOn(navigator, 'onLine', 'get');
+    const stop = observeBrowser((state) => pipeline.deviceState(state));
+    try {
+      await pastDeadline(() => {
+        online.mockReturnValue(false);
+        window.dispatchEvent(new Event('offline'));
+        return () => {
+          pipeline.hold(online, true);
+          pipeline.hold(online, false);
+          expect(vi.getTimerCount()).toBe(0); // a hold ends, but offline still blocks: no pass
+          online.mockReturnValue(true);
+          window.dispatchEvent(new Event('online'));
+        };
+      });
+    } finally {
+      online.mockRestore();
+      stop();
+    }
+  });
+
+  test('the end of a reconnect sends a batch whose pause ended during it', async () => {
+    await pastDeadline((scope) => {
+      scope.reconnectAttempt('quick', ReconnectReason.RR_SIGNAL_DISCONNECTED);
+      return () => scope.reconnectEnded('ok');
+    });
+  });
+
+  test('the opt-out releases the holds of a stopped pass and leaves no pass behind', async () => {
+    const calls = mockFetch([]);
+    const scope = connectedScope(pipeline);
+    scope.reconnectAttempt('quick', ReconnectReason.RR_SIGNAL_DISCONNECTED);
+    scope.emit('custom.a');
+    await pipeline.flush(); // the reconnect stops the pass
+    pipeline.disable(); // its purge ends the reconnect span, the last hold
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(calls).toHaveLength(0);
+  });
+
   test('the opt-out during a held pass leaves no pass behind for a pause', async () => {
     const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '5' } }]);
     connectedScope(pipeline).emit('custom.a');
