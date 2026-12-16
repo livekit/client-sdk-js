@@ -55,7 +55,7 @@ export class ReliableDataChannel extends FlowControlledDataChannel {
   async send(
     msg: NonSharedUint8Array,
     sequence: number,
-  ): Promise<Throws<void, UnexpectedConnectionState>> {
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException | TypeError>> {
     if (this.isDeferringSends()) {
       // A reconnect is already underway — queue for the resume replay instead of parking on a
       // channel that is being torn down. The send resolves; delivery is deferred to the replay.
@@ -102,7 +102,9 @@ export class ReliableDataChannel extends FlowControlledDataChannel {
    * sequence was already assigned before it queued on the lock) hit the wire mid-replay, and
    * receivers would then discard the remaining lower-sequence resent messages as duplicates.
    */
-  async replay(lastMessageSeq: number): Promise<Throws<void, UnexpectedConnectionState>> {
+  async replay(
+    lastMessageSeq: number,
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException | TypeError>> {
     if (!this.getChannel()) {
       return;
     }

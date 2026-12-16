@@ -47,7 +47,9 @@ export class LossyDataChannel extends FlowControlledDataChannel {
   }
 
   /** Sends prepared bytes with this channel's full-buffer policy (drop or wait). */
-  async send(msg: NonSharedUint8Array): Promise<Throws<void, UnexpectedConnectionState>> {
+  async send(
+    msg: NonSharedUint8Array,
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException>> {
     const dc = this.getChannel();
     if (!dc) {
       return;
