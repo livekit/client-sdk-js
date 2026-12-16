@@ -258,6 +258,11 @@ Managers (e.g. `RpcClientManager`, `RpcServerManager`, `OutgoingDataTrackManager
   `src/type-polyfills/native-throws.d.ts`. The check then reports each caller of that method.
   The check does not look inside a `try` that has only a `finally` block. Read those blocks
   yourself.
+- A browser error (`DOMException`, `TypeError`) has one explicit handler. Inside a module it
+  stays in the `Throws` types. The catch at the boundary where the type stops wraps it in an SDK
+  error with the browser error as `cause` (see `RTCEngine.sendDataPacket`). Do not wrap each
+  browser call, and do not rethrow a browser error unchanged at a boundary. A catch that logs
+  the error or branches on it is a handler too.
 - `Future<T, E>` is a local utility similar to a deferred promise — it exposes
   `resolve`/`reject` callbacks and a `.promise` property.
 - Error classes use a `Reasoned` pattern: `DataTrackSubscribeError<Reason>` with a `reason` enum
