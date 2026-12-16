@@ -1018,6 +1018,75 @@ describe('audio NACK negotiation', () => {
   });
 });
 
+describe('ICE restart offer carried in the resume request', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** A transport that has completed one offer/answer exchange, as a resuming session has. */
+  const negotiatedTransport = async (
+    stubOptions?: Parameters<typeof stubPeerConnectionReturning>[1],
+  ) => {
+    stubPeerConnectionReturning(AUDIO_OFFER_IN_EVERY_DIRECTION, stubOptions);
+    const transport = new PCTransport(undefined, {}, { singlePeerConnection: true });
+    const initial = (await transport.createInitialOffer())!;
+    await transport.setRemoteDescription({ type: 'answer', sdp: SERVER_ANSWER }, initial.offerId);
+    return transport;
+  };
+
+  it('offers under a new offer id', async () => {
+    const transport = await negotiatedTransport();
+
+    const restart = await transport.createIceRestartOffer();
+
+    expect(restart?.offerId).toBe(2);
+    expect(transport.restartingIce).toBe(true);
+  });
+
+  /**
+   * The point of carrying the offer in the resume request: the credentials in use stay valid
+   * until the server has answered, and the ICE servers from the reconnect response are applied
+   * before gathering starts.
+   */
+  it('does not apply the offer locally until the answer arrives', async () => {
+    const transport = await negotiatedTransport();
+    const beforeRestart = transport.getLocalDescription()?.sdp;
+
+    const restart = (await transport.createIceRestartOffer())!;
+    expect(transport.getLocalDescription()?.sdp).toBe(beforeRestart);
+
+    await transport.setRemoteDescription({ type: 'answer', sdp: SERVER_ANSWER }, restart.offerId);
+    expect(transport.getLocalDescription()?.sdp).toBe(restart.offer.sdp);
+  });
+
+  it('leaves the offer undelivered once discarded, so a later answer cannot apply it', async () => {
+    const transport = await negotiatedTransport();
+    const restart = (await transport.createIceRestartOffer())!;
+    const beforeRestart = transport.getLocalDescription()?.sdp;
+
+    transport.discardPendingLocalOffer();
+    await transport.setRemoteDescription({ type: 'answer', sdp: SERVER_ANSWER }, restart.offerId);
+
+    expect(transport.getLocalDescription()?.sdp).toBe(beforeRestart);
+  });
+
+  // nothing to restart on top of: the caller falls back to restarting ICE over the signal channel
+  it('declines before anything has been negotiated', async () => {
+    stubPeerConnectionReturning(AUDIO_OFFER_IN_EVERY_DIRECTION);
+    const transport = new PCTransport(undefined, {}, { singlePeerConnection: true });
+
+    expect(await transport.createIceRestartOffer()).toBeUndefined();
+  });
+
+  it('declines while an offer is already in flight', async () => {
+    const transport = await negotiatedTransport();
+    const pc = (transport as unknown as { _pc: { signalingState: RTCSignalingState } })._pc;
+    pc.signalingState = 'have-local-offer';
+
+    expect(await transport.createIceRestartOffer()).toBeUndefined();
+  });
+});
+
 describe('waitForNewIceSession', () => {
   type Pair = { id: string; localUfrag?: string };
 

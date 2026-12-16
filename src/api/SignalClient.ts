@@ -410,11 +410,17 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     }
   }
 
+  /** Whether the session is on the signal path that can carry an offer in its join request. */
+  get canSendOfferWithJoinRequest(): boolean {
+    return !this.useV0SignalPath;
+  }
+
   async reconnect(
     url: string,
     token: string,
     sid?: string,
     reason?: ReconnectReason,
+    publisherOffer?: SessionDescription,
   ): Promise<ReconnectResponse | undefined> {
     if (!this.options) {
       this.log.warn('attempted to reconnect without signal options being set, ignoring');
@@ -444,6 +450,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
         },
         undefined,
         this.useV0SignalPath,
+        publisherOffer,
       )) as ReconnectResponse | undefined;
       return res;
     } catch (e) {
