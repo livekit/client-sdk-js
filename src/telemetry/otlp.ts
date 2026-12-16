@@ -3,6 +3,7 @@
  * them) and a protobuf writer for `ExportLogsServiceRequest` / `ExportTraceServiceRequest` — the
  * binary form is the one the Cloud ingest and every collector agree on.
  */
+import { BinaryWriter, WireType } from '@bufbuild/protobuf';
 
 export type AttributeValue = string | number | boolean;
 export type Attributes = Record<string, AttributeValue | undefined>;
@@ -27,6 +28,25 @@ export interface LogRecord {
   host?: string;
 }
 
+/** Log viewers use the body for the event name when they do not surface event_name. */
+export function eventRecord(
+  eventName: string,
+  traceId: string,
+  attributes: Attributes,
+  severity: SeverityName = 'info',
+): LogRecord {
+  attributes['otel.event.name'] = eventName;
+  return {
+    kind: 'log',
+    timeMs: Date.now(),
+    severity,
+    traceId,
+    eventName,
+    body: eventName,
+    attributes,
+  };
+}
+
 export interface SpanRecord {
   kind: 'span';
   name: string;
@@ -48,45 +68,16 @@ export type TelemetryRecord = LogRecord | SpanRecord;
 const encoder = new TextEncoder();
 
 class Writer {
-  private chunks: Uint8Array[] = [];
+  private writer = new BinaryWriter(encoder);
 
-  private length = 0;
-
-  private push(chunk: Uint8Array) {
-    this.chunks.push(chunk);
-    this.length += chunk.length;
-  }
-
-  /** A safe integer as a 64-bit varint: a negative one is its two's complement, ten bytes (protobuf `int64`). */
-  varint(value: number) {
-    const out: number[] = [];
-    const high = Math.floor(value / 2 ** 32);
-    let lo = value - high * 2 ** 32;
-    let hi = high >>> 0;
-    while (hi || lo >= 0x80) {
-      out.push((lo % 0x80) | 0x80);
-      lo = Math.floor(lo / 0x80) + (hi % 0x80) * 2 ** 25;
-      hi = Math.floor(hi / 0x80);
-    }
-    out.push(lo);
-    this.push(Uint8Array.from(out));
-  }
-
-  private tag(field: number, wire: number) {
-    this.varint((field << 3) | wire);
-  }
-
-  uint(field: number, value: number) {
-    this.tag(field, 0);
-    this.varint(value);
+  int(field: number, value: number) {
+    this.writer.tag(field, WireType.Varint).int64(value);
   }
 
   /** `writeEmpty`: the field is one of a `oneof`, where an empty value is still a value. */
   bytes(field: number, value: Uint8Array, writeEmpty?: boolean) {
     if (value.length === 0 && !writeEmpty) return;
-    this.tag(field, 2);
-    this.varint(value.length);
-    this.push(value);
+    this.writer.tag(field, WireType.LengthDelimited).bytes(value);
   }
 
   string(field: number, value: string, writeEmpty?: boolean) {
@@ -103,15 +94,11 @@ class Writer {
     const view = new DataView(bytes.buffer);
     view.setUint32(0, lo32, true);
     view.setUint32(4, hi32, true);
-    this.tag(field, 1);
-    this.push(bytes);
+    this.writer.tag(field, WireType.Bit64).raw(bytes);
   }
 
   double(field: number, value: number) {
-    const bytes = new Uint8Array(8);
-    new DataView(bytes.buffer).setFloat64(0, value, true);
-    this.tag(field, 1);
-    this.push(bytes);
+    this.writer.tag(field, WireType.Bit64).double(value);
   }
 
   message(field: number, write: (w: Writer) => void) {
@@ -121,13 +108,7 @@ class Writer {
   }
 
   finish(): Uint8Array {
-    const out = new Uint8Array(this.length);
-    let offset = 0;
-    for (const chunk of this.chunks) {
-      out.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return out;
+    return this.writer.finish();
   }
 }
 
@@ -139,13 +120,13 @@ function hexBytes(hex: string): Uint8Array {
 
 function anyValue(w: Writer, value: AttributeValue) {
   if (typeof value === 'string') w.string(1, value, true);
-  else if (typeof value === 'boolean') w.uint(2, value ? 1 : 0);
+  else if (typeof value === 'boolean') w.int(2, value ? 1 : 0);
   else if (Number.isSafeInteger(value))
-    w.uint(3, value); // int_value is int64: negative counters stay integers
+    w.int(3, value); // int_value is int64: negative counters stay integers
   else w.double(4, value);
 }
 
-function attributes(w: Writer, field: number, attrs: Attributes) {
+function writeAttributes(w: Writer, field: number, attrs: Attributes) {
   for (const [key, value] of Object.entries(attrs)) {
     if (value === undefined) continue;
     w.message(field, (kv) => {
@@ -164,7 +145,7 @@ const scope = (w: Writer) => {
 export function encode(records: TelemetryRecord[], resource: Attributes): Uint8Array {
   const request = new Writer();
   request.message(1, (res) => {
-    res.message(1, (r) => attributes(r, 1, resource));
+    res.message(1, (r) => writeAttributes(r, 1, resource));
     res.message(2, (s) => {
       s.message(1, scope);
       for (const record of records) {
@@ -178,10 +159,10 @@ export function encode(records: TelemetryRecord[], resource: Attributes): Uint8A
 
 function logRecord(w: Writer, record: LogRecord) {
   w.nanos(1, record.timeMs);
-  w.uint(2, Severity[record.severity]);
+  w.int(2, Severity[record.severity]);
   w.string(3, record.severity.toUpperCase());
   if (record.body !== undefined) w.message(5, (v) => anyValue(v, record.body!));
-  attributes(w, 6, record.attributes);
+  writeAttributes(w, 6, record.attributes);
   if (record.traceId) w.bytes(9, hexBytes(record.traceId));
   if (record.spanId) w.bytes(10, hexBytes(record.spanId));
   w.nanos(11, record.timeMs);
@@ -193,10 +174,10 @@ function span(w: Writer, record: SpanRecord) {
   w.bytes(2, hexBytes(record.spanId));
   if (record.parentSpanId) w.bytes(4, hexBytes(record.parentSpanId));
   w.string(5, record.name);
-  w.uint(6, record.spanKind);
+  w.int(6, record.spanKind);
   w.nanos(7, record.startMs);
   w.nanos(8, record.endMs);
-  attributes(w, 9, record.attributes);
+  writeAttributes(w, 9, record.attributes);
   for (const event of record.events) {
     w.message(11, (e) => {
       e.nanos(1, event.timeMs);
@@ -205,7 +186,7 @@ function span(w: Writer, record: SpanRecord) {
   }
   if (record.status) {
     w.message(15, (s) => {
-      s.uint(3, record.status);
+      s.int(3, record.status);
     });
   }
 }

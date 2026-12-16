@@ -106,14 +106,6 @@ export class WriteAheadCache implements TelemetryStorage {
     this.fallback = new MemoryStorage(maxBytes, maxBatches);
   }
 
-  private quiet<T>(run: () => T, fallback: T): T {
-    try {
-      return run();
-    } catch {
-      return fallback;
-    }
-  }
-
   put(id: string, body: Uint8Array): string[] {
     try {
       return this.primary.put(id, body);
@@ -140,7 +132,11 @@ export class WriteAheadCache implements TelemetryStorage {
   replace(id: string, parts: Array<[string, Uint8Array]>): boolean {
     if (this.fallback.read(id) !== undefined) return this.fallback.replace(id, parts);
     // Only a store with its own transaction splits; anything else leaves the batch whole.
-    return this.primary.replace ? this.quiet(() => this.primary.replace!(id, parts), false) : false;
+    try {
+      return this.primary.replace?.(id, parts) ?? false;
+    } catch {
+      return false;
+    }
   }
 
   /** A deletion the store refuses throws: the batch is then remembered as taken and never sent again. */
@@ -155,6 +151,10 @@ export class WriteAheadCache implements TelemetryStorage {
   }
 }
 
+function batchBytes(batches: Array<[string, Uint8Array]>): number {
+  return batches.reduce((sum, [, body]) => sum + body.byteLength, 0);
+}
+
 /** Lost with the tab; bounded by bytes and by count, the oldest evicted first; one is kept unless it alone is over the bytes. */
 export class MemoryStorage implements TelemetryStorage {
   private batches: Array<[string, Uint8Array]> = [];
@@ -167,7 +167,7 @@ export class MemoryStorage implements TelemetryStorage {
   put(id: string, body: Uint8Array): string[] {
     this.batches.push([id, body]);
     const evicted: string[] = [];
-    let total = this.batches.reduce((sum, [, batch]) => sum + batch.byteLength, 0);
+    let total = batchBytes(this.batches);
     while (
       (total > this.maxBytes || this.batches.length > this.maxBatches) &&
       (this.batches.length > 1 || total > this.maxBytes)
@@ -183,9 +183,7 @@ export class MemoryStorage implements TelemetryStorage {
   replace(id: string, parts: Array<[string, Uint8Array]>): boolean {
     const at = this.batches.findIndex(([key]) => key === id);
     if (at < 0) return false;
-    const bytes = (list: Array<[string, Uint8Array]>) =>
-      list.reduce((sum, [, body]) => sum + body.byteLength, 0);
-    const total = bytes(this.batches) - this.batches[at][1].byteLength + bytes(parts);
+    const total = batchBytes(this.batches) - this.batches[at][1].byteLength + batchBytes(parts);
     if (total > this.maxBytes || this.batches.length - 1 + parts.length > this.maxBatches) {
       return false;
     }

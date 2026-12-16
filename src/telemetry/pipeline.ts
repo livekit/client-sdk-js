@@ -35,6 +35,7 @@ import {
   type SeverityName,
   type TelemetryRecord,
   encode,
+  eventRecord,
   randomHex,
   rejectedRecords,
   unref,
@@ -288,20 +289,18 @@ export class Pipeline {
     if (!key.startsWith('uploads.sent') && key !== 'uploads.bytes') this.reportDue = true;
   }
 
-  /** A record that is nobody's call — device state, capture failures, pre-room warnings — under the process scope. */
-  private processRecord(record: Pick<LogRecord, 'severity' | 'attributes'> & Partial<LogRecord>) {
-    this.record({
-      kind: 'log',
-      timeMs: Date.now(),
-      traceId: this.processTraceId,
-      ...record,
-      attributes: { 'session.id': this.processTraceId, ...record.attributes },
-    });
-  }
-
-  emit(eventName: string, attributes: Attributes = {}, severity: SeverityName = 'info') {
-    const withName = { ...attributes, 'otel.event.name': eventName };
-    this.processRecord({ severity, eventName, body: eventName, attributes: withName });
+  emit(eventName: string, attributes?: Attributes, severity?: SeverityName) {
+    this.record(
+      eventRecord(
+        eventName,
+        this.processTraceId,
+        {
+          'session.id': this.processTraceId,
+          ...attributes,
+        },
+        severity,
+      ),
+    );
   }
 
   /**
@@ -740,7 +739,9 @@ export class Pipeline {
     const groups = new Map<string, TelemetryRecord[]>();
     for (const record of records) {
       const key = `${record.host}|${record.kind === 'span' ? 'traces' : 'logs'}`;
-      groups.set(key, [...(groups.get(key) ?? []), record]);
+      const group = groups.get(key);
+      if (group) group.push(record);
+      else groups.set(key, [record]);
     }
     for (const [key, group] of groups) {
       const [host, kind] = key.split('|') as [string, BatchMeta['kind']];
@@ -754,23 +755,18 @@ export class Pipeline {
     }
   }
 
-  /** Writes a batch or throws; what the cache evicts to take it is counted as lost. */
-  private put(meta: BatchMeta, records: TelemetryRecord[]): string {
-    if (this.disabled) throw new Error('telemetry disabled'); // nothing is written after the opt-out
-    const id = batchId(meta, (this.sequence += 1));
-    for (const evicted of this.storage.put(id, encodeBatch(records))) {
-      // The store's eviction list is the authority: an uploaded batch leaving it is no loss.
-      if (!this.deleting.delete(evicted)) {
-        this.count('dropped.cache_full', parseBatchId(evicted)?.records ?? 0);
-      }
-    }
-    return id;
-  }
-
-  /** A batch the cache cannot take at all (not even the memory fallback) is counted once as lost. */
+  /** Stores one batch, counting losses from eviction or a failed write. */
   private store(meta: BatchMeta, records: TelemetryRecord[]): string | undefined {
+    if (this.disabled) return undefined;
     try {
-      return this.put(meta, records);
+      const id = batchId(meta, (this.sequence += 1));
+      for (const evicted of this.storage.put(id, encodeBatch(records))) {
+        // The store's eviction list is the authority: an uploaded batch leaving it is no loss.
+        if (!this.deleting.delete(evicted)) {
+          this.count('dropped.cache_full', parseBatchId(evicted)?.records ?? 0);
+        }
+      }
+      return id;
     } catch {
       if (!this.disabled) this.count('dropped.cache_error', records.length);
       return undefined;
@@ -931,15 +927,7 @@ export class Pipeline {
       if (delta || always.includes(key)) attributes[reportedAs(key)] = delta;
     }
     this.reported = { ...this.counters };
-    return {
-      kind: 'log',
-      timeMs: Date.now(),
-      severity: 'info',
-      eventName: EVENT_LK_TELEMETRY_REPORT,
-      body: EVENT_LK_TELEMETRY_REPORT,
-      attributes,
-      traceId: this.processTraceId,
-    };
+    return eventRecord(EVENT_LK_TELEMETRY_REPORT, this.processTraceId, attributes);
   }
 
   /** The opt-out, in effect when this returns: nothing is captured, everything unsent is deleted, no credential is kept. */

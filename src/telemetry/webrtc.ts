@@ -177,7 +177,7 @@ export function peerSamples(
  * every layer ever seen (quality-limitation durations are per encoder: the maximum), gauges and
  * codec only from the layers in this reading (`fresh`), the maximum across them.
  */
-export function foldLayers(layers: Layers, fresh: Iterable<string> = layers.keys()): Sample {
+export function foldLayers(layers: Layers, fresh = layers): Sample {
   const sample: Sample = { counters: {}, gauges: {} };
   for (const layer of layers.values()) {
     for (const [key, value] of Object.entries(layer.counters)) {
@@ -187,9 +187,7 @@ export function foldLayers(layers: Layers, fresh: Iterable<string> = layers.keys
         : (current ?? 0) + value;
     }
   }
-  for (const id of fresh) {
-    const layer = layers.get(id);
-    if (!layer) continue;
+  for (const layer of fresh.values()) {
     sample.codec ??= layer.codec;
     for (const [key, value] of Object.entries(layer.gauges)) {
       sample.gauges[key] = Math.max(sample.gauges[key] ?? -Infinity, value);

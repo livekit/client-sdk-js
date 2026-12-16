@@ -49,22 +49,15 @@ import log from '../logger';
 import { CAPTURE_REASONS, captureFailureReason } from './device';
 import {
   type Attributes,
-  type LogRecord,
   type SeverityName,
   SpanKind,
   type SpanRecord,
+  eventRecord,
   randomHex,
   unref,
 } from './otlp';
 import type { Pipeline } from './pipeline';
-import {
-  type Layers,
-  type Sample,
-  StatsWindow,
-  type TrackRef,
-  foldLayers,
-  peerSamples,
-} from './webrtc';
+import { type Sample, StatsWindow, type TrackRef, foldLayers, peerSamples } from './webrtc';
 
 /** The registry's `lk.outcome` values: a literal that the registry does not name does not compile. */
 export type Outcome = LkOutcome;
@@ -345,7 +338,7 @@ export class TelemetryScope {
   private windowTimer?: ReturnType<typeof setTimeout>;
 
   /** Every layer's last totals per track and direction, so a layer that stops reporting keeps counting (the core's rule); retired when idle. */
-  private layers = new Map<string, Map<string, { reading: Sample; at: number }>>();
+  private layers = new Map<string, Map<string, Sample & { at: number }>>();
 
   private lastCpuMs = new Map<string, number>();
 
@@ -538,19 +531,17 @@ export class TelemetryScope {
     this.pipeline.record(record, this, false, span.owner);
   }
 
-  emit(eventName: string, attributes: Attributes = {}, severity: SeverityName = 'info') {
+  emit(eventName: string, attributes?: Attributes, severity?: SeverityName) {
     const owner = this.owner();
-    const record: LogRecord = {
-      kind: 'log',
-      timeMs: Date.now(),
-      severity,
+    const record = eventRecord(
       eventName,
-      // Log viewers key their line on the body, and not every backend surfaces event_name yet.
-      body: eventName,
-      attributes: { ...owner.attributes, ...attributes, 'otel.event.name': eventName },
-      traceId: this.traceId,
-      host: owner.host,
-    };
+      this.traceId,
+      {
+        ...owner.attributes,
+        ...attributes,
+      },
+      severity,
+    );
     this.pipeline.record(record, this, eventName === EVENT_LK_RTC_STATS_SAMPLE, owner);
   }
 
@@ -617,10 +608,7 @@ export class TelemetryScope {
     // Whatever the previous connection still had open ships under that connection's owner; a poll
     // in flight is dropped (the poller compares `connection`).
     this.closeWindows();
-    this.layers.clear();
-    this.seen.clear();
-    this.unread.clear();
-    this.lastCpuMs.clear();
+    this.clearTrackHistory();
     this.abandon();
     if (this.inCall) this.epoch = performance.now();
     this.connection += 1;
@@ -630,8 +618,7 @@ export class TelemetryScope {
     this.setServer(url, token);
     if (!this.host) this.pin = undefined; // no Cloud project (or the collector override): nothing to pin
     this.connectSpan?.end('cancelled');
-    this.reconnectSpan?.end('cancelled'); // a new connection supersedes a reconnect in progress
-    this.reconnectSpan = undefined;
+    this.reconnectEnded('cancelled'); // a new connection supersedes a reconnect in progress
     this.connectSpan = this.start(SPAN_LK_CONNECT, {
       kind: SpanKind.client,
       attributes: { [ATTR_LK_CONNECT_ATTEMPT]: 1 },
@@ -809,19 +796,21 @@ export class TelemetryScope {
         // receivers apart. So each layer gets a baseline at its first reading after the
         // attachment, and only growth past that baseline is this subscription's media. A total
         // below the baseline is a new counter, and it becomes the baseline.
-        for (const [layer, { counters }] of pending.base ? Array.from(layers) : []) {
-          const bytes = counters[ATTR_LK_RTC_BYTES] ?? 0;
-          if (bytes > (pending.base!.get(layer) ?? Infinity)) continue;
-          pending.base!.set(layer, bytes);
-          layers.delete(layer);
+        const { base } = pending;
+        if (base) {
+          layers.forEach(({ counters }, layer) => {
+            const bytes = counters[ATTR_LK_RTC_BYTES] ?? 0;
+            if (bytes > (base.get(layer) ?? Infinity)) return;
+            base.set(layer, bytes);
+            layers.delete(layer);
+          });
         }
         if (layers.size === 0) continue;
       }
-      const known = this.layers.get(key) ?? new Map<string, { reading: Sample; at: number }>();
-      for (const [layer, reading] of layers) known.set(layer, { reading, at: now });
+      const known = this.layers.get(key) ?? new Map<string, Sample & { at: number }>();
+      layers.forEach((reading, layer) => known.set(layer, Object.assign(reading, { at: now })));
       this.layers.set(key, known);
-      const totals: Layers = new Map(Array.from(known, ([layer, { reading }]) => [layer, reading]));
-      const sample = foldLayers(totals, layers.keys());
+      const sample = foldLayers(known, layers);
       let entry = this.windows.get(key);
       if (!entry) {
         entry = { ref, window: new StatsWindow() };
@@ -845,6 +834,13 @@ export class TelemetryScope {
         this.lastCpuMs.set(ref.sid, cpuMs);
       }
     }
+  }
+
+  private clearTrackHistory() {
+    this.layers.clear();
+    this.seen.clear();
+    this.unread.clear();
+    this.lastCpuMs.clear();
   }
 
   private armWindows() {
@@ -914,10 +910,7 @@ export class TelemetryScope {
       : (DisconnectReason[reason] ?? LkDisconnectReason.UNKNOWN_REASON);
     for (const sid of Array.from(this.pending.keys())) this.trackEnded(sid);
     this.closeWindows();
-    this.unread.clear();
-    this.layers.clear();
-    this.seen.clear();
-    this.lastCpuMs.clear();
+    this.clearTrackHistory();
     this.cpuLimitedUntil = 0;
     this.armWindows(); // nothing left to time: the idle timer goes too
     this.emit(
@@ -945,6 +938,10 @@ export class TelemetryScope {
       if (span.owner.connection === this.connection) span.owner.attributes = attributes;
     });
     this.connection += 1;
+    this.clearIdentity();
+  }
+
+  private clearIdentity() {
     this.serverUrl = undefined;
     this.host = undefined;
     this.collects = undefined;
@@ -963,16 +960,8 @@ export class TelemetryScope {
     this.windowTimer = undefined;
     this.cpuLimitedUntil = 0;
     this.windows.clear();
-    this.layers.clear();
-    this.seen.clear();
-    this.unread.clear();
-    this.lastCpuMs.clear();
-    this.custom = Object.create(null);
-    this.identity = {};
-    this.serverUrl = undefined;
-    this.host = undefined;
-    this.collects = undefined;
-    this.granted = false;
+    this.clearTrackHistory();
+    this.clearIdentity();
     if (this.pin) this.pin.token = undefined; // an open span of the attempt shares the object
     this.pin = undefined;
     this.inCall = false;
