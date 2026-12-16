@@ -89,8 +89,6 @@ export * from './room/track/Track';
 export * from './room/track/create';
 export { createLocalScreenTracks, createLocalVideoTrack } from './room/video/create';
 export * from './room/token-source/TokenSource';
-// listed explicitly so the brand symbols (TokenSourceFixedSymbol, TokenSourceConfigurableSymbol)
-// stay internal: downstream code should use the is* guards instead
 export {
   TokenSourceConfigurable,
   TokenSourceFixed,
