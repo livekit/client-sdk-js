@@ -153,16 +153,14 @@ export class PCTransportManager {
     this.updateState();
   }
 
-  createAndSendPublisherOffer(
-    options?: RTCOfferOptions,
-  ): Promise<Throws<void, NegotiationError | DOMException | TypeError>> {
+  createAndSendPublisherOffer(options?: RTCOfferOptions): Promise<Throws<void, NegotiationError>> {
     return this.publisher.createAndSendOffer(options);
   }
 
   setPublisherAnswer(
     sd: RTCSessionDescriptionInit,
     offerId: number,
-  ): Promise<Throws<boolean, NegotiationError | DOMException | TypeError>> {
+  ): Promise<Throws<boolean, NegotiationError>> {
     return this.publisher.setRemoteDescription(sd, offerId);
   }
 
@@ -200,7 +198,7 @@ export class PCTransportManager {
    * offer. Setting the flag only risks withholding candidates during the window that decides
    * whether the reconnect succeeded.
    */
-  async triggerIceRestart(): Promise<Throws<void, NegotiationError | DOMException | TypeError>> {
+  async triggerIceRestart(): Promise<Throws<void, NegotiationError>> {
     this.iceLog.warn('triggering ICE restart');
     if (this.needsPublisher) {
       await this.createAndSendPublisherOffer({ iceRestart: true });
@@ -243,9 +241,7 @@ export class PCTransportManager {
   async createSubscriberAnswerFromOffer(
     sd: RTCSessionDescriptionInit,
     offerId: number,
-  ): Promise<
-    Throws<RTCSessionDescriptionInit | undefined, NegotiationError | DOMException | TypeError>
-  > {
+  ): Promise<Throws<RTCSessionDescriptionInit | undefined, NegotiationError>> {
     this.log.debug('received server offer', {
       RTCSdpType: sd.type,
       sdp: sd.sdp,

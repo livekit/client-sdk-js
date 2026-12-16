@@ -1003,7 +1003,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (!pcManager) {
         return;
       }
-      (async (): Promise<Throws<void, NegotiationError | DOMException | TypeError>> => {
+      (async (): Promise<Throws<void, NegotiationError>> => {
         // an answer to an older offer is never applied by the publisher transport, so
         // neither its mapping nor anything else in it may replace the current answer's state
         if (pcManager.publisher.isStaleAnswer(offerId)) {
