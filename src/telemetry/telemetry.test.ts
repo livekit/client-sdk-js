@@ -14,6 +14,7 @@ import log, {
 import { ConnectionError } from '../room/errors';
 import { setWrapperSdkInfo } from '../room/utils';
 import { version } from '../version';
+import { observeBrowser } from './device';
 import type { LogRecord, SpanRecord, TelemetryRecord } from './otlp';
 import { encode, mask, rejectedRecords } from './otlp';
 import { FLUSH_INTERVAL_MS, Pipeline } from './pipeline';
@@ -69,6 +70,18 @@ function connectedScope(pipeline: Pipeline, token = granted(), url = CLOUD) {
   const scope = new TelemetryScope(pipeline);
   scope.setServer(url, token);
   return scope;
+}
+
+/**
+ * An open connect holds every upload, a forced one too. The hold's 60 s cap lets one batch out
+ * each time (SPEC): the clock steps past it `batches` times and fires no timer.
+ */
+async function pastHold(pipeline: Pipeline, batches = 1) {
+  await pipeline.flush(); // the hold's clock starts
+  for (let i = 0; i < batches; i += 1) {
+    vi.setSystemTime(Date.now() + 60_000);
+    await pipeline.flush();
+  }
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -200,6 +213,8 @@ describe('storage', () => {
       pinned: true,
     });
     expect(parseBatchId('garbage')).toBeUndefined();
+    // A time that is not a number would never age out: the id is not a batch.
+    expect(parseBatchId('garbage_000001_1_l_review.livekit.cloud')).toBeUndefined();
     const older = batchId({ timeMs: 1_000, records: 1, kind: 'logs', host: '' }, 2);
     const newer = batchId({ timeMs: 2_000, records: 1, kind: 'logs', host: '' }, 1);
     expect([newer, older].sort()).toEqual([older, newer]);
@@ -271,6 +286,61 @@ describe('OTLP encoding', () => {
     // error_message (field 2) before rejected (field 1), and an unknown field ahead of partial_success
     const reordered = [0x1a, 0x01, 0x78, 0x0a, 0x07, 0x12, 0x02, 0x68, 0x69, 0x08, 0xac, 0x02];
     expect(rejectedRecords(Uint8Array.from(reordered))).toBe(300);
+  });
+});
+
+describe('OTLP integers', () => {
+  // protobuf int64: the 64-bit two's complement as a varint, ten bytes for any negative value
+  const varint64 = (n: number) => {
+    let v = BigInt.asUintN(64, BigInt(n));
+    const out: number[] = [];
+    while (v >= 0x80n) {
+      out.push(Number(v & 0x7fn) | 0x80);
+      v >>= 7n;
+    }
+    out.push(Number(v));
+    return out;
+  };
+  const hex = (bytes: ArrayLike<number>) =>
+    Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+  test.each([-1, -2, -(2 ** 31), -(2 ** 40) - 3, -Number.MAX_SAFE_INTEGER, 0, 1, 2 ** 40 + 3])(
+    'writes %d as int_value, never as a double',
+    (value) => {
+      const record: LogRecord = {
+        kind: 'log',
+        timeMs: 1,
+        severity: 'info',
+        body: 'b',
+        attributes: { [semconv.ATTR_LK_RTC_PACKETS_LOST]: value },
+        traceId: '0123456789abcdef0123456789abcdef',
+      };
+      // AnyValue { int_value (3): varint }, the value of the key-value pair
+      const any = [0x18, ...varint64(value)];
+      expect(hex(encode([record], {}))).toContain(hex([0x12, any.length, ...any]));
+    },
+  );
+});
+
+describe('device', () => {
+  test('a connection without a type leaves the network cost unknown', () => {
+    const connection = Object.assign(new EventTarget(), { type: undefined as string | undefined });
+    Object.defineProperty(navigator, 'connection', { value: connection, configurable: true });
+    const states: Array<{ networkType?: string; networkExpensive?: boolean }> = [];
+    try {
+      observeBrowser((state) => states.push(state))();
+      connection.type = 'wifi';
+      observeBrowser((state) => states.push(state))();
+      connection.type = 'cellular';
+      observeBrowser((state) => states.push(state))();
+    } finally {
+      delete (navigator as { connection?: unknown }).connection;
+    }
+    expect(states.map((s) => [s.networkType, s.networkExpensive])).toEqual([
+      ['unknown', undefined], // desktop Chrome: no type, so no reading of the cost
+      ['wifi', false],
+      ['cell', true],
+    ]);
   });
 });
 
@@ -349,6 +419,80 @@ describe('pipeline', () => {
     vi.unstubAllGlobals();
     offline();
     vi.useRealTimers();
+  });
+
+  test('a forced flush (background, page hide) stays within every hold', async () => {
+    const calls = mockFetch([]);
+    const scope = connectedScope(pipeline);
+    scope.emit('custom.held');
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    pipeline.deviceState({ appState: 'background' }); // forces a flush
+    await pipeline.flush(true);
+    expect(calls).toHaveLength(0); // offline: a hard hold, also for a forced flush
+    online.mockRestore();
+    const joining = new TelemetryScope(pipeline);
+    joining.connectStarted('wss://proj-b.livekit.cloud', granted({ jti: 'b' }));
+    await pipeline.flush(true);
+    expect(calls).toHaveLength(0); // an open connect: a soft hold, also for a forced flush
+    vi.setSystemTime(Date.now() + 60_000);
+    await pipeline.flush(true);
+    expect(calls).toHaveLength(1); // the hold's 60 s cap lets one batch out
+    expect(await textOf(calls[0])).toContain('custom.held');
+  });
+
+  test('a paused upload is asked again when the pause ends, not at the next tick', async () => {
+    const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '5' } }, { status: 200 }]);
+    // A failed join whose token has 30 s left: the next tick would find it expired.
+    const token = jwt({ exp: Math.floor(Date.now() / 1000) + 30, observability: { write: true } });
+    const join = new TelemetryScope(pipeline);
+    join.connectStarted(CLOUD, token);
+    join.emit('custom.join');
+    join.connectEnded('error', 'ConnectionError');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1); // 503: paused for 5 s
+    const passing = () => (pipeline as unknown as { flushing?: Promise<void> }).flushing;
+    vi.advanceTimersByTime(4_000);
+    await passing(); // a pass that the connect asked for: the pause holds the batch
+    expect(calls).toHaveLength(1);
+    vi.advanceTimersByTime(1_001); // the pause ends: a pass of its own, no flush asked for
+    await passing();
+    // the join's batches (its log, its connect span) go out under its own token, before it expires
+    expect(calls.length).toBeGreaterThan(1);
+    expect(calls.every((call) => call.headers.Authorization === `Bearer ${token}`)).toBe(true);
+    expect(pipeline.stats().cached).toBe(0);
+  });
+
+  test('the opt-out cancels the pass that waits for a pause to end', async () => {
+    const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '5' } }]);
+    connectedScope(pipeline).emit('custom.a');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1);
+    pipeline.disable();
+    expect(vi.getTimerCount()).toBe(0); // no wake-up is left behind
+    vi.advanceTimersByTime(5_001);
+    expect(calls).toHaveLength(1);
+  });
+
+  test('events and plain log lines have a flood guard each: a burst of one never silences the other', () => {
+    const scope = connectedScope(pipeline);
+    const dropped = () => pipeline.stats()['dropped.rate_limited'] ?? 0;
+    for (let i = 0; i < 301; i += 1) scope.emit('custom.burst');
+    expect(dropped()).toBe(1);
+    scope.log('error', 'negotiation failed', 'livekit-room');
+    expect(dropped()).toBe(1); // the warning goes through the event burst
+    vi.setSystemTime(Date.now() + 10 * 60_000 + 1); // the next window
+    for (let i = 0; i < 301; i += 1) scope.log('warn', 'loop', 'livekit-room');
+    expect(dropped()).toBe(2);
+    scope.emit('custom.after-loop');
+    expect(dropped()).toBe(2); // and an event goes through the warning loop
+  });
+
+  test('a cached batch whose id has no valid time is discarded, never kept forever', async () => {
+    // A project with no token: a batch of a valid id would wait here until it expires.
+    const corrupt = 'garbage_000001_1_l_proj-none.livekit.cloud';
+    pipeline.storage.put(corrupt, encodeBatch([]));
+    await pipeline.flush();
+    expect(pipeline.storage.pending()).not.toContain(corrupt);
   });
 
   test('sends a Room’s records to its project with its token, and nothing without the grant', async () => {
@@ -629,7 +773,7 @@ describe('pipeline', () => {
     await flushed(pipeline); // 503 without a delay: kept, local backoff
     expect(calls).toHaveLength(2);
     expect(pipeline.stats()).toMatchObject({ 'uploads.failed': 2, cached: 1 });
-    vi.advanceTimersByTime(60_001);
+    vi.advanceTimersByTime(1_001); // the backoff ends within 1 s, and its own wake-up sends
     await flushed(pipeline); // 400: dropped and counted
     expect(pipeline.stats()).toMatchObject({ 'dropped.rejected': 1, cached: 0 });
     scope.emit('custom.b');
@@ -855,7 +999,7 @@ describe('pipeline', () => {
     const early = scope.start('lk.publish'); // the app publishes before it connects
     scope.connectStarted(CLOUD, granted());
     early.end('ok'); // the server did not answer the join yet
-    await pipeline.flush(true); // forced: an upload waits while a connect is in progress
+    await pastHold(pipeline);
     expect((await Promise.all(calls.map(textOf))).join()).toContain('lk.publish');
     pipeline.endpoint = undefined;
   });
@@ -1885,7 +2029,7 @@ describe('pipeline', () => {
     refusedJoin.connectStarted(CLOUD, forged);
     refusedJoin.emit('custom.before-join');
     sibling.emit('custom.sibling-2');
-    await pipeline.flush(true); // forced: an open connect holds ordinary uploads
+    await pastHold(pipeline);
     // Nothing of the join left yet, and its token did not become the bearer.
     expect(calls).toHaveLength(2);
     expect(calls[1].headers.Authorization).toBe(`Bearer ${valid}`);
@@ -1949,8 +2093,7 @@ describe('pipeline', () => {
     b.emit('custom.b-before-join');
     a.connectStep('join_recv'); // project A accepted its join
     a.connectEnded('ok');
-    await pipeline.flush(true);
-    await pipeline.flush(true);
+    await pastHold(pipeline, 4); // B's connect is still open
     expect(calls.some((call) => call.url.includes('proj-abc'))).toBe(true); // A's join went out
     expect((await Promise.all(calls.map(textOf))).join()).not.toContain('custom.b-before');
     b.connectEnded('error', 'ConnectionError'); // project B never accepted the token
@@ -2368,7 +2511,7 @@ describe('pipeline', () => {
     const joining = new TelemetryScope(pipeline);
     joining.connectStarted('wss://proj-other.livekit.cloud', granted({ jti: 'other' }));
     pipeline.deviceState({ lowPower: true }); // a record of the process, during that join
-    await pipeline.flush(true);
+    await pastHold(pipeline, 2);
     expect(calls.length).toBeGreaterThan(0);
     expect(calls.every((call) => call.url.includes('proj-abc.livekit.cloud'))).toBe(true);
     expect((await Promise.all(calls.map(textOf))).join()).toContain('lk.device.low_power.changed');

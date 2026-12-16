@@ -55,9 +55,11 @@ export function batchId(meta: BatchMeta, sequence: number): string {
 export function parseBatchId(id: string): BatchMeta | undefined {
   const [time, , records, flag = '', ...host] = id.split('_');
   const kind = flag.toLowerCase();
-  if (kind !== 'l' && kind !== 't') return undefined;
+  const timeMs = Number(time);
+  // A corrupt time would never age out: such an id is not a batch of ours.
+  if ((kind !== 'l' && kind !== 't') || !Number.isSafeInteger(timeMs)) return undefined;
   return {
-    timeMs: Number(time),
+    timeMs,
     records: Number(records) || 0,
     kind: kind === 'l' ? 'logs' : 'traces',
     host: host.join('_'),

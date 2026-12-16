@@ -218,6 +218,8 @@ export class Pipeline {
   /** The upload pass that `wake()` asked for and that did not run yet. */
   private waking?: ReturnType<typeof setTimeout>;
 
+  private wakingAt = 0;
+
   private projects = new Map<string, Project>();
 
   private latestHost?: string;
@@ -246,7 +248,7 @@ export class Pipeline {
 
   private reportDue = false;
 
-  private floodCount = 0;
+  private floodCounts = [0, 0];
 
   private floodWindowStart = 0;
 
@@ -316,7 +318,8 @@ export class Pipeline {
       this.count('policy.no_ingest');
       return;
     }
-    if (!exempt && !this.floodOk()) return;
+    // Plain log lines have a guard of their own (SPEC), so a burst of events never silences warnings.
+    if (!exempt && !this.floodOk(record.kind === 'log' && !record.eventName ? 1 : 0)) return;
     record.host ??= owner ? owner.host : this.latestHost;
     this.queue.push({ record, owner: scope?.traceId, pin: owner?.pin });
     const overflow = this.queue.length - MAX_QUEUE;
@@ -326,13 +329,14 @@ export class Pipeline {
     }
   }
 
-  private floodOk(): boolean {
+  /** `guard`: 0 for events and spans, 1 for plain log lines. */
+  private floodOk(guard: number): boolean {
     if (Date.now() - this.floodWindowStart > FLOOD_WINDOW_MS) {
       this.floodWindowStart = Date.now();
-      this.floodCount = 0;
+      this.floodCounts = [0, 0];
     }
-    this.floodCount += 1;
-    if (this.floodCount <= FLOOD_LIMIT) return true;
+    this.floodCounts[guard] += 1;
+    if (this.floodCounts[guard] <= FLOOD_LIMIT) return true;
     this.count('dropped.rate_limited');
     return false;
   }
@@ -575,17 +579,30 @@ export class Pipeline {
     return Array.from(this.scopes).some((scope) => scope.inCall);
   }
 
-  /** One upload pass soon. A second call before it runs asks for nothing more, and the opt-out cancels it. */
-  private wake() {
-    this.waking ??= unref(
+  /**
+   * One upload pass after `delay`. Only the earliest pass asked for is kept, and the opt-out cancels
+   * it. The pass spends the interval allowance like any other.
+   */
+  private wake(delay = 0) {
+    const at = Date.now() + delay;
+    if (this.waking && this.wakingAt <= at) return;
+    clearTimeout(this.waking);
+    this.wakingAt = at;
+    this.waking = unref(
       setTimeout(() => {
         this.waking = undefined;
         this.flush().catch(() => {});
-      }, 0),
+      }, delay),
     );
   }
 
-  /** Cache what is queued, then send what the policy allows; `force` (background, page hide) drains without the budget and the holds. */
+  /** A paused project is asked again when its pause ends, not at the next tick: a short-lived token can expire by then. */
+  private wakeAfter(project: Project) {
+    const left = project.pausedUntil - Date.now();
+    if (left > 0) this.wake(left + 1);
+  }
+
+  /** Cache what is queued, then send what the policy allows; `force` (background, page hide) drains without the budget, within every hold and pause. */
   async flush(force = false): Promise<void> {
     // One pass at a time; a flush asked for during a pass runs right after it, never skipped.
     while (this.flushing) await this.flushing;
@@ -637,8 +654,9 @@ export class Pipeline {
       }
       // The policy is evaluated before every request (SPEC): holds pause everything, a project's
       // own pause, silence or missing token only its batches.
+      // A forced pass drains without the allowance only: it stays within every hold and pause.
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
-      if (!force && (offline || this.held())) break;
+      if (offline || this.held()) break;
       // The collector override (local test runs) and Cloud never mix: a batch that was cached for
       // a Cloud project is not sent to the override, and an override batch never goes to Cloud.
       // Each waits in the cache for its own destination, or for its expiry.
@@ -654,7 +672,10 @@ export class Pipeline {
       }
       const token = this.endpoint === undefined ? (own ?? this.usableToken(project)) : undefined;
       const paused = project.silent || !token || project.pausedUntil > Date.now();
-      if (this.endpoint === undefined && paused) continue;
+      if (this.endpoint === undefined && paused) {
+        this.wakeAfter(project);
+        continue;
+      }
       if (this.scarce.has(id)) continue; // the batches behind it go out
       let records: TelemetryRecord[];
       let encoded: Uint8Array;
@@ -871,6 +892,7 @@ export class Pipeline {
         if (answer.kind === 'retry') project.failures += 1;
         project.pausedUntil =
           Date.now() + (answer.kind === 'pause' ? answer.forMs : backoffMs(project.failures));
+        this.wakeAfter(project);
         this.count('uploads.failed');
     }
     return undefined;

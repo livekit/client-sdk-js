@@ -123,7 +123,10 @@ export function observeBrowser(report: (state: DeviceState) => void): () => void
           : LkDeviceAppState.FOREGROUND,
       networkType:
         navigator.onLine === false ? 'unavailable' : (NETWORK[connection?.type ?? ''] ?? 'unknown'),
-      networkExpensive: connection ? connection.type === 'cellular' : undefined,
+      // Only a known connection type says whether the network costs: desktop Chrome gives none.
+      networkExpensive: NETWORK[connection?.type ?? '']
+        ? connection?.type === 'cellular'
+        : undefined,
       networkConstrained: connection ? connection.saveData === true : undefined,
     });
   document.addEventListener('visibilitychange', update);

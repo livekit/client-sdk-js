@@ -57,14 +57,18 @@ class Writer {
     this.length += chunk.length;
   }
 
+  /** A safe integer as a 64-bit varint: a negative one is its two's complement, ten bytes (protobuf `int64`). */
   varint(value: number) {
     const out: number[] = [];
-    let v = value;
-    while (v >= 0x80) {
-      out.push((v % 0x80) | 0x80);
-      v = Math.floor(v / 0x80);
+    const high = Math.floor(value / 2 ** 32);
+    let lo = value - high * 2 ** 32;
+    let hi = high >>> 0;
+    while (hi || lo >= 0x80) {
+      out.push((lo % 0x80) | 0x80);
+      lo = Math.floor(lo / 0x80) + (hi % 0x80) * 2 ** 25;
+      hi = Math.floor(hi / 0x80);
     }
-    out.push(v);
+    out.push(lo);
     this.push(Uint8Array.from(out));
   }
 
@@ -136,7 +140,8 @@ function hexBytes(hex: string): Uint8Array {
 function anyValue(w: Writer, value: AttributeValue) {
   if (typeof value === 'string') w.string(1, value, true);
   else if (typeof value === 'boolean') w.uint(2, value ? 1 : 0);
-  else if (Number.isInteger(value) && value >= 0) w.uint(3, value);
+  else if (Number.isSafeInteger(value))
+    w.uint(3, value); // int_value is int64: negative counters stay integers
   else w.double(4, value);
 }
 
