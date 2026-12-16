@@ -4,6 +4,7 @@ import { parse, write } from 'sdp-transform';
 import type { MediaAttributes, MediaDescription, SessionDescription } from 'sdp-transform';
 import type TypedEmitter from 'typed-emitter';
 import log, { LoggerNames, getLogger } from '../logger';
+import type { Throws } from '../utils/throws';
 import { debounce } from './debounce';
 import { NegotiationError, UnexpectedConnectionState } from './errors';
 import type { LoggerOptions } from './types';
@@ -489,7 +490,10 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this.latestOfferId > 0 && offerId > 0 && offerId !== this.latestOfferId;
   }
 
-  async setRemoteDescription(sd: RTCSessionDescriptionInit, offerId: number): Promise<boolean> {
+  async setRemoteDescription(
+    sd: RTCSessionDescriptionInit,
+    offerId: number,
+  ): Promise<Throws<boolean, NegotiationError>> {
     if (sd.type === 'answer' && this.isStaleAnswer(offerId)) {
       this.log.warn('ignoring answer for old offer', {
         offerId,
@@ -526,7 +530,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
   private async applyRemoteDescription(
     sd: RTCSessionDescriptionInit,
     offerId: number,
-  ): Promise<boolean> {
+  ): Promise<Throws<boolean, NegotiationError>> {
     let mungedSDP: string | undefined = undefined;
     if (sd.type === 'offer') {
       let { stereoMids, nackMids } = extractStereoAndNackAudioFromOffer(sd);
@@ -748,7 +752,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     }
   }
 
-  async createAndSendOffer(options?: RTCOfferOptions) {
+  async createAndSendOffer(options?: RTCOfferOptions): Promise<Throws<void, NegotiationError>> {
     const unlock = await this.offerLock.lock();
 
     try {
@@ -823,7 +827,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     }
   }
 
-  async createAndSetAnswer(): Promise<RTCSessionDescriptionInit> {
+  async createAndSetAnswer(): Promise<Throws<RTCSessionDescriptionInit, NegotiationError>> {
     const answer = await this.pc.createAnswer();
     const sdpParsed = parse(answer.sdp ?? '');
     sdpParsed.media.forEach((media) => {
@@ -873,7 +877,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this.pc.addTransceiver(kind, transceiverInit);
   }
 
-  addTrack(track: MediaStreamTrack) {
+  addTrack(track: MediaStreamTrack): Throws<RTCRtpSender, UnexpectedConnectionState> {
     if (!this._pc) {
       throw new UnexpectedConnectionState('PC closed, cannot add track');
     }
@@ -908,7 +912,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return Math.round(performance.now() - this.connectionStartedAt);
   }
 
-  setConfiguration(rtcConfig: RTCConfiguration) {
+  setConfiguration(rtcConfig: RTCConfiguration): Throws<void, UnexpectedConnectionState> {
     if (!this._pc) {
       throw new UnexpectedConnectionState('PC closed, cannot configure');
     }
@@ -1128,7 +1132,11 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     this._pc = null;
   };
 
-  private async setMungedSDP(sd: RTCSessionDescriptionInit, munged?: string, remote?: boolean) {
+  private async setMungedSDP(
+    sd: RTCSessionDescriptionInit,
+    munged?: string,
+    remote?: boolean,
+  ): Promise<Throws<void, NegotiationError>> {
     const originalSdp = sd.sdp;
     if (munged) {
       sd.sdp = munged;

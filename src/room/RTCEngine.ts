@@ -1003,7 +1003,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (!pcManager) {
         return;
       }
-      (async () => {
+      (async (): Promise<Throws<void, NegotiationError>> => {
         // an answer to an older offer is never applied by the publisher transport, so
         // neither its mapping nor anything else in it may replace the current answer's state
         if (pcManager.publisher.isStaleAnswer(offerId)) {
@@ -1583,11 +1583,16 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     return transceiver.sender;
   }
 
-  private async createRTCRtpSender(track: MediaStreamTrack) {
+  private async createRTCRtpSender(track: MediaStreamTrack): Promise<RTCRtpSender> {
     if (!this.pcManager) {
       throw new UnexpectedConnectionState('publisher is closed');
     }
-    return this.pcManager.addPublisherTrack(track);
+    try {
+      return this.pcManager.addPublisherTrack(track);
+    } catch (error) {
+      // NOTE: Rethrow errors to break Throws<...> type boundary
+      throw error;
+    }
   }
 
   // websocket reconnect behavior. if websocket is interrupted, and the PeerConnection
@@ -1923,7 +1928,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   private async resumeConnection(
     abortSignal: AbortSignal,
     reason?: ReconnectReason,
-  ): Promise<void> {
+  ): Promise<
+    Throws<
+      void,
+      UnexpectedConnectionState | SignalReconnectError | ConnectionError | NegotiationError
+    >
+  > {
     if (!this.url || !this.token) {
       // permanent failure, don't attempt reconnection
       throw new UnexpectedConnectionState('could not reconnect, url or token not saved');
