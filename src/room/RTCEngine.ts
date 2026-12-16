@@ -2199,7 +2199,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    */
   async sendDataTrackFrame(
     bytes: NonSharedUint8Array,
-  ): Promise<Throws<void, UnexpectedConnectionState>> {
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException>> {
     // Make sure we do have a data connection: on lazily negotiated publisher connections this is
     // what kicks negotiation off, and it waits for the channel to open. Memoized, so the
     // steady-state cost is one await on an already-resolved promise.
@@ -2209,7 +2209,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   private async resendReliableMessagesForResume(
     lastMessageSeq: number,
-  ): Promise<Throws<void, UnexpectedConnectionState>> {
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException | TypeError>> {
     await this.ensurePublisherConnected(DataChannelKind.RELIABLE);
     await this.reliableChannel.replay(lastMessageSeq);
   }
