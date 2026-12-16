@@ -1304,9 +1304,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     try {
       this.dataChannels.createPublisherChannels(this.pcManager, negotiated);
     } catch (error) {
-      // NOTE: Rethrow errors to break Throws<...> type boundary. The callers are the join,
-      // negotiate and send paths of the engine, which do not declare their errors.
-      throw error;
+      // The Throws<...> type stops here: the callers are the join, negotiate and send paths of
+      // the engine, which do not declare their errors. Only `RTCPeerConnection.createDataChannel()`
+      // throws in this call, so the error is a browser error and gets an SDK type.
+      throw new NegotiationError('could not create data channels', { cause: error });
     }
   }
 
@@ -1596,8 +1597,14 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     try {
       return this.pcManager.addPublisherTrack(track);
     } catch (error) {
-      // NOTE: Rethrow errors to break Throws<...> type boundary
-      throw error;
+      // The Throws<...> type stops here. An SDK error passes through. A browser error from
+      // `RTCPeerConnection.addTrack()` gets an SDK type.
+      if (error instanceof UnexpectedConnectionState) {
+        throw error;
+      }
+      throw new UnexpectedConnectionState('could not add track to the publisher connection', {
+        cause: error,
+      });
     }
   }
 
