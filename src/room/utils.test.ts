@@ -8,6 +8,7 @@ import { getBrowser } from '../utils/browserParser';
 import {
   ddExtensionURI,
   excludeFlexFecFromReceiver,
+  excludeFlexFecFromSender,
   extractMaxAgeFromRequestHeaders,
   getClientInfo,
   isAppleMobile,
@@ -900,5 +901,37 @@ describe('excludeFlexFecFromReceiver', () => {
     expect(
       excludeFlexFecFromReceiver({ setCodecPreferences } as unknown as RTCRtpTransceiver),
     ).toBe(false);
+  });
+});
+
+describe('excludeFlexFecFromSender', () => {
+  const vp8 = { mimeType: 'video/VP8', clockRate: 90000 };
+  const flexFec = { mimeType: 'video/flexfec-03', clockRate: 90000 };
+
+  const stubSenderCapabilities = (codecs: RTCRtpCodec[]) =>
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs, headerExtensions: [] }) });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('leaves flexfec out of what a sender offers', () => {
+    stubSenderCapabilities([vp8, flexFec]);
+    const setCodecPreferences = vi.fn();
+
+    expect(excludeFlexFecFromSender({ setCodecPreferences } as unknown as RTCRtpTransceiver)).toBe(
+      true,
+    );
+    expect(setCodecPreferences).toHaveBeenCalledWith([vp8]);
+  });
+
+  it('keeps the defaults of a platform that does not send flexfec', () => {
+    stubSenderCapabilities([vp8]);
+    const setCodecPreferences = vi.fn();
+
+    expect(excludeFlexFecFromSender({ setCodecPreferences } as unknown as RTCRtpTransceiver)).toBe(
+      true,
+    );
+    expect(setCodecPreferences).not.toHaveBeenCalled();
   });
 });

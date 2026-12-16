@@ -184,14 +184,37 @@ const flexFecMimeType = 'video/flexfec-03';
  * @internal
  */
 export function excludeFlexFecFromReceiver(transceiver: RTCRtpTransceiver): boolean {
+  if (typeof RTCRtpReceiver === 'undefined') {
+    return false;
+  }
+  return excludeFlexFec(transceiver, RTCRtpReceiver);
+}
+
+/**
+ * Leaves `flexfec-03` out of what a video sender offers, for rooms with FlexFEC disabled.
+ *
+ * Browsers do not send FlexFEC, so this only changes anything on platforms that do, such as
+ * React Native. Returns false when codec preferences cannot be set.
+ * @internal
+ */
+export function excludeFlexFecFromSender(transceiver: RTCRtpTransceiver): boolean {
+  if (typeof RTCRtpSender === 'undefined') {
+    return false;
+  }
+  return excludeFlexFec(transceiver, RTCRtpSender);
+}
+
+function excludeFlexFec(
+  transceiver: RTCRtpTransceiver,
+  capabilities: { getCapabilities?: (kind: string) => RTCRtpCapabilities | null },
+): boolean {
   if (
     typeof transceiver.setCodecPreferences !== 'function' ||
-    typeof RTCRtpReceiver === 'undefined' ||
-    typeof RTCRtpReceiver.getCapabilities !== 'function'
+    typeof capabilities.getCapabilities !== 'function'
   ) {
     return false;
   }
-  const codecs = RTCRtpReceiver.getCapabilities('video')?.codecs;
+  const codecs = capabilities.getCapabilities('video')?.codecs;
   if (!codecs) {
     return false;
   }

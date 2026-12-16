@@ -1843,3 +1843,42 @@ describe('RTCEngine receive media sections', () => {
     expect(addMediaSections(false)).toEqual({ audio: [], video: [['video/VP8'], ['video/VP8']] });
   });
 });
+
+describe('RTCEngine published video senders', () => {
+  const vp8 = { mimeType: 'video/VP8', clockRate: 90000 };
+  const flexFec = { mimeType: 'video/flexfec-03', clockRate: 90000 };
+
+  beforeEach(() => {
+    vi.stubGlobal('RTCRtpSender', {
+      getCapabilities: () => ({ codecs: [vp8, flexFec], headerExtensions: [] }),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Runs the FlexFEC exclusion for a published video sender, returning the preferences set. */
+  function publishVideo(flexFecEnabled: boolean) {
+    const engine = new RTCEngine({ ...roomOptionDefaults, flexFec: flexFecEnabled });
+    const preferences: string[][] = [];
+    const transceiver = {
+      setCodecPreferences: (codecs: RTCRtpCodec[]) =>
+        preferences.push(codecs.map((c) => c.mimeType)),
+    };
+    (
+      engine as unknown as {
+        excludeFlexFecFromPublishedVideo: (transceiver: unknown) => void;
+      }
+    ).excludeFlexFecFromPublishedVideo(transceiver);
+    return preferences;
+  }
+
+  it('keeps the platform defaults with FlexFEC enabled', () => {
+    expect(publishVideo(true)).toEqual([]);
+  });
+
+  it('leaves flexfec out of published video with FlexFEC disabled', () => {
+    expect(publishVideo(false)).toEqual([['video/VP8']]);
+  });
+});
