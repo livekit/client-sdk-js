@@ -1,4 +1,5 @@
 import { NegotiatedDataChannelID } from '@livekit/protocol';
+import type { Throws } from '../../utils/throws';
 import type { PCTransportManager } from '../PCTransportManager';
 import { FlowControlledDataChannel } from './FlowControlledDataChannel';
 import { LossyDataChannel } from './LossyDataChannel';
@@ -135,7 +136,10 @@ export class DataChannelManager {
    * With `negotiated`, the channels use fixed SCTP stream IDs agreed with the server instead of
    * the in-band DCEP open handshake, so the server can send on them right away.
    */
-  createPublisherChannels(pcManager: PCTransportManager, negotiated: boolean = false) {
+  createPublisherChannels(
+    pcManager: PCTransportManager,
+    negotiated: boolean = false,
+  ): Throws<void, DOMException | TypeError> {
     // Recreating (the Safari null-id path, or the in-band fallback after join): attaching the new
     // handles below closes the old ones, so unhook them first — the old channel's close must not
     // report an unexpected close.

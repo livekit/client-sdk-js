@@ -4,6 +4,7 @@ import { parse, write } from 'sdp-transform';
 import type { MediaAttributes, MediaDescription, SessionDescription } from 'sdp-transform';
 import type TypedEmitter from 'typed-emitter';
 import log, { LoggerNames, getLogger } from '../logger';
+import type { Throws } from '../utils/throws';
 import { debounce } from './debounce';
 import { NegotiationError, UnexpectedConnectionState } from './errors';
 import type { LoggerOptions } from './types';
@@ -489,7 +490,10 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this.latestOfferId > 0 && offerId > 0 && offerId !== this.latestOfferId;
   }
 
-  async setRemoteDescription(sd: RTCSessionDescriptionInit, offerId: number): Promise<boolean> {
+  async setRemoteDescription(
+    sd: RTCSessionDescriptionInit,
+    offerId: number,
+  ): Promise<Throws<boolean, NegotiationError>> {
     if (sd.type === 'answer' && this.isStaleAnswer(offerId)) {
       this.log.warn('ignoring answer for old offer', {
         offerId,
@@ -526,7 +530,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
   private async applyRemoteDescription(
     sd: RTCSessionDescriptionInit,
     offerId: number,
-  ): Promise<boolean> {
+  ): Promise<Throws<boolean, NegotiationError>> {
     let mungedSDP: string | undefined = undefined;
     if (sd.type === 'offer') {
       let { stereoMids, nackMids } = extractStereoAndNackAudioFromOffer(sd);
@@ -748,7 +752,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     }
   }
 
-  async createAndSendOffer(options?: RTCOfferOptions) {
+  async createAndSendOffer(options?: RTCOfferOptions): Promise<Throws<void, NegotiationError>> {
     const unlock = await this.offerLock.lock();
 
     try {
@@ -771,7 +775,13 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
         if (options?.iceRestart && currentSD) {
           // roll the remote description back in so createOffer produces a valid
           // ICE-restart offer on top of the already-negotiated state
-          await this._pc.setRemoteDescription(currentSD);
+          try {
+            await this._pc.setRemoteDescription(currentSD);
+          } catch (error) {
+            throw new NegotiationError('could not roll back to the remote description', {
+              cause: error,
+            });
+          }
         } else if (options?.iceRestart) {
           // ICE restart with no remote description to restart on: `renegotiate` would stall
           // (the pending offer is never answered), so throw for the caller to recreate the PC.
@@ -793,7 +803,12 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       // increase the offer id at the start to ensure the offer is always > 0 so that we can use 0 as a default value for legacy behavior
       const offerId = this.latestOfferId + 1;
       this.latestOfferId = offerId;
-      const offer = await this.pc.createOffer(options);
+      let offer: RTCSessionDescriptionInit;
+      try {
+        offer = await this.pc.createOffer(options);
+      } catch (error) {
+        throw new NegotiationError('could not create offer', { cause: error });
+      }
       this.log.debug('original offer', { sdp: offer.sdp });
 
       const sdpParsed = parse(offer.sdp ?? '');
@@ -823,8 +838,13 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     }
   }
 
-  async createAndSetAnswer(): Promise<RTCSessionDescriptionInit> {
-    const answer = await this.pc.createAnswer();
+  async createAndSetAnswer(): Promise<Throws<RTCSessionDescriptionInit, NegotiationError>> {
+    let answer: RTCSessionDescriptionInit;
+    try {
+      answer = await this.pc.createAnswer();
+    } catch (error) {
+      throw new NegotiationError('could not create answer', { cause: error });
+    }
     const sdpParsed = parse(answer.sdp ?? '');
     sdpParsed.media.forEach((media) => {
       ensureIPAddrMatchVersion(media);
@@ -861,7 +881,10 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return placeholderMidsFromTransceivers(this._pc?.getTransceivers() ?? [], this.reservedSenders);
   }
 
-  createDataChannel(label: string, dataChannelDict: RTCDataChannelInit) {
+  createDataChannel(
+    label: string,
+    dataChannelDict: RTCDataChannelInit,
+  ): Throws<RTCDataChannel, DOMException | TypeError> {
     return this.pc.createDataChannel(label, dataChannelDict);
   }
 
@@ -873,7 +896,9 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this.pc.addTransceiver(kind, transceiverInit);
   }
 
-  addTrack(track: MediaStreamTrack) {
+  addTrack(
+    track: MediaStreamTrack,
+  ): Throws<RTCRtpSender, UnexpectedConnectionState | DOMException> {
     if (!this._pc) {
       throw new UnexpectedConnectionState('PC closed, cannot add track');
     }
@@ -908,7 +933,9 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return Math.round(performance.now() - this.connectionStartedAt);
   }
 
-  setConfiguration(rtcConfig: RTCConfiguration) {
+  setConfiguration(
+    rtcConfig: RTCConfiguration,
+  ): Throws<void, UnexpectedConnectionState | DOMException | TypeError> {
     if (!this._pc) {
       throw new UnexpectedConnectionState('PC closed, cannot configure');
     }
@@ -1128,7 +1155,11 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     this._pc = null;
   };
 
-  private async setMungedSDP(sd: RTCSessionDescriptionInit, munged?: string, remote?: boolean) {
+  private async setMungedSDP(
+    sd: RTCSessionDescriptionInit,
+    munged?: string,
+    remote?: boolean,
+  ): Promise<Throws<void, NegotiationError>> {
     const originalSdp = sd.sdp;
     if (munged) {
       sd.sdp = munged;

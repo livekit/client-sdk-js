@@ -14,6 +14,7 @@ import PCTransport, {
   placeholderMidsFromTransceivers,
 } from './PCTransport';
 import { PCTransportManager } from './PCTransportManager';
+import { NegotiationError } from './errors';
 import { ddExtensionURI } from './utils';
 
 /** Parse the `key[=value]` pairs of an fmtp config into a comparable set. */
@@ -453,6 +454,30 @@ describe('createProbeOffer', () => {
     await expect(negotiation).resolves.toBeUndefined();
     expect(transport.onOffer).toHaveBeenCalledTimes(1);
     expect(await probe).toContain('o=- 1 2 IN');
+  });
+
+  it('wraps a browser error from createOffer in a NegotiationError', async () => {
+    const browserError = new DOMException('closed', 'InvalidStateError');
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        signalingState = 'stable';
+
+        getTransceivers = () => [];
+
+        async createOffer() {
+          throw browserError;
+        }
+      },
+    );
+    const transport = new PCTransport();
+    transport.onOffer = vi.fn();
+
+    const error = await transport.createAndSendOffer().catch((e) => e);
+
+    expect(error).toBeInstanceOf(NegotiationError);
+    expect(error.cause).toBe(browserError);
+    expect(transport.onOffer).not.toHaveBeenCalled();
   });
 });
 

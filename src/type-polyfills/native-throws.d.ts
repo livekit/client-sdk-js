@@ -14,3 +14,32 @@ interface RTCDataChannel {
   send(data: ArrayBuffer): NativeThrows<void, DOMException | TypeError>;
   send(data: ArrayBufferView<ArrayBuffer>): NativeThrows<void, DOMException | TypeError>;
 }
+
+interface RTCPeerConnection {
+  // InvalidAccessError (track already added), InvalidStateError (closed)
+  addTrack(
+    track: MediaStreamTrack,
+    ...streams: MediaStream[]
+  ): NativeThrows<RTCRtpSender, DOMException>;
+  // InvalidStateError, InvalidModificationError, InvalidAccessError, SyntaxError, NotSupportedError
+  setConfiguration(configuration?: RTCConfiguration): NativeThrows<void, DOMException | TypeError>;
+  // InvalidStateError, NotReadableError, OperationError
+  createOffer(
+    options?: RTCOfferOptions,
+  ): Promise<NativeThrows<RTCSessionDescriptionInit, DOMException>>;
+  createAnswer(
+    options?: RTCAnswerOptions,
+  ): Promise<NativeThrows<RTCSessionDescriptionInit, DOMException>>;
+  // InvalidStateError, InvalidAccessError, OperationError, RTCError
+  setLocalDescription(
+    description?: RTCLocalSessionDescriptionInit,
+  ): Promise<NativeThrows<void, DOMException | TypeError>>;
+  setRemoteDescription(
+    description: RTCSessionDescriptionInit,
+  ): Promise<NativeThrows<void, DOMException | TypeError>>;
+  // InvalidStateError, SyntaxError, OperationError, NotSupportedError, and a TypeError for a bad init
+  createDataChannel(
+    label: string,
+    dataChannelDict?: RTCDataChannelInit,
+  ): NativeThrows<RTCDataChannel, DOMException | TypeError>;
+}

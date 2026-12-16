@@ -5,7 +5,7 @@ import TypedPromise from '../utils/TypedPromise';
 import type { Throws } from '../utils/throws';
 import PCTransport, { type IceReconnectSignal, type IceSession, PCEvents } from './PCTransport';
 import { roomConnectOptionDefaults } from './defaults';
-import { ConnectionError, NegotiationError } from './errors';
+import { ConnectionError, NegotiationError, UnexpectedConnectionState } from './errors';
 import CriticalTimers from './timers';
 import type { LoggerOptions } from './types';
 import { sleep } from './utils';
@@ -153,11 +153,14 @@ export class PCTransportManager {
     this.updateState();
   }
 
-  createAndSendPublisherOffer(options?: RTCOfferOptions) {
+  createAndSendPublisherOffer(options?: RTCOfferOptions): Promise<Throws<void, NegotiationError>> {
     return this.publisher.createAndSendOffer(options);
   }
 
-  setPublisherAnswer(sd: RTCSessionDescriptionInit, offerId: number) {
+  setPublisherAnswer(
+    sd: RTCSessionDescriptionInit,
+    offerId: number,
+  ): Promise<Throws<boolean, NegotiationError>> {
     return this.publisher.setRemoteDescription(sd, offerId);
   }
 
@@ -195,7 +198,7 @@ export class PCTransportManager {
    * offer. Setting the flag only risks withholding candidates during the window that decides
    * whether the reconnect succeeded.
    */
-  async triggerIceRestart() {
+  async triggerIceRestart(): Promise<Throws<void, NegotiationError>> {
     this.iceLog.warn('triggering ICE restart');
     if (this.needsPublisher) {
       await this.createAndSendPublisherOffer({ iceRestart: true });
@@ -235,7 +238,10 @@ export class PCTransportManager {
     }
   }
 
-  async createSubscriberAnswerFromOffer(sd: RTCSessionDescriptionInit, offerId: number) {
+  async createSubscriberAnswerFromOffer(
+    sd: RTCSessionDescriptionInit,
+    offerId: number,
+  ): Promise<Throws<RTCSessionDescriptionInit | undefined, NegotiationError>> {
     this.log.debug('received server offer', {
       RTCSdpType: sd.type,
       sdp: sd.sdp,
@@ -256,7 +262,10 @@ export class PCTransportManager {
     }
   }
 
-  updateConfiguration(config: RTCConfiguration, iceRestart?: boolean) {
+  updateConfiguration(
+    config: RTCConfiguration,
+    iceRestart?: boolean,
+  ): Throws<void, UnexpectedConnectionState | DOMException | TypeError> {
     this.log.debug('updating rtc configuration', { iceRestart });
     this.publisher.setConfiguration(config);
     this.subscriber?.setConfiguration(config);
@@ -265,7 +274,10 @@ export class PCTransportManager {
     }
   }
 
-  async ensurePCTransportConnection(abortController?: AbortController, timeout?: number) {
+  async ensurePCTransportConnection(
+    abortController?: AbortController,
+    timeout?: number,
+  ): Promise<Throws<void, ConnectionError>> {
     const unlock = await this.connectionLock.lock();
     try {
       if (
@@ -372,11 +384,16 @@ export class PCTransportManager {
     return this.publisher.getMaxMessageSize();
   }
 
-  addPublisherTrack(track: MediaStreamTrack) {
+  addPublisherTrack(
+    track: MediaStreamTrack,
+  ): Throws<RTCRtpSender, UnexpectedConnectionState | DOMException> {
     return this.publisher.addTrack(track);
   }
 
-  createPublisherDataChannel(label: string, dataChannelDict: RTCDataChannelInit) {
+  createPublisherDataChannel(
+    label: string,
+    dataChannelDict: RTCDataChannelInit,
+  ): Throws<RTCDataChannel, DOMException | TypeError> {
     return this.publisher.createDataChannel(label, dataChannelDict);
   }
 
@@ -439,7 +456,7 @@ export class PCTransportManager {
     pcTransport: PCTransport,
     abortController?: AbortController,
     timeout: number = this.peerConnectionTimeout,
-  ) {
+  ): Promise<Throws<void, ConnectionError>> {
     const connectionState = pcTransport.getConnectionState();
     if (connectionState === 'connected') {
       return;

@@ -1003,7 +1003,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (!pcManager) {
         return;
       }
-      (async () => {
+      (async (): Promise<Throws<void, NegotiationError>> => {
         // an answer to an older offer is never applied by the publisher transport, so
         // neither its mapping nor anything else in it may replace the current answer's state
         if (pcManager.publisher.isStaleAnswer(offerId)) {
@@ -1290,7 +1290,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     );
   }
 
-  private createDataChannels(negotiated: boolean = this.useNegotiatedDataChannels()) {
+  private createDataChannels(negotiated: boolean = this.useNegotiatedDataChannels()): void {
     if (!this.pcManager) {
       return;
     }
@@ -1301,7 +1301,14 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       // them to open.
       this.publisherConnectionPromise = undefined;
     }
-    this.dataChannels.createPublisherChannels(this.pcManager, negotiated);
+    try {
+      this.dataChannels.createPublisherChannels(this.pcManager, negotiated);
+    } catch (error) {
+      // The Throws<...> type stops here: the callers are the join, negotiate and send paths of
+      // the engine, which do not declare their errors. Only `RTCPeerConnection.createDataChannel()`
+      // throws in this call, so the error is a browser error and gets an SDK type.
+      throw new NegotiationError('could not create data channels', { cause: error });
+    }
   }
 
   private handleDataChannel = ({ channel }: RTCDataChannelEvent) => {
@@ -1583,11 +1590,22 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     return transceiver.sender;
   }
 
-  private async createRTCRtpSender(track: MediaStreamTrack) {
+  private async createRTCRtpSender(track: MediaStreamTrack): Promise<RTCRtpSender> {
     if (!this.pcManager) {
       throw new UnexpectedConnectionState('publisher is closed');
     }
-    return this.pcManager.addPublisherTrack(track);
+    try {
+      return this.pcManager.addPublisherTrack(track);
+    } catch (error) {
+      // The Throws<...> type stops here. An SDK error passes through. A browser error from
+      // `RTCPeerConnection.addTrack()` gets an SDK type.
+      if (error instanceof UnexpectedConnectionState) {
+        throw error;
+      }
+      throw new UnexpectedConnectionState('could not add track to the publisher connection', {
+        cause: error,
+      });
+    }
   }
 
   // websocket reconnect behavior. if websocket is interrupted, and the PeerConnection
@@ -1923,7 +1941,17 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   private async resumeConnection(
     abortSignal: AbortSignal,
     reason?: ReconnectReason,
-  ): Promise<void> {
+  ): Promise<
+    Throws<
+      void,
+      | UnexpectedConnectionState
+      | SignalReconnectError
+      | ConnectionError
+      | NegotiationError
+      | DOMException
+      | TypeError
+    >
+  > {
     if (!this.url || !this.token) {
       // permanent failure, don't attempt reconnection
       throw new UnexpectedConnectionState('could not reconnect, url or token not saved');

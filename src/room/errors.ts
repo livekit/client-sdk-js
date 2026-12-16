@@ -242,16 +242,16 @@ export class UnsupportedServer extends LivekitError {
 export class UnexpectedConnectionState extends LivekitError {
   readonly name = 'UnexpectedConnectionState';
 
-  constructor(message?: string) {
-    super(12, message || 'unexpected connection state');
+  constructor(message?: string, options?: { cause?: unknown }) {
+    super(12, message || 'unexpected connection state', options);
   }
 }
 
 export class NegotiationError extends LivekitError {
   readonly name = 'NegotiationError';
 
-  constructor(message?: string) {
-    super(13, message || 'unable to negotiate');
+  constructor(message?: string, options?: { cause?: unknown }) {
+    super(13, message || 'unable to negotiate', options);
   }
 }
 
