@@ -153,14 +153,16 @@ export class PCTransportManager {
     this.updateState();
   }
 
-  createAndSendPublisherOffer(options?: RTCOfferOptions): Promise<Throws<void, NegotiationError>> {
+  createAndSendPublisherOffer(
+    options?: RTCOfferOptions,
+  ): Promise<Throws<void, NegotiationError | DOMException | TypeError>> {
     return this.publisher.createAndSendOffer(options);
   }
 
   setPublisherAnswer(
     sd: RTCSessionDescriptionInit,
     offerId: number,
-  ): Promise<Throws<boolean, NegotiationError>> {
+  ): Promise<Throws<boolean, NegotiationError | DOMException | TypeError>> {
     return this.publisher.setRemoteDescription(sd, offerId);
   }
 
@@ -198,7 +200,7 @@ export class PCTransportManager {
    * offer. Setting the flag only risks withholding candidates during the window that decides
    * whether the reconnect succeeded.
    */
-  async triggerIceRestart(): Promise<Throws<void, NegotiationError>> {
+  async triggerIceRestart(): Promise<Throws<void, NegotiationError | DOMException | TypeError>> {
     this.iceLog.warn('triggering ICE restart');
     if (this.needsPublisher) {
       await this.createAndSendPublisherOffer({ iceRestart: true });
@@ -241,7 +243,9 @@ export class PCTransportManager {
   async createSubscriberAnswerFromOffer(
     sd: RTCSessionDescriptionInit,
     offerId: number,
-  ): Promise<Throws<RTCSessionDescriptionInit | undefined, NegotiationError>> {
+  ): Promise<
+    Throws<RTCSessionDescriptionInit | undefined, NegotiationError | DOMException | TypeError>
+  > {
     this.log.debug('received server offer', {
       RTCSdpType: sd.type,
       sdp: sd.sdp,
@@ -265,7 +269,7 @@ export class PCTransportManager {
   updateConfiguration(
     config: RTCConfiguration,
     iceRestart?: boolean,
-  ): Throws<void, UnexpectedConnectionState> {
+  ): Throws<void, UnexpectedConnectionState | DOMException | TypeError> {
     this.log.debug('updating rtc configuration', { iceRestart });
     this.publisher.setConfiguration(config);
     this.subscriber?.setConfiguration(config);
@@ -384,11 +388,16 @@ export class PCTransportManager {
     return this.publisher.getMaxMessageSize();
   }
 
-  addPublisherTrack(track: MediaStreamTrack): Throws<RTCRtpSender, UnexpectedConnectionState> {
+  addPublisherTrack(
+    track: MediaStreamTrack,
+  ): Throws<RTCRtpSender, UnexpectedConnectionState | DOMException> {
     return this.publisher.addTrack(track);
   }
 
-  createPublisherDataChannel(label: string, dataChannelDict: RTCDataChannelInit) {
+  createPublisherDataChannel(
+    label: string,
+    dataChannelDict: RTCDataChannelInit,
+  ): Throws<RTCDataChannel, DOMException | TypeError> {
     return this.publisher.createDataChannel(label, dataChannelDict);
   }
 

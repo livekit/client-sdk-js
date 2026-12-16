@@ -1003,7 +1003,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (!pcManager) {
         return;
       }
-      (async (): Promise<Throws<void, NegotiationError>> => {
+      (async (): Promise<Throws<void, NegotiationError | DOMException | TypeError>> => {
         // an answer to an older offer is never applied by the publisher transport, so
         // neither its mapping nor anything else in it may replace the current answer's state
         if (pcManager.publisher.isStaleAnswer(offerId)) {
@@ -1290,7 +1290,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     );
   }
 
-  private createDataChannels(negotiated: boolean = this.useNegotiatedDataChannels()) {
+  private createDataChannels(negotiated: boolean = this.useNegotiatedDataChannels()): void {
     if (!this.pcManager) {
       return;
     }
@@ -1301,7 +1301,13 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       // them to open.
       this.publisherConnectionPromise = undefined;
     }
-    this.dataChannels.createPublisherChannels(this.pcManager, negotiated);
+    try {
+      this.dataChannels.createPublisherChannels(this.pcManager, negotiated);
+    } catch (error) {
+      // NOTE: Rethrow errors to break Throws<...> type boundary. The callers are the join,
+      // negotiate and send paths of the engine, which do not declare their errors.
+      throw error;
+    }
   }
 
   private handleDataChannel = ({ channel }: RTCDataChannelEvent) => {
@@ -1931,7 +1937,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   ): Promise<
     Throws<
       void,
-      UnexpectedConnectionState | SignalReconnectError | ConnectionError | NegotiationError
+      | UnexpectedConnectionState
+      | SignalReconnectError
+      | ConnectionError
+      | NegotiationError
+      | DOMException
+      | TypeError
     >
   > {
     if (!this.url || !this.token) {

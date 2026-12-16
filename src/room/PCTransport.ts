@@ -493,7 +493,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
   async setRemoteDescription(
     sd: RTCSessionDescriptionInit,
     offerId: number,
-  ): Promise<Throws<boolean, NegotiationError>> {
+  ): Promise<Throws<boolean, NegotiationError | DOMException | TypeError>> {
     if (sd.type === 'answer' && this.isStaleAnswer(offerId)) {
       this.log.warn('ignoring answer for old offer', {
         offerId,
@@ -530,7 +530,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
   private async applyRemoteDescription(
     sd: RTCSessionDescriptionInit,
     offerId: number,
-  ): Promise<Throws<boolean, NegotiationError>> {
+  ): Promise<Throws<boolean, NegotiationError | DOMException | TypeError>> {
     let mungedSDP: string | undefined = undefined;
     if (sd.type === 'offer') {
       let { stereoMids, nackMids } = extractStereoAndNackAudioFromOffer(sd);
@@ -752,7 +752,9 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     }
   }
 
-  async createAndSendOffer(options?: RTCOfferOptions): Promise<Throws<void, NegotiationError>> {
+  async createAndSendOffer(
+    options?: RTCOfferOptions,
+  ): Promise<Throws<void, NegotiationError | DOMException | TypeError>> {
     const unlock = await this.offerLock.lock();
 
     try {
@@ -827,7 +829,9 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     }
   }
 
-  async createAndSetAnswer(): Promise<Throws<RTCSessionDescriptionInit, NegotiationError>> {
+  async createAndSetAnswer(): Promise<
+    Throws<RTCSessionDescriptionInit, NegotiationError | DOMException>
+  > {
     const answer = await this.pc.createAnswer();
     const sdpParsed = parse(answer.sdp ?? '');
     sdpParsed.media.forEach((media) => {
@@ -865,7 +869,10 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return placeholderMidsFromTransceivers(this._pc?.getTransceivers() ?? [], this.reservedSenders);
   }
 
-  createDataChannel(label: string, dataChannelDict: RTCDataChannelInit) {
+  createDataChannel(
+    label: string,
+    dataChannelDict: RTCDataChannelInit,
+  ): Throws<RTCDataChannel, DOMException | TypeError> {
     return this.pc.createDataChannel(label, dataChannelDict);
   }
 
@@ -877,7 +884,9 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return this.pc.addTransceiver(kind, transceiverInit);
   }
 
-  addTrack(track: MediaStreamTrack): Throws<RTCRtpSender, UnexpectedConnectionState> {
+  addTrack(
+    track: MediaStreamTrack,
+  ): Throws<RTCRtpSender, UnexpectedConnectionState | DOMException> {
     if (!this._pc) {
       throw new UnexpectedConnectionState('PC closed, cannot add track');
     }
@@ -912,7 +921,9 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return Math.round(performance.now() - this.connectionStartedAt);
   }
 
-  setConfiguration(rtcConfig: RTCConfiguration): Throws<void, UnexpectedConnectionState> {
+  setConfiguration(
+    rtcConfig: RTCConfiguration,
+  ): Throws<void, UnexpectedConnectionState | DOMException | TypeError> {
     if (!this._pc) {
       throw new UnexpectedConnectionState('PC closed, cannot configure');
     }
