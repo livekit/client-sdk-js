@@ -2175,8 +2175,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         await this.lossyChannel.send(msg);
       }
     } catch (error) {
-      // NOTE: Rethrow errors to break Throws<...> type boundary
-      throw error;
+      // The Throws<...> type stops here. An SDK error passes through. A browser error from
+      // `RTCDataChannel.send()` gets an SDK type, so no caller receives it by accident.
+      if (error instanceof UnexpectedConnectionState) {
+        throw error;
+      }
+      throw new PublishDataError('could not send data packet', { cause: error });
     }
   }
 
@@ -2189,12 +2193,20 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    */
   async sendDataTrackFrame(
     bytes: NonSharedUint8Array,
-  ): Promise<Throws<void, UnexpectedConnectionState | DOMException>> {
+  ): Promise<Throws<void, UnexpectedConnectionState | PublishDataError>> {
     // Make sure we do have a data connection: on lazily negotiated publisher connections this is
     // what kicks negotiation off, and it waits for the channel to open. Memoized, so the
     // steady-state cost is one await on an already-resolved promise.
     await this.ensurePublisherConnected(DataChannelKind.DATA_TRACK_LOSSY);
-    await this.dataTrackChannel.send(bytes);
+    try {
+      await this.dataTrackChannel.send(bytes);
+    } catch (error) {
+      // The caller does not catch, so the browser error of `RTCDataChannel.send()` stops here.
+      if (error instanceof UnexpectedConnectionState) {
+        throw error;
+      }
+      throw new PublishDataError('could not send data track frame', { cause: error });
+    }
   }
 
   private async resendReliableMessagesForResume(
