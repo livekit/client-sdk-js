@@ -301,6 +301,8 @@ export default abstract class LocalTrack<
       // a change in flight may still move the capture, so it is left to the restart queued behind it
       !this.trackChangeLock.isLocked() &&
       this._mediaStreamTrack.getSettings().deviceId === unwrapConstraint(deviceId) &&
+      // the OS default behind `default` may have changed since the capture opened
+      unwrapConstraint(deviceId) !== 'default' &&
       this._mediaStreamTrack.readyState === 'live'
     ) {
       return true;
