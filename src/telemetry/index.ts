@@ -38,7 +38,17 @@ export interface TelemetryHost {
   endpoint?: string;
 }
 
-const pipeline = new Pipeline();
+// Created at first use, never at module load: an app that imports no Room, or only
+// `disableTelemetry()`, drops the pipeline and everything it reaches.
+let created: Pipeline | undefined;
+let optedOut = false;
+function getPipeline(): Pipeline {
+  if (!created) {
+    created = new Pipeline();
+    if (optedOut) created.disable();
+  }
+  return created;
+}
 let host: TelemetryHost = {};
 let installed = false;
 let stopDevice: (() => void) | undefined;
@@ -56,6 +66,7 @@ function onLog(
   // the logger hands over a line that carries the Room, before any log extension of the app runs.
   // The public `getLogger()` hands an app the SDK's named loggers too, and a room without
   // telemetry uses them. Such a line carries no Room and stays local.
+  const pipeline = getPipeline();
   if (pipeline.disabled) return;
   // The body is the message when it is text: the SDK's messages are fixed templates
   // (`log-messages.test.ts` keeps them so). Anything else, an error object for example, exports
@@ -72,6 +83,7 @@ function onLog(
 }
 
 function applyHost() {
+  const pipeline = getPipeline();
   pipeline.endpoint = host.endpoint;
   if (host.storage) pipeline.storage = host.storage;
   const browser = host.sdk ? undefined : getBrowser();
@@ -95,6 +107,7 @@ function applyHost() {
 function install() {
   if (installed) return;
   installed = true;
+  const pipeline = getPipeline();
   if (pipeline.disabled) return;
   safe(() => {
     applyHost();
@@ -110,7 +123,7 @@ function install() {
 /** @internal */
 export function configureTelemetryHost(next: TelemetryHost) {
   host = next;
-  if (pipeline.disabled)
+  if (getPipeline().disabled)
     safe(() => next.storage?.clear(), undefined); // opted out: nothing cached survives
   else if (installed) safe(applyHost, undefined);
 }
@@ -125,8 +138,14 @@ export function configureTelemetryHost(next: TelemetryHost) {
 export function disableTelemetry(): void {
   // Before the first Room the host's cache (a previous launch's batches) is not installed yet: it
   // is purged all the same.
-  if (host.storage) pipeline.storage = host.storage;
-  pipeline.disable();
+  optedOut = true;
+  if (created) {
+    if (host.storage) created.storage = host.storage;
+    created.disable();
+  } else {
+    // No pipeline yet, and this call must not be what creates one: the purge is the store's own.
+    safe(() => host.storage?.clear(), undefined);
+  }
   installed = true;
   safe(() => {
     stopDevice?.();
@@ -137,14 +156,16 @@ export function disableTelemetry(): void {
 
 /** @internal What the SDK calls: every entry point and every object handed out is guarded. */
 export const runtime = {
-  pipeline,
+  get pipeline() {
+    return getPipeline();
+  },
 
   scope(): TelemetryScope {
     install();
-    return guarded(new TelemetryScope(pipeline));
+    return guarded(new TelemetryScope(getPipeline()));
   },
 
   poller(scope: TelemetryScope, source: PeerStatsSource): StatsPoller {
-    return guarded(new StatsPoller(scope, pipeline, source));
+    return guarded(new StatsPoller(scope, getPipeline(), source));
   },
 };
