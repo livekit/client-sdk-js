@@ -2167,10 +2167,15 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     // The full-buffer policy (drop for lossy, wait/replay for reliable) is the channel's own, as
     // is emitting the buffer-status change once the send settles.
-    if (kind === DataChannelKind.RELIABLE) {
-      await this.reliableChannel.send(msg, packet.sequence);
-    } else {
-      await this.lossyChannel.send(msg);
+    try {
+      if (kind === DataChannelKind.RELIABLE) {
+        await this.reliableChannel.send(msg, packet.sequence);
+      } else {
+        await this.lossyChannel.send(msg);
+      }
+    } catch (error) {
+      // NOTE: Rethrow errors to break Throws<...> type boundary
+      throw error;
     }
   }
 
@@ -2186,12 +2191,22 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     // what kicks negotiation off, and it waits for the channel to open. Memoized, so the
     // steady-state cost is one await on an already-resolved promise.
     await this.ensurePublisherConnected(DataChannelKind.DATA_TRACK_LOSSY);
-    await this.dataTrackChannel.send(bytes);
+    try {
+      await this.dataTrackChannel.send(bytes);
+    } catch (error) {
+      // NOTE: Rethrow errors to break Throws<...> type boundary
+      throw error;
+    }
   }
 
   private async resendReliableMessagesForResume(lastMessageSeq: number) {
     await this.ensurePublisherConnected(DataChannelKind.RELIABLE);
-    await this.reliableChannel.replay(lastMessageSeq);
+    try {
+      await this.reliableChannel.replay(lastMessageSeq);
+    } catch (error) {
+      // NOTE: Rethrow errors to break Throws<...> type boundary
+      throw error;
+    }
   }
 
   /** The flow-control gate for `kind` — see {@link FlowControlledDataChannel}. */
@@ -2208,7 +2223,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     if (!dc) {
       throw new UnexpectedConnectionState(`DataChannel not found, kind: ${kind}`);
     }
-    return this.flowControlFor(kind).waitForHeadroomWithLock(dc);
+    try {
+      await this.flowControlFor(kind).waitForHeadroomWithLock(dc);
+    } catch (error) {
+      // NOTE: Rethrow errors to break Throws<...> type boundary
+      throw error;
+    }
   }
 
   /**
