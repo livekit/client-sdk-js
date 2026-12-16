@@ -460,7 +460,7 @@ export class TelemetryScope {
     this.granted = false;
   }
 
-  setRoom(identity: RoomIdentity, replace = false) {
+  setRoom(identity: RoomIdentity, replace?: boolean) {
     if (!this.admits()) return;
     this.identity = replace ? { ...identity } : { ...this.identity, ...identity };
   }
@@ -745,7 +745,7 @@ export class TelemetryScope {
    * meanwhile, so this late removal belongs to the earlier subscription and the pending subscribe
    * stays open.
    */
-  trackEnded(sid: string, desired = false) {
+  trackEnded(sid: string, desired?: boolean) {
     const pending = this.pending.get(sid);
     if (pending && !desired) {
       const timedOut = Date.now() >= pending.deadline;
@@ -907,7 +907,7 @@ export class TelemetryScope {
   }
 
   /** The Room left connected for good — never on a reconnect. `gaveUp`: the engine stopped reconnecting. */
-  disconnected(reason = DisconnectReason.UNKNOWN_REASON, gaveUp = false) {
+  disconnected(reason = DisconnectReason.UNKNOWN_REASON, gaveUp?: boolean) {
     // The protobuf names are the registry's values; the client giving up has one of its own.
     const name = gaveUp
       ? LkDisconnectReason.RECONNECT_FAILED

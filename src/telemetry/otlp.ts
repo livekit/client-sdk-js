@@ -82,14 +82,14 @@ class Writer {
   }
 
   /** `writeEmpty`: the field is one of a `oneof`, where an empty value is still a value. */
-  bytes(field: number, value: Uint8Array, writeEmpty = false) {
+  bytes(field: number, value: Uint8Array, writeEmpty?: boolean) {
     if (value.length === 0 && !writeEmpty) return;
     this.tag(field, 2);
     this.varint(value.length);
     this.push(value);
   }
 
-  string(field: number, value: string, writeEmpty = false) {
+  string(field: number, value: string, writeEmpty?: boolean) {
     this.bytes(field, encoder.encode(value), writeEmpty);
   }
 

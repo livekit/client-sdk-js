@@ -311,7 +311,7 @@ export class Pipeline {
    * that project, an unassigned one waits for its Room's first project (`adopt`). Process records
    * go to the latest project.
    */
-  record(record: TelemetryRecord, scope?: TelemetryScope, exempt = false, owner?: Owner) {
+  record(record: TelemetryRecord, scope?: TelemetryScope, exempt?: boolean, owner?: Owner) {
     if (this.disabled) return;
     // A Room without ingest, or a join that ended without the server's answer, collects nothing.
     if (owner?.collects === false || owner?.pin?.accepted === false) {
@@ -385,7 +385,7 @@ export class Pipeline {
     serverUrl: string,
     token: string,
     scope?: TelemetryScope,
-    eligible = false,
+    eligible?: boolean,
     pin?: Pin,
   ): string | undefined {
     if (this.disabled) return undefined; // no credential is taken after the opt-out
@@ -432,7 +432,7 @@ export class Pipeline {
       return undefined;
     }
     this.adopt(scope, host, pin);
-    this.wake();
+    this.wake(0);
     return host;
   }
 
@@ -583,7 +583,7 @@ export class Pipeline {
    * One upload pass after `delay`. Only the earliest pass asked for is kept, and the opt-out cancels
    * it. The pass spends the interval allowance like any other.
    */
-  private wake(delay = 0) {
+  private wake(delay: number) {
     const at = Date.now() + delay;
     if (this.waking && this.wakingAt <= at) return;
     clearTimeout(this.waking);
@@ -603,7 +603,7 @@ export class Pipeline {
   }
 
   /** Cache what is queued, then send what the policy allows; `force` (background, page hide) drains without the budget, within every hold and pause. */
-  async flush(force = false): Promise<void> {
+  async flush(force?: boolean): Promise<void> {
     // One pass at a time; a flush asked for during a pass runs right after it, never skipped.
     while (this.flushing) await this.flushing;
     if (this.disabled) return;
@@ -613,7 +613,7 @@ export class Pipeline {
     await this.flushing;
   }
 
-  private async pass(force: boolean): Promise<void> {
+  private async pass(force?: boolean): Promise<void> {
     // At the start of the pass and not in the timer callback. A 413 that is still out when the
     // timer fires puts its batch in the set after the callback, and this pass runs after it.
     if (this.due) this.scarce.clear();
@@ -707,7 +707,7 @@ export class Pipeline {
     }
   }
 
-  private persist(force = false) {
+  private persist(force?: boolean) {
     const ready: TelemetryRecord[] = [];
     const waiting: typeof this.queue = [];
     for (const entry of this.queue) {
