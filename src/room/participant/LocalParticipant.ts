@@ -1003,12 +1003,14 @@ export class LocalParticipant extends Participant {
     prepared?: PreparedPublicationState,
   ) {
     // Before the signal connects, `publishTrack` reserves a sender, and the reservation's
-    // attachment comes back here for the same media: that is one attempt, reported once.
+    // attachment comes back here for the same track: that is one attempt, reported once. The
+    // track is the identity, because a processor replaces its media in between. The media is the
+    // identity of a raw `MediaStreamTrack`, which comes back wrapped in a new `LocalTrack`.
     const media = 'mediaStreamTrack' in track ? track.mediaStreamTrack : track;
-    if (this.reportedPublishes.has(media)) {
+    if (this.reportedPublishes.has(track) || this.reportedPublishes.has(media)) {
       return this.publishOrRepublishTrack(track, options, isRepublish, false, prepared);
     }
-    this.reportedPublishes.add(media);
+    this.reportedPublishes.add(track).add(media);
     const publish = {};
     this.diagnose?.({
       type: 'publishStarted',
@@ -1030,6 +1032,7 @@ export class LocalParticipant extends Participant {
       this.diagnose?.({ type: 'publishEnded', publish, error });
       throw error;
     } finally {
+      this.reportedPublishes.delete(track);
       this.reportedPublishes.delete(media);
     }
   }

@@ -178,6 +178,30 @@ describe('telemetry extension', () => {
     expect(events).toHaveLength(4);
   });
 
+  test('a publish whose media a processor replaces before the reservation returns is still one attempt', async () => {
+    const participant = new Room().localParticipant as unknown as {
+      diagnose: (event: RoomDiagnostic) => void;
+      publishSpanned: (
+        track: object,
+        options: undefined,
+        republish: boolean,
+        plan?: object,
+      ) => Promise<unknown>;
+      publishOrRepublishTrack: () => Promise<unknown>;
+    };
+    const events: string[] = [];
+    participant.diagnose = (event) => events.push(event.type);
+    const track = { kind: 'audio', mediaStreamTrack: {} };
+    vi.spyOn(participant, 'publishOrRepublishTrack')
+      .mockImplementationOnce(() => {
+        track.mediaStreamTrack = {}; // a processor: the getter now returns its output
+        return participant.publishSpanned(track, undefined, false, {});
+      })
+      .mockResolvedValueOnce({ trackSid: 'TR_processed' });
+    await participant.publishSpanned(track, undefined, false);
+    expect(events).toEqual(['publishStarted', 'publishEnded']);
+  });
+
   test('a warning of a module that names no Room stays local, with its detail', async () => {
     const room = new Room(); // installs the log capture
     const marker = 'PRIVATE-marker-7f3a';
