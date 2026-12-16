@@ -215,6 +215,17 @@ describe('storage', () => {
     expect(parseBatchId('garbage')).toBeUndefined();
     // A time that is not a number would never age out: the id is not a batch.
     expect(parseBatchId('garbage_000001_1_l_review.livekit.cloud')).toBeUndefined();
+    // Only the 15 decimal digits that `batchId` writes: other spellings of a number are not a time.
+    for (const time of [
+      '9e15',
+      '000000000009e15',
+      '0x00000000000ff',
+      '00000000001.000',
+      '1',
+      ' 00000000000001',
+    ])
+      expect(parseBatchId(`${time}_000001_1_l_p.livekit.cloud`)).toBeUndefined();
+    expect(parseBatchId('000000000000000_000001_1_l_p.livekit.cloud')?.timeMs).toBe(0);
     const older = batchId({ timeMs: 1_000, records: 1, kind: 'logs', host: '' }, 2);
     const newer = batchId({ timeMs: 2_000, records: 1, kind: 'logs', host: '' }, 1);
     expect([newer, older].sort()).toEqual([older, newer]);
@@ -2607,6 +2618,21 @@ describe('pipeline', () => {
     expect(calls.length).toBeGreaterThan(0); // not held
     const reconnect = records.find((r) => r.kind === 'span' && r.name === 'lk.reconnect');
     expect(reconnect?.attributes['lk.outcome']).toBe('ok');
+  });
+
+  test('a cached batch whose time is not in the form batchId writes is discarded, not kept forever', async () => {
+    const calls = mockFetch([]);
+    const scope = connectedScope(pipeline);
+    const body = encodeBatch([
+      { kind: 'log', timeMs: Date.now(), severity: 'info', attributes: { 'custom.odd': 1 } },
+    ]);
+    // `Number('9e15')` is a safe integer far in the future: it would never age out.
+    pipeline.storage.put(`9e15_000001_1_l_${scope.host}`, body);
+    scope.emit('custom.behind');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1);
+    expect(await textOf(calls[0])).not.toContain('custom.odd');
+    expect(pipeline.stats().cached).toBe(0);
   });
 
   test('a cached batch that the encoder cannot write is dropped, and the batch behind it still goes', async () => {

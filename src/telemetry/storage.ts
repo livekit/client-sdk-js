@@ -55,11 +55,11 @@ export function batchId(meta: BatchMeta, sequence: number): string {
 export function parseBatchId(id: string): BatchMeta | undefined {
   const [time, , records, flag = '', ...host] = id.split('_');
   const kind = flag.toLowerCase();
-  const timeMs = Number(time);
-  // A corrupt time would never age out: such an id is not a batch of ours.
-  if ((kind !== 'l' && kind !== 't') || !Number.isSafeInteger(timeMs)) return undefined;
+  // A corrupt time would never age out: such an id is not a batch of ours. `batchId` writes 15
+  // decimal digits, always a valid date; `9e15`, `0x1` or `1.0` are not its spellings.
+  if ((kind !== 'l' && kind !== 't') || !/^\d{15}$/.test(time)) return undefined;
   return {
-    timeMs,
+    timeMs: Number(time),
     records: Number(records) || 0,
     kind: kind === 'l' ? 'logs' : 'traces',
     host: host.join('_'),
