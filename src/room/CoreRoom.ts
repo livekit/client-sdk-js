@@ -732,7 +732,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.log.debug(`prepareConnection to ${url}`);
     try {
       if (isCloud(new URL(url)) && token) {
-        this.regionUrlProvider = new RegionUrlProvider(url, token);
+        this.regionUrlProvider = new RegionUrlProvider(
+          url,
+          token,
+          this.options.regionRefresh !== 'on-demand',
+        );
         const regionUrl = await this.regionUrlProvider.getNextBestRegionUrl();
         // we will not replace the regionUrl if an attempt had already started
         // to avoid overriding regionUrl after a new connection attempt had started
@@ -832,7 +836,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
     if (isCloud(new URL(url))) {
       if (this.regionUrlProvider === undefined) {
-        this.regionUrlProvider = new RegionUrlProvider(url, token);
+        this.regionUrlProvider = new RegionUrlProvider(
+          url,
+          token,
+          this.options.regionRefresh !== 'on-demand',
+        );
       } else {
         this.regionUrlProvider.updateToken(token);
       }
