@@ -542,6 +542,40 @@ describe('E2EEManager key posting', () => {
     manager.dispose();
   });
 
+  it('keeps a failed key the current key of its participant after a key for another one', async () => {
+    const { room, worker, keyProvider, manager } = makeKeyManager({ sharedKey: false });
+    manager.setup(room);
+    takePostedKeys(worker);
+    const takePosted = () =>
+      worker.postMessage.mock.calls
+        .splice(0)
+        .map(([m]) => m)
+        .filter((m: any) => m?.kind === 'setKey')
+        .map((m: any) => [
+          m.data.participantIdentity,
+          m.data.keyIndex,
+          m.data.updateCurrentKeyIndex,
+        ]);
+    const failNextPost = () =>
+      worker.postMessage.mockImplementationOnce(() => {
+        throw new DOMException('The object can not be cloned.', 'DataCloneError');
+      });
+
+    failNextPost();
+    await keyProvider.setKey('local', 1, 'me');
+    failNextPost();
+    await keyProvider.setKey('remote, replaced by the next key', 2, 'alice');
+    await keyProvider.setKey('remote', 3, 'alice');
+    takePosted();
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(takePosted()).toEqual([
+      ['me', 1, true],
+      ['alice', 2, false],
+    ]);
+    manager.dispose();
+  });
+
   it('emits KeyRatcheted with a key imported from the chain key that the worker posts', async () => {
     const { room, worker, keyProvider, manager } = makeKeyManager({ sharedKey: false });
     manager.setup(room);

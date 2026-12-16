@@ -106,6 +106,12 @@ export class E2EEManager
 
   private keysPostedToWorker = new WeakSet<KeyInfo>();
 
+  /** Keys that the worker could not receive, with the `updateCurrentKeyIndex` they were set with. */
+  private failedKeyPosts = new WeakMap<KeyInfo, boolean>();
+
+  /** The key that last asked to become the current key, for each key ring of the worker. */
+  private latestCurrentKey = new Map<string, KeyInfo>();
+
   /** The `participant.isEncrypted` value last sent with `ParticipantEncryptionStatusChanged`. */
   private reportedEncryption = new WeakMap<Participant, boolean>();
 
@@ -621,6 +627,9 @@ export class E2EEManager
       throw Error('could not set key, worker is missing');
     }
     const { key, participantIdentity, keyIndex } = keyInfo;
+    if (updateCurrentKeyIndex) {
+      this.latestCurrentKey.set(this.keyRingOf(keyInfo), keyInfo);
+    }
     const msg: SetKeyMessage = {
       kind: 'setKey',
       data: {
@@ -644,10 +653,19 @@ export class E2EEManager
         participantIdentity,
         keyIndex,
       });
+      if (!this.failedKeyPosts.has(keyInfo)) {
+        this.failedKeyPosts.set(keyInfo, updateCurrentKeyIndex);
+      }
       document.addEventListener('visibilitychange', this.retryKeysWhenVisible);
       return;
     }
+    this.failedKeyPosts.delete(keyInfo);
     this.keysPostedToWorker.add(keyInfo);
+  }
+
+  /** The worker keeps one key ring per participant, or a single one for a shared key. */
+  private keyRingOf(keyInfo: KeyInfo) {
+    return this.keyProvider.getOptions().sharedKey ? '' : (keyInfo.participantIdentity ?? '');
   }
 
   private postPendingKeys() {
@@ -656,7 +674,14 @@ export class E2EEManager
       .getKeys()
       .filter((keyInfo) => !this.keysPostedToWorker.has(keyInfo))
       .forEach((keyInfo) => {
-        this.postKey(keyInfo, latestKeyIndex === (keyInfo.keyIndex ?? 0));
+        const wasCurrent = this.failedKeyPosts.get(keyInfo);
+        this.postKey(
+          keyInfo,
+          wasCurrent === undefined
+            ? latestKeyIndex === (keyInfo.keyIndex ?? 0)
+            : // a failed post becomes the current key, unless a later key of its ring replaced it
+              wasCurrent && this.latestCurrentKey.get(this.keyRingOf(keyInfo)) === keyInfo,
+        );
       });
   }
 
