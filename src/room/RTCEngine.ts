@@ -67,6 +67,7 @@ import log, { LoggerNames, getLogger } from '../logger';
 import type { InternalRoomOptions } from '../options';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import TypedPromise from '../utils/TypedPromise';
+import type { Throws } from '../utils/throws';
 import { TTLMap } from '../utils/ttlmap';
 import { PROTOCOL_NEGOTIATED_DATA_CHANNELS } from '../version';
 import PCTransport, { PCEvents } from './PCTransport';
@@ -2186,27 +2187,21 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    *
    * @internal
    */
-  async sendDataTrackFrame(bytes: NonSharedUint8Array) {
+  async sendDataTrackFrame(
+    bytes: NonSharedUint8Array,
+  ): Promise<Throws<void, UnexpectedConnectionState>> {
     // Make sure we do have a data connection: on lazily negotiated publisher connections this is
     // what kicks negotiation off, and it waits for the channel to open. Memoized, so the
     // steady-state cost is one await on an already-resolved promise.
     await this.ensurePublisherConnected(DataChannelKind.DATA_TRACK_LOSSY);
-    try {
-      await this.dataTrackChannel.send(bytes);
-    } catch (error) {
-      // NOTE: Rethrow errors to break Throws<...> type boundary
-      throw error;
-    }
+    await this.dataTrackChannel.send(bytes);
   }
 
-  private async resendReliableMessagesForResume(lastMessageSeq: number) {
+  private async resendReliableMessagesForResume(
+    lastMessageSeq: number,
+  ): Promise<Throws<void, UnexpectedConnectionState>> {
     await this.ensurePublisherConnected(DataChannelKind.RELIABLE);
-    try {
-      await this.reliableChannel.replay(lastMessageSeq);
-    } catch (error) {
-      // NOTE: Rethrow errors to break Throws<...> type boundary
-      throw error;
-    }
+    await this.reliableChannel.replay(lastMessageSeq);
   }
 
   /** The flow-control gate for `kind` — see {@link FlowControlledDataChannel}. */
@@ -2218,17 +2213,14 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    * Resolves once the caller may send on the `kind` channel — see
    * {@link FlowControlledDataChannel.waitForHeadroomWithLock}.
    */
-  async waitForBufferHeadroom(kind: DataChannelKind) {
+  async waitForBufferHeadroom(
+    kind: DataChannelKind,
+  ): Promise<Throws<void, UnexpectedConnectionState>> {
     const dc = this.dataChannelForKind(kind);
     if (!dc) {
       throw new UnexpectedConnectionState(`DataChannel not found, kind: ${kind}`);
     }
-    try {
-      await this.flowControlFor(kind).waitForHeadroomWithLock(dc);
-    } catch (error) {
-      // NOTE: Rethrow errors to break Throws<...> type boundary
-      throw error;
-    }
+    return this.flowControlFor(kind).waitForHeadroomWithLock(dc);
   }
 
   /**
