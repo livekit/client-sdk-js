@@ -28,6 +28,7 @@ import {
   EVENT_LK_TELEMETRY_REPORT,
 } from '@livekit/protocol/semconv';
 import log from '../logger';
+import CriticalTimers from '../room/timers';
 import { type DeviceState, cadenceFactor, changes, softHold } from './device';
 import {
   type Attributes,
@@ -276,11 +277,13 @@ export class Pipeline {
 
   start() {
     if (this.timer || this.disabled) return;
-    this.timer = unref(setInterval(() => this.tick(), FLUSH_INTERVAL_MS * this.cadence));
+    this.timer = unref(
+      CriticalTimers.setInterval(() => this.tick(), FLUSH_INTERVAL_MS * this.cadence),
+    );
   }
 
   stop() {
-    clearInterval(this.timer);
+    CriticalTimers.clearInterval(this.timer);
     this.timer = undefined;
   }
 
@@ -571,7 +574,7 @@ export class Pipeline {
   applyCadence() {
     const { factor } = this;
     // The next CPU-limited expiry re-derives the factor by itself: relief never waits for a tick.
-    clearTimeout(this.relief);
+    CriticalTimers.clearTimeout(this.relief);
     const now = Date.now();
     const expiries = Array.from(this.scopes, (scope) => scope.cpuLimitedUntil).filter(
       (at) => at > now,
@@ -579,7 +582,7 @@ export class Pipeline {
     if (expiries.length > 0) {
       const wait = Math.min(...expiries) - now + 1;
       this.relief = unref(
-        setTimeout(
+        CriticalTimers.setTimeout(
           scheduled(() => this.applyCadence()),
           wait,
         ),
@@ -608,10 +611,10 @@ export class Pipeline {
   private wake(delay: number) {
     const at = Date.now() + delay;
     if (this.disabled || (this.waking && this.wakingAt <= at)) return;
-    clearTimeout(this.waking);
+    CriticalTimers.clearTimeout(this.waking);
     this.wakingAt = at;
     this.waking = unref(
-      setTimeout(() => {
+      CriticalTimers.setTimeout(() => {
         this.waking = undefined;
         this.flush()
           .catch(() => {})
@@ -818,7 +821,9 @@ export class Pipeline {
     if (encoded.byteLength > MAX_BATCH_BYTES) return { kind: 'oversized', bytes: 0 }; // halved like a 413, before any request
     const controller = new AbortController();
     this.inFlight = controller;
-    const timeout = unref(setTimeout(() => controller.abort('timeout'), EXPORT_TIMEOUT_MS));
+    const timeout = unref(
+      CriticalTimers.setTimeout(() => controller.abort('timeout'), EXPORT_TIMEOUT_MS),
+    );
     try {
       const raw = await post(url, encoded, token, controller.signal, urgent);
       let rejected = 0;
@@ -833,7 +838,7 @@ export class Pipeline {
       if (controller.signal.reason === 'timeout') this.count('uploads.timeouts');
       return { kind: 'retry', bytes: 0 };
     } finally {
-      clearTimeout(timeout);
+      CriticalTimers.clearTimeout(timeout);
       this.inFlight = undefined;
     }
   }
@@ -971,9 +976,9 @@ export class Pipeline {
   disable() {
     this.disabled = true;
     this.stop();
-    clearTimeout(this.waking);
+    CriticalTimers.clearTimeout(this.waking);
     this.waking = undefined;
-    clearTimeout(this.relief);
+    CriticalTimers.clearTimeout(this.relief);
     this.queue = [];
     this.holds.clear();
     this.inFlight?.abort('disabled');

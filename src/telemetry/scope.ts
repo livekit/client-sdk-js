@@ -46,6 +46,7 @@ import {
   SPAN_LK_SUBSCRIBE,
 } from '@livekit/protocol/semconv';
 import log from '../logger';
+import CriticalTimers from '../room/timers';
 import { CAPTURE_REASONS, captureFailureReason } from './device';
 import {
   type Attributes,
@@ -296,6 +297,9 @@ export class TelemetryScope {
 
   /** A subscribe intent wants the next `getStats()` within a second; the Room's poller listens here. */
   onWake?: () => void;
+
+  /** Takes a reading now, or joins the one in flight. Resolves when its answer is recorded. */
+  onRead?: () => Promise<void>;
 
   /** The opt-out reached this Room: its poller stops now, not at its next timer. */
   onStop?: () => void;
@@ -694,11 +698,21 @@ export class TelemetryScope {
         [ATTR_LK_PII_REMOTE_PARTICIPANT_IDENTITY]: track.remoteIdentity,
       },
     });
-    const end = scheduled(() => this.endSubscribe(track.sid, 'error', 'timed_out'));
+    // A throttled or frozen page runs this timer late, in one turn with the poll that would show
+    // the media. So one last reading comes before the verdict.
+    const end = scheduled(() => {
+      const timedOut = scheduled(() => {
+        if (this.pending.get(track.sid)?.span === span)
+          this.endSubscribe(track.sid, 'error', 'timed_out');
+      });
+      const reading = this.onRead?.();
+      if (reading) reading.then(timedOut, timedOut);
+      else timedOut();
+    });
     this.pending.set(track.sid, {
       span,
       deadline: Date.now() + SUBSCRIBE_TIMEOUT_MS,
-      timer: unref(setTimeout(end, SUBSCRIBE_TIMEOUT_MS)),
+      timer: unref(CriticalTimers.setTimeout(end, SUBSCRIBE_TIMEOUT_MS)),
     });
     this.onWake?.();
   }
@@ -750,7 +764,7 @@ export class TelemetryScope {
   private endSubscribe(sid: string, outcome: Outcome, error?: string) {
     const pending = this.pending.get(sid);
     if (!pending) return;
-    clearTimeout(pending.timer);
+    CriticalTimers.clearTimeout(pending.timer);
     this.pending.delete(sid);
     pending.span.end(outcome, error);
   }
@@ -844,7 +858,7 @@ export class TelemetryScope {
   }
 
   private armWindows() {
-    clearTimeout(this.windowTimer);
+    CriticalTimers.clearTimeout(this.windowTimer);
     this.windowTimer = undefined;
     let due = Infinity;
     for (const { window } of this.windows.values()) {
@@ -856,7 +870,7 @@ export class TelemetryScope {
     if (due === Infinity) return;
     const wait = Math.max(0, due - Date.now());
     this.windowTimer = unref(
-      setTimeout(
+      CriticalTimers.setTimeout(
         scheduled(() => this.closeDue()),
         wait,
       ),
@@ -954,9 +968,9 @@ export class TelemetryScope {
   purge() {
     this.purged = true;
     this.onStop?.();
-    for (const pending of this.pending.values()) clearTimeout(pending.timer);
+    for (const pending of this.pending.values()) CriticalTimers.clearTimeout(pending.timer);
     this.pending.clear();
-    clearTimeout(this.windowTimer);
+    CriticalTimers.clearTimeout(this.windowTimer);
     this.windowTimer = undefined;
     this.cpuLimitedUntil = 0;
     this.windows.clear();

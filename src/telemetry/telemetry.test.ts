@@ -3017,6 +3017,30 @@ describe('pipeline', () => {
     expect(pipeline.stats()).toMatchObject({ queued: 0, cached: 0 });
   });
 
+  test('a late timeout takes one last reading: media that a throttled page did not read yet is no timeout', async () => {
+    const seen: TelemetryRecord[] = [];
+    pipeline.onBatch = (batch) => seen.push(...batch);
+    mockFetch([]);
+    const scope = connectedScope(pipeline);
+    const report = new Map([
+      ['i1', { id: 'i1', type: 'inbound-rtp', trackIdentifier: 'mst', bytesReceived: 100 }],
+    ]) as unknown as RTCStatsReport;
+    const poller = new StatsPoller(scope, pipeline, {
+      peers: () => [{ getStats: () => Promise.resolve(report) }],
+      tracks: () => new Map([['mst', { sid: 'TR_1', kind: 'video', direction: 'inbound' }]]),
+    });
+    poller.start();
+    scope.subscribed({ sid: 'TR_1', kind: 'video' }, 'mst');
+    // The page wakes after 30 s: the poll and the timeout run in one turn, the poll first. Its
+    // answer lands after the timeout ran.
+    vi.advanceTimersByTime(30_000);
+    await vi.advanceTimersByTimeAsync(0);
+    poller.stop();
+    await pipeline.flush();
+    const span = seen.find((r): r is SpanRecord => r.kind === 'span' && r.name === 'lk.subscribe');
+    expect(span?.attributes).toMatchObject({ 'lk.outcome': 'ok' });
+  });
+
   test('a subscribe without media times out after 30 s on the pipeline’s clock', async () => {
     const seen: TelemetryRecord[] = [];
     pipeline.onBatch = (batch) => seen.push(...batch);

@@ -3,6 +3,7 @@
  * out, never for a Room whose records have no ingest. A read without an answer in 5 s is skipped;
  * a wake-up only ever moves the next read closer.
  */
+import CriticalTimers from '../room/timers';
 import { unref } from './otlp';
 import type { Pipeline } from './pipeline';
 import type { TelemetryScope } from './scope';
@@ -24,6 +25,9 @@ export class StatsPoller {
 
   private reading = false;
 
+  /** The poll in flight, or the last one. */
+  private polling: Promise<void> = Promise.resolve();
+
   /** Ends the wait on the `getStats()` in flight: its timeout goes, and the poll sees a stopped poller. */
   private endRead?: () => void;
 
@@ -38,6 +42,10 @@ export class StatsPoller {
     private source: PeerStatsSource,
   ) {
     scope.onWake = () => this.arm();
+    scope.onRead = () => {
+      if (!this.reading) this.run();
+      return this.polling;
+    };
     scope.onStop = () => this.stop();
   }
 
@@ -50,7 +58,7 @@ export class StatsPoller {
   stop() {
     this.generation += 1;
     this.running = false;
-    clearTimeout(this.timer);
+    CriticalTimers.clearTimeout(this.timer);
     this.timer = undefined;
     this.deadline = Infinity;
     this.endRead?.(); // a read in flight is given up now: no timer of it stays
@@ -62,9 +70,14 @@ export class StatsPoller {
     const delay = this.scope.statsPollIntervalMs();
     const at = Date.now() + delay;
     if (at >= this.deadline) return; // an earlier deadline stands
-    clearTimeout(this.timer);
+    CriticalTimers.clearTimeout(this.timer);
     this.deadline = at;
-    this.timer = unref(setTimeout(() => this.poll().catch(() => {}), delay));
+    this.timer = unref(CriticalTimers.setTimeout(() => this.run(), delay));
+  }
+
+  private run() {
+    CriticalTimers.clearTimeout(this.timer);
+    this.polling = this.poll().catch(() => {});
   }
 
   private async poll() {
@@ -99,16 +112,16 @@ export class StatsPoller {
             pending,
             new Promise<undefined>((resolve) => {
               this.endRead = () => {
-                clearTimeout(timeout);
+                CriticalTimers.clearTimeout(timeout);
                 resolve(undefined);
               };
-              timeout = unref(setTimeout(this.endRead, READ_TIMEOUT_MS));
+              timeout = unref(CriticalTimers.setTimeout(this.endRead, READ_TIMEOUT_MS));
             }),
           ]);
         } catch {
           continue; // one connection's failing read never costs the other its reading
         } finally {
-          clearTimeout(timeout);
+          CriticalTimers.clearTimeout(timeout);
         }
         if (!current()) break;
         if (report) this.scope.recordPeerStats(report, tracks, read);
