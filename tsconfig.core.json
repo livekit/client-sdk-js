@@ -1,0 +1,15 @@
+{
+  // Declarations of the core entry (dist/core/types), with `@internal` members stripped; the main
+  // entry keeps them for the packages that use them. The program is rooted at core.ts, so
+  // index.ts (with the `declare module` augmentations of the full entry) is not in it and tsc
+  // cannot write `import("../..")`.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "emitDeclarationOnly": true,
+    "declarationMap": false,
+    "outDir": "dist/core/types",
+    "stripInternal": true
+  },
+  "include": ["src/type-polyfills/*.d.ts"],
+  "files": ["src/core.ts"]
+}

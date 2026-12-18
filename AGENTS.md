@@ -79,8 +79,12 @@ user-facing API.
   into a temp project outside the repo and type-checks every entry with `skipLibCheck` off and
   `exactOptionalPropertyTypes` on. Declarations must name only packages in `dependencies`, and their
   `@types/*` packages must be there too. Import `Throws` from `src/utils/throws.ts`, never from
-  `@livekit/throws-transformer` (a devDependency). If `dist` still shows an old inferred type after
-  a type-only change, delete `node_modules/.cache/rollup-plugin-typescript2`: its cache misses those.
+  `@livekit/throws-transformer` (a devDependency).
+- **Build:** `pnpm build` runs `build:types` first, then Rolldown (`rolldown.config.mjs`). Rolldown
+  removes types per file with Oxc and checks nothing. `build:types` is the type check: `tsc`
+  (TypeScript 7; `tsc6` is TypeScript 6) emits the declarations of the main entry (`tsconfig.json`)
+  and of the core entry (`tsconfig.core.json`) and checks both worker tsconfigs. `isolatedModules`
+  stays on because Oxc compiles one file at a time.
 
 - **Public tests:** `tests/public` is the compatibility contract. `pnpm test:public` runs it against
   the current source. `pnpm check:breaks` (break-check) restores the folder from the newest release
@@ -88,9 +92,9 @@ user-facing API.
   from `src/index` and `src/core`. Record a new value export in `tests/public/exports.json`.
   break-check needs a clean working tree, untracked files included.
 
-- **Browser APIs in dependencies:** Babel converts syntax only and adds no polyfills, so a
+- **Browser APIs in dependencies:** Oxc (in Rolldown) converts syntax only and adds no polyfills, so a
   dependency that calls a newer runtime API breaks the browsers in `browserslist`. The
-  `machina-browser-compat` plugin in `rollup.config.js` rewrites machina's `Object.hasOwn` and
+  `machina-browser-compat` plugin in `rolldown.config.mjs` rewrites machina's `Object.hasOwn` and
   `WeakRef` calls in the main bundle. If a machina upgrade changes those calls, the build fails.
   The core entry leaves machina external, so the rewrite does not reach it.
   `isBrowserSupported()` reports that: it requires both APIs only where machina is not rewritten.
@@ -170,7 +174,7 @@ modules whole; the main entry stays one self-contained bundle. `pnpm check:core`
 - Extension method bodies must be closures over the managers, never `this`-based: they are
   copied onto instances with `Object.defineProperties`.
 - The core declarations (`dist/core/types`) come from a program rooted at `src/core.ts`
-  (rollup `files: ['src/core.ts']`), so `src/index.ts` and its `declare module` augmentations are
+  (`tsconfig.core.json`, `files: ['src/core.ts']`), so `src/index.ts` and its `declare module` augmentations are
   not in it. That is the guard against the augmentations reaching a core consumer: tsc's
   declaration emitter writes `import("../..")` for an inferred type whenever the index barrel is
   in its program, and that import would type a `[rpc]` room as if every extension were installed.

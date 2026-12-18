@@ -28,6 +28,7 @@
     "moduleResolution": "bundler",
     "resolveJsonModule": true,
     "verbatimModuleSyntax": true,
+    "isolatedModules": true,
     "ignoreDeprecations": "5.0",
     "plugins": [{ "name": "@livekit/throws-transformer" }]
   },

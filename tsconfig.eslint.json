@@ -6,8 +6,7 @@
     "examples/**/*.ts",
     "eslint.config.mjs",
     "eslint.config.dist.mjs",
-    "rollup.config.js",
-    "rollup.config.worker.js",
+    "rolldown.config.mjs",
     "vite.config.mjs"
   ],
   "exclude": ["dist/**", "examples/**/dist", "test/**"]
