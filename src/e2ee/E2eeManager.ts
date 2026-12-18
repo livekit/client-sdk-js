@@ -112,6 +112,12 @@ export class E2EEManager
   /** The key that last asked to become the current key, for each key ring of the worker. */
   private latestCurrentKey = new Map<string, KeyInfo>();
 
+  /** The key that the provider last set, for each slot of each key ring of the worker. */
+  private latestKeyInSlot = new Map<string, KeyInfo>();
+
+  /** Keeps the `KeyRatcheted` events in the order of the worker's messages. */
+  private ratchetEvents: Promise<void> = Promise.resolve();
+
   /** The `participant.isEncrypted` value last sent with `ParticipantEncryptionStatusChanged`. */
   private reportedEncryption = new WeakMap<Participant, boolean>();
 
@@ -353,17 +359,24 @@ export class E2EEManager
         }
         break;
       case 'ratchetKey':
-        importKey(data.chainKey, data.algorithm, 'derive')
-          .then((cryptoKey) => {
-            this.keyProvider.emit(
-              KeyProviderEvent.KeyRatcheted,
-              { chainKey: data.chainKey, cryptoKey },
-              data.participantIdentity,
-              data.keyIndex,
-            );
-          })
+        this.ratchetEvents = this.ratchetEvents
+          .then(() => importKey(data.chainKey, data.algorithm, 'derive'))
+          .then(
+            (cryptoKey) => {
+              this.keyProvider.emit(
+                KeyProviderEvent.KeyRatcheted,
+                { chainKey: data.chainKey, cryptoKey },
+                data.participantIdentity,
+                data.keyIndex,
+              );
+            },
+            (error) => {
+              this.log.error('could not import the ratcheted key', { error });
+              this.emit(EncryptionEvent.EncryptionError, error, data.participantIdentity);
+            },
+          )
           .catch((error) => {
-            this.log.error('could not import the ratcheted key', { error });
+            this.log.error('a KeyRatcheted listener failed', { error });
           });
         break;
 
@@ -549,9 +562,10 @@ export class E2EEManager
     });
 
     keyProvider
-      .on(KeyProviderEvent.SetKey, (keyInfo, updateCurrentKeyIndex) =>
-        this.postKey(keyInfo, updateCurrentKeyIndex ?? true),
-      )
+      .on(KeyProviderEvent.SetKey, (keyInfo, updateCurrentKeyIndex) => {
+        this.latestKeyInSlot.set(this.keySlotOf(keyInfo), keyInfo);
+        this.postKey(keyInfo, updateCurrentKeyIndex ?? true);
+      })
       .on(KeyProviderEvent.RatchetRequest, (participantId, keyIndex) =>
         this.postRatchetRequest(participantId, keyIndex),
       );
@@ -668,6 +682,12 @@ export class E2EEManager
     return this.keyProvider.getOptions().sharedKey ? '' : (keyInfo.participantIdentity ?? '');
   }
 
+  /** The worker stores a key at `keyIndex % keyringSize`, so two indices can share a slot. */
+  private keySlotOf(keyInfo: KeyInfo) {
+    const slot = (keyInfo.keyIndex ?? 0) % this.keyProvider.getOptions().keyringSize;
+    return `${slot}/${this.keyRingOf(keyInfo)}`;
+  }
+
   private postPendingKeys() {
     const latestKeyIndex = this.keyProvider.getLatestManuallySetKeyIndex();
     this.keyProvider
@@ -675,6 +695,13 @@ export class E2EEManager
       .filter((keyInfo) => !this.keysPostedToWorker.has(keyInfo))
       .forEach((keyInfo) => {
         const wasCurrent = this.failedKeyPosts.get(keyInfo);
+        const latestInSlot = this.latestKeyInSlot.get(this.keySlotOf(keyInfo));
+        if (wasCurrent !== undefined && latestInSlot && latestInSlot !== keyInfo) {
+          // A later key took the slot of this failed post. Posting it now would replace that key.
+          this.failedKeyPosts.delete(keyInfo);
+          this.keysPostedToWorker.add(keyInfo);
+          return;
+        }
         this.postKey(
           keyInfo,
           wasCurrent === undefined

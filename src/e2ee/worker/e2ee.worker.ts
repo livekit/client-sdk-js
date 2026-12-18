@@ -183,20 +183,33 @@ onmessage = (ev) => {
         break;
 
       case 'setKey':
-        const key = await importKeyMaterial(data.key);
-        if (useSharedKey) {
-          await setSharedKey(key, data.keyIndex, data.updateCurrentKeyIndex);
-        } else if (data.participantIdentity) {
-          workerLogger.info(
-            `set participant sender key ${data.participantIdentity} index ${data.keyIndex}`,
-          );
-          await getParticipantKeyHandler(data.participantIdentity).setKey(
-            key,
-            data.keyIndex,
-            data.updateCurrentKeyIndex,
-          );
-        } else {
-          workerLogger.error('no participant Id was provided and shared key usage is disabled');
+        try {
+          const key = await importKeyMaterial(data.key);
+          if (useSharedKey) {
+            await setSharedKey(key, data.keyIndex, data.updateCurrentKeyIndex);
+          } else if (data.participantIdentity) {
+            workerLogger.info(
+              `set participant sender key ${data.participantIdentity} index ${data.keyIndex}`,
+            );
+            await getParticipantKeyHandler(data.participantIdentity).setKey(
+              key,
+              data.keyIndex,
+              data.updateCurrentKeyIndex,
+            );
+          } else {
+            workerLogger.error('no participant Id was provided and shared key usage is disabled');
+          }
+        } catch (error) {
+          // The key stays out of the log
+          workerLogger.error('could not set key', {
+            error,
+            participantIdentity: data.participantIdentity,
+            keyIndex: data.keyIndex,
+          });
+          postMessage({
+            kind: 'error',
+            data: { error: toPlainError(error), participantIdentity: data.participantIdentity },
+          } satisfies ErrorMessage);
         }
         break;
       case 'removeTransform':

@@ -27,6 +27,9 @@ export class BaseKeyProvider extends (EventEmitter as new () => TypedEventEmitte
    * @param key the raw key material (a `string` for PBKDF2, an `ArrayBuffer` for HKDF) or an
    * imported `CryptoKey`. Prefer the raw material: WebKit cannot send a `CryptoKey` to the worker
    * while an iPhone or iPad is locked.
+   *
+   * The worker installs the key later. If that fails, the room emits
+   * `RoomEvent.EncryptionError`.
    * @param participantIdentity
    * @param keyIndex
    */
@@ -106,6 +109,9 @@ export class ExternalE2EEKeyProvider extends BaseKeyProvider {
    * When passing in an ArrayBuffer of cryptographically random numbers, HKDF is used.
    *
    * Note: Not all client SDKS support HKDF.
+   *
+   * The promise resolves before the worker has imported the key. If the import fails, the room
+   * emits `RoomEvent.EncryptionError`.
    * @param key
    */
   async setKey(key: string | ArrayBuffer) {

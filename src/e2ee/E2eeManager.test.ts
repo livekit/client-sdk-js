@@ -576,6 +576,123 @@ describe('E2EEManager key posting', () => {
     manager.dispose();
   });
 
+  it('posts a copy of the ArrayBuffer of ExternalE2EEKeyProvider', async () => {
+    installE2EEShims();
+    const worker = new FakeWorker();
+    const keyProvider = new ExternalE2EEKeyProvider();
+    const manager = new E2EEManager({ keyProvider, worker: worker as unknown as Worker }, false);
+    manager.setup(new Room());
+
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    await keyProvider.setKey(bytes.buffer);
+    // the app clears its buffer
+    bytes.fill(0);
+
+    const posted = worker.postMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m: any) => m?.kind === 'setKey')
+      .map((m: any) => m.data.key);
+    const retained = keyProvider.getKeys().map((keyInfo) => keyInfo.key);
+    for (const keys of [posted, retained]) {
+      expect(keys).toHaveLength(1);
+      expect(keys[0]).toBeInstanceOf(ArrayBuffer);
+      expect(Array.from(new Uint8Array(keys[0] as ArrayBuffer))).toEqual([1, 2, 3, 4]);
+    }
+    manager.dispose();
+  });
+
+  it('does not retry a failed key after a later key took its slot of the key ring', async () => {
+    const { room, worker, keyProvider, manager } = makeKeyManager({
+      sharedKey: false,
+      keyringSize: 1,
+    });
+    manager.setup(room);
+    takePostedKeys(worker);
+
+    worker.postMessage.mockImplementationOnce(() => {
+      throw new DOMException('The object can not be cloned.', 'DataCloneError');
+    });
+    await keyProvider.setKey('first', 0, 'alice');
+    // index 1 is the same slot of a key ring of size 1
+    await keyProvider.setKey('second', 1, 'alice');
+    takePostedKeys(worker);
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    room.emit(RoomEvent.SignalConnected);
+    expect(takePostedKeys(worker)).toEqual([]);
+    manager.dispose();
+  });
+
+  it('emits KeyRatcheted in the order of the worker messages', async () => {
+    const { room, worker, keyProvider, manager } = makeKeyManager({ sharedKey: false });
+    manager.setup(room);
+    const ratchetedIndices: Array<number | undefined> = [];
+    keyProvider.on(KeyProviderEvent.KeyRatcheted, (_result, _identity, keyIndex) => {
+      ratchetedIndices.push(keyIndex);
+    });
+
+    // the import for the first message finishes after the import for the second one
+    const importKey = crypto.subtle.importKey.bind(crypto.subtle) as (...args: any[]) => any;
+    let finishFirstImport!: () => void;
+    const firstImportCanFinish = new Promise<void>((resolve) => {
+      finishFirstImport = resolve;
+    });
+    const importSpy = vi
+      .spyOn(crypto.subtle, 'importKey')
+      .mockImplementationOnce(async (...args: any[]) => {
+        await firstImportCanFinish;
+        return importKey(...args);
+      });
+
+    for (const keyIndex of [1, 2]) {
+      worker.onmessage?.(
+        new MessageEvent('message', {
+          data: {
+            kind: 'ratchetKey',
+            data: {
+              participantIdentity: 'alice',
+              keyIndex,
+              chainKey: new ArrayBuffer(32),
+              algorithm: 'HKDF',
+            },
+          },
+        }),
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    finishFirstImport();
+
+    await vi.waitFor(() => expect(ratchetedIndices).toEqual([1, 2]));
+    importSpy.mockRestore();
+    manager.dispose();
+  });
+
+  it('emits an EncryptionError when it cannot import a ratcheted key', async () => {
+    const { room, worker, manager } = makeKeyManager({ sharedKey: false });
+    manager.setup(room);
+    const errors: Array<[string, string | undefined]> = [];
+    manager.on(EncryptionEvent.EncryptionError, (error, identity) => {
+      errors.push([error.name, identity]);
+    });
+
+    worker.onmessage?.(
+      new MessageEvent('message', {
+        data: {
+          kind: 'ratchetKey',
+          data: {
+            participantIdentity: 'alice',
+            keyIndex: 1,
+            chainKey: new ArrayBuffer(32),
+            algorithm: 'not an algorithm',
+          },
+        },
+      }),
+    );
+
+    await vi.waitFor(() => expect(errors).toEqual([['NotSupportedError', 'alice']]));
+    manager.dispose();
+  });
+
   it('emits KeyRatcheted with a key imported from the chain key that the worker posts', async () => {
     const { room, worker, keyProvider, manager } = makeKeyManager({ sharedKey: false });
     manager.setup(room);
