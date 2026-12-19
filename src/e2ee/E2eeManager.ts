@@ -22,6 +22,7 @@ import {
   isSafariBased,
   isScriptTransformSupportedForWorker,
   isVideoTrack,
+  isWeb,
   randomUUID,
 } from '../room/utils';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
@@ -49,7 +50,7 @@ import type {
   SifTrailerMessage,
   UpdateCodecMessage,
 } from './types';
-import { isE2EESupported } from './utils';
+import { importKey, isE2EESupported } from './utils';
 
 export interface BaseE2EEManager {
   /** @internal */
@@ -104,6 +105,18 @@ export class E2EEManager
   private keyProvider: BaseKeyProvider;
 
   private keysPostedToWorker = new WeakSet<KeyInfo>();
+
+  /** Keys that the worker could not receive, with the `updateCurrentKeyIndex` they were set with. */
+  private failedKeyPosts = new WeakMap<KeyInfo, boolean>();
+
+  /** The key that last asked to become the current key, for each key ring of the worker. */
+  private latestCurrentKey = new Map<string, KeyInfo>();
+
+  /** The key that the provider last set, for each slot of each key ring of the worker. */
+  private latestKeyInSlot = new Map<string, KeyInfo>();
+
+  /** Keeps the `KeyRatcheted` events in the order of the worker's messages. */
+  private ratchetEvents: Promise<void> = Promise.resolve();
 
   /** The `participant.isEncrypted` value last sent with `ParticipantEncryptionStatusChanged`. */
   private reportedEncryption = new WeakMap<Participant, boolean>();
@@ -252,6 +265,9 @@ export class E2EEManager
       this.worker.onmessage = null;
       this.worker.onerror = null;
     }
+    if (isWeb()) {
+      document.removeEventListener('visibilitychange', this.retryKeysWhenVisible);
+    }
     this.removeAllListeners();
   }
 
@@ -343,12 +359,25 @@ export class E2EEManager
         }
         break;
       case 'ratchetKey':
-        this.keyProvider.emit(
-          KeyProviderEvent.KeyRatcheted,
-          data.ratchetResult,
-          data.participantIdentity,
-          data.keyIndex,
-        );
+        this.ratchetEvents = this.ratchetEvents
+          .then(() => importKey(data.chainKey, data.algorithm, 'derive'))
+          .then(
+            (cryptoKey) => {
+              this.keyProvider.emit(
+                KeyProviderEvent.KeyRatcheted,
+                { chainKey: data.chainKey, cryptoKey },
+                data.participantIdentity,
+                data.keyIndex,
+              );
+            },
+            (error) => {
+              this.log.error('could not import the ratcheted key', { error });
+              this.emit(EncryptionEvent.EncryptionError, error, data.participantIdentity);
+            },
+          )
+          .catch((error) => {
+            this.log.error('a KeyRatcheted listener failed', { error });
+          });
         break;
 
       case 'decryptDataResponse':
@@ -505,13 +534,7 @@ export class E2EEManager
         if (!this.room) {
           throw new TypeError(`expected room to be present on signal connect`);
         }
-        const latestKeyIndex = keyProvider.getLatestManuallySetKeyIndex();
-        keyProvider
-          .getKeys()
-          .filter((keyInfo) => !this.keysPostedToWorker.has(keyInfo))
-          .forEach((keyInfo) => {
-            this.postKey(keyInfo, latestKeyIndex === (keyInfo.keyIndex ?? 0));
-          });
+        this.postPendingKeys();
         this.setLocalParticipantCryptorEnabled(this.room.localParticipant.isE2EEEnabled);
       });
 
@@ -539,9 +562,10 @@ export class E2EEManager
     });
 
     keyProvider
-      .on(KeyProviderEvent.SetKey, (keyInfo, updateCurrentKeyIndex) =>
-        this.postKey(keyInfo, updateCurrentKeyIndex ?? true),
-      )
+      .on(KeyProviderEvent.SetKey, (keyInfo, updateCurrentKeyIndex) => {
+        this.latestKeyInSlot.set(this.keySlotOf(keyInfo), keyInfo);
+        this.postKey(keyInfo, updateCurrentKeyIndex ?? true);
+      })
       .on(KeyProviderEvent.RatchetRequest, (participantId, keyIndex) =>
         this.postRatchetRequest(participantId, keyIndex),
       );
@@ -617,6 +641,9 @@ export class E2EEManager
       throw Error('could not set key, worker is missing');
     }
     const { key, participantIdentity, keyIndex } = keyInfo;
+    if (updateCurrentKeyIndex) {
+      this.latestCurrentKey.set(this.keyRingOf(keyInfo), keyInfo);
+    }
     const msg: SetKeyMessage = {
       kind: 'setKey',
       data: {
@@ -627,9 +654,72 @@ export class E2EEManager
         updateCurrentKeyIndex,
       },
     };
-    this.worker.postMessage(msg);
+    try {
+      this.worker.postMessage(msg);
+    } catch (error) {
+      if ((error as Error | undefined)?.name !== 'DataCloneError') {
+        throw error;
+      }
+      // WebKit reads the Keychain to clone a `CryptoKey`, which fails while the device is locked.
+      // Raw key material does not have this limit.
+      this.log.warn('could not post the key to the worker, will retry when the page is visible', {
+        error,
+        participantIdentity,
+        keyIndex,
+      });
+      if (!this.failedKeyPosts.has(keyInfo)) {
+        this.failedKeyPosts.set(keyInfo, updateCurrentKeyIndex);
+      }
+      document.addEventListener('visibilitychange', this.retryKeysWhenVisible);
+      return;
+    }
+    this.failedKeyPosts.delete(keyInfo);
     this.keysPostedToWorker.add(keyInfo);
   }
+
+  /** The worker keeps one key ring per participant, or a single one for a shared key. */
+  private keyRingOf(keyInfo: KeyInfo) {
+    return this.keyProvider.getOptions().sharedKey ? '' : (keyInfo.participantIdentity ?? '');
+  }
+
+  /** The worker stores a key at `keyIndex % keyringSize`, so two indices can share a slot. */
+  private keySlotOf(keyInfo: KeyInfo) {
+    const slot = (keyInfo.keyIndex ?? 0) % this.keyProvider.getOptions().keyringSize;
+    return `${slot}/${this.keyRingOf(keyInfo)}`;
+  }
+
+  private postPendingKeys() {
+    const latestKeyIndex = this.keyProvider.getLatestManuallySetKeyIndex();
+    this.keyProvider
+      .getKeys()
+      .filter((keyInfo) => !this.keysPostedToWorker.has(keyInfo))
+      .forEach((keyInfo) => {
+        const wasCurrent = this.failedKeyPosts.get(keyInfo);
+        const latestInSlot = this.latestKeyInSlot.get(this.keySlotOf(keyInfo));
+        if (wasCurrent !== undefined && latestInSlot && latestInSlot !== keyInfo) {
+          // A later key took the slot of this failed post. Posting it now would replace that key.
+          this.failedKeyPosts.delete(keyInfo);
+          this.keysPostedToWorker.add(keyInfo);
+          return;
+        }
+        this.postKey(
+          keyInfo,
+          wasCurrent === undefined
+            ? latestKeyIndex === (keyInfo.keyIndex ?? 0)
+            : // a failed post becomes the current key, unless a later key of its ring replaced it
+              wasCurrent && this.latestCurrentKey.get(this.keyRingOf(keyInfo)) === keyInfo,
+        );
+      });
+  }
+
+  private retryKeysWhenVisible = () => {
+    if (document.visibilityState !== 'visible') {
+      return;
+    }
+    // postKey adds the listener again when a key still cannot be posted
+    document.removeEventListener('visibilitychange', this.retryKeysWhenVisible);
+    this.postPendingKeys();
+  };
 
   private postEnable(enabled: boolean, participantIdentity: string, local = false) {
     if (this.worker) {

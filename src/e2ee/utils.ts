@@ -1,7 +1,7 @@
 import { type DataPacket, EncryptedPacketPayload } from '@livekit/protocol';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import { ENCRYPTION_ALGORITHM } from './constants';
-import type { KeyProviderOptions } from './types';
+import type { KeyMaterial, KeyProviderOptions } from './types';
 
 export function isE2EESupported() {
   return isInsertableStreamSupported() || isScriptTransformSupported();
@@ -65,6 +65,14 @@ export async function createKeyMaterialFromBuffer(cryptoBuffer: ArrayBuffer) {
   ]);
 
   return keyMaterial;
+}
+
+/** Imports raw key material the way `ExternalE2EEKeyProvider.setKey` documents it. */
+export async function importKeyMaterial(key: KeyMaterial) {
+  if (typeof key === 'string') {
+    return createKeyMaterialFromString(key);
+  }
+  return 'algorithm' in key ? key : createKeyMaterialFromBuffer(key);
 }
 
 function getAlgoOptions(algorithmName: string, salt: string) {

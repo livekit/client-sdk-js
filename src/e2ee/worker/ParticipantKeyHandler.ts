@@ -156,9 +156,8 @@ export class ParticipantKeyHandler extends (EventEmitter as new () => TypedEvent
    */
   async setKey(material: CryptoKey, keyIndex = 0, updateCurrentKeyIndex = true) {
     await this.setKeyFromMaterial(material, keyIndex, null, updateCurrentKeyIndex);
-    if (updateCurrentKeyIndex) {
-      this.resetKeyStatus(keyIndex);
-    }
+    // New material makes the slot usable again, also when it does not become the current key
+    this.resetKeyStatus(keyIndex);
   }
 
   /**

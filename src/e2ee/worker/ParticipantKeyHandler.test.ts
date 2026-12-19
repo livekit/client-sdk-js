@@ -384,4 +384,19 @@ describe('ParticipantKeyHandler', () => {
       );
     }
   });
+
+  it('makes an invalid slot usable again when a key is set without becoming current', async () => {
+    const keyHandler = new ParticipantKeyHandler(participantIdentity, {
+      ...KEY_PROVIDER_DEFAULTS,
+      failureTolerance: 0,
+    });
+    // frames arrived for index 1 before its key
+    keyHandler.decryptionFailure(1);
+    expect(keyHandler.hasInvalidKeyAtIndex(1)).toBe(true);
+
+    await keyHandler.setKey(await createKeyMaterialFromString('late key'), 1, false);
+
+    expect(keyHandler.hasInvalidKeyAtIndex(1)).toBe(false);
+    expect(keyHandler.getCurrentKeyIndex()).toBe(0);
+  });
 });
