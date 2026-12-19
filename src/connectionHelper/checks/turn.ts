@@ -1,6 +1,8 @@
 import { SignalClient } from '../../api/SignalClient';
 import { RegionUrlProvider } from '../../room/RegionUrlProvider';
+import type { ConnectionError } from '../../room/errors';
 import { isCloud } from '../../room/utils';
+import type { Throws } from '../../utils/throws';
 import { Checker } from './Checker';
 
 export class TURNCheck extends Checker {
@@ -8,7 +10,7 @@ export class TURNCheck extends Checker {
     return 'Can connect via TURN';
   }
 
-  async perform(): Promise<void> {
+  async perform(): Promise<Throws<void, ConnectionError>> {
     if (isCloud(new URL(this.url))) {
       this.appendMessage('Using region specific url');
       this.url =
