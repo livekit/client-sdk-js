@@ -22,6 +22,9 @@ jobs:
       - uses: andresz1/size-limit-action@94bc357df29c36c8f8d50ea497c3e225c3c95d1d # v1.8.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          script: pnpm --silent run size-limit --json
+          # Temporary, revert after one green run: main still has glob@7 in its lockfile, and the
+          # action's second install (for main) then hoists it for downlevel-dts, which needs
+          # globSync. Without node_modules that install is a fresh one and hoists glob@13.
+          script: 'sh -c "pnpm --silent run size-limit --json; s=$?; rm -rf node_modules; exit $s"'
           package_manager: pnpm
           build_script: build:clean
