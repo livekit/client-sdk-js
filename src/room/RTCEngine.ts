@@ -100,6 +100,8 @@ import type { TrackPublishOptions, VideoCodec } from './track/options';
 import { getTrackPublicationInfo } from './track/utils';
 import type { LoggerOptions } from './types';
 import {
+  excludeFlexFecFromReceiver,
+  excludeFlexFecFromSender,
   isPublisherOfferWithJoinSupported,
   isReactNative,
   isStopTransceiverSupportedByServer,
@@ -890,6 +892,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.pcManager = new PCTransportManager('publisher-only', this.loggerOptions, {
         rtcConfig,
         peerConnectionTimeout: this.peerConnectionTimeout,
+        flexFec: this.options.flexFec,
       });
     } else {
       this.participantSid = joinResponse.participant?.sid;
@@ -901,7 +904,11 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
             ? 'subscriber-primary'
             : 'publisher-primary',
         this.loggerOptions,
-        { rtcConfig, peerConnectionTimeout: this.peerConnectionTimeout },
+        {
+          rtcConfig,
+          peerConnectionTimeout: this.peerConnectionTimeout,
+          flexFec: this.options.flexFec,
+        },
       );
     }
 
@@ -1269,6 +1276,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     const receivesMedia = this.pcManager?.mode === 'publisher-only';
     for (let i: number = 0; i < numVideos; i++) {
       const transceiver = this.pcManager?.addPublisherTransceiverOfKind('video', transceiverInit);
+      if (transceiver && !this.options.flexFec && !excludeFlexFecFromReceiver(transceiver)) {
+        this.log.debug('cannot exclude flexfec from received video, codec preferences unsupported');
+      }
       if (receivesMedia && transceiver) {
         const negotiated = negotiateDependencyDescriptor(transceiver);
 
@@ -1553,6 +1563,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       track.mediaStreamTrack,
       transceiverInit,
     );
+    if (isVideoTrack(track)) {
+      this.excludeFlexFecFromPublishedVideo(transceiver);
+    }
 
     return transceiver.sender;
   }
@@ -1575,11 +1588,20 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       simulcastTrack.mediaStreamTrack,
       transceiverInit,
     );
+    this.excludeFlexFecFromPublishedVideo(transceiver);
     if (!opts.videoCodec) {
       return;
     }
     await track.setSimulcastTrackSender(opts.videoCodec, transceiver.sender);
     return transceiver.sender;
+  }
+
+  /** Keeps `flexfec-03` out of a published video sender's offer when the room has FlexFEC off. */
+  private excludeFlexFecFromPublishedVideo(transceiver: RTCRtpTransceiver) {
+    if (this.options.flexFec || excludeFlexFecFromSender(transceiver)) {
+      return;
+    }
+    this.log.debug('cannot exclude flexfec from published video, codec preferences unsupported');
   }
 
   private async createRTCRtpSender(track: MediaStreamTrack) {

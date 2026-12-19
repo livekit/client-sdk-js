@@ -1,16 +1,22 @@
 import {
+  FECProtection,
+  FECProtectionLevel,
+  FECProtectionMode,
   ParticipantTracks,
   SubscriptionError,
   TrackInfo,
   UpdateSubscription,
   UpdateTrackSettings,
 } from '@livekit/protocol';
+import type { RoomOptions } from '../../options';
+import { TrackInvalidError } from '../errors';
 import { TrackEvent } from '../events';
 import type { LoggerOptions } from '../types';
 import { isRemoteVideoTrack } from '../utils';
 import type RemoteTrack from './RemoteTrack';
 import { Track, VideoQuality } from './Track';
 import { TrackPublication } from './TrackPublication';
+import type { FecProtection, FecProtectionLevel } from './types';
 import { areDimensionsSmaller, layerDimensionsFor } from './utils';
 
 export default class RemoteTrackPublication extends TrackPublication {
@@ -35,6 +41,12 @@ export default class RemoteTrackPublication extends TrackPublication {
   protected fps?: number;
 
   protected subscriptionError?: SubscriptionError;
+
+  // last protection requested through setFecProtection, undefined if never requested
+  protected requestedFecProtection?: FecProtection;
+
+  // false when the room disables FlexFEC, which makes setFecProtection a no-op
+  protected flexFecEnabled = true;
 
   constructor(
     kind: Track.Kind,
@@ -212,6 +224,68 @@ export default class RemoteTrackPublication extends TrackPublication {
     return this.requestedMaxQuality ?? VideoQuality.HIGH;
   }
 
+  /**
+   * Requests FlexFEC repair packets from the server for this video track.
+   *
+   * With {@link RoomOptions.flexFec} enabled, the default, every subscribed video track requests
+   * `{ mode: 'adaptive' }` until this changes it; when disabled, `flexfec-03` is not negotiated
+   * and this logs a warning and does nothing. The server only sends repair packets when downstream
+   * FlexFEC is enabled on the server and `flexfec-03` was negotiated for the subscription;
+   * otherwise the request has no effect.
+   *
+   * The protection can be set before the track is subscribed, is kept across resubscriptions and
+   * full reconnects, and changes without renegotiation. `{ mode: 'disabled' }` stops the repair
+   * packets.
+   *
+   * @throws {@link TrackInvalidError} if this is not a video track.
+   */
+  setFecProtection(protection: FecProtection) {
+    if (this.kind !== Track.Kind.Video) {
+      throw new TrackInvalidError('FEC protection is only supported for video tracks');
+    }
+    if (!this.flexFecEnabled) {
+      this.log.warn('ignoring FEC protection, FlexFEC is disabled for this room', {
+        ...this.logContext,
+      });
+      return;
+    }
+    if (
+      this.requestedFecProtection !== undefined &&
+      fecProtectionEquals(this.requestedFecProtection, protection)
+    ) {
+      return;
+    }
+    this.requestedFecProtection = { ...protection };
+    // without a track the subscription is not active yet; setTrack sends it once it is
+    if (this.isSubscribed) {
+      this.emitTrackUpdate();
+    }
+  }
+
+  /**
+   * The FlexFEC protection last requested, by `setFecProtection()` or by the room's adaptive
+   * default, `{ mode: 'disabled' }` when none was requested.
+   */
+  get fecProtection(): FecProtection {
+    return this.requestedFecProtection ? { ...this.requestedFecProtection } : { mode: 'disabled' };
+  }
+
+  /**
+   * The protection last requested, undefined if none was.
+   * @internal
+   */
+  getRequestedFecProtection(): FecProtection | undefined {
+    return this.requestedFecProtection ? { ...this.requestedFecProtection } : undefined;
+  }
+
+  /**
+   * Called by the room with {@link RoomOptions.flexFec}, before the publication is announced.
+   * @internal
+   */
+  setFlexFecEnabled(enabled: boolean) {
+    this.flexFecEnabled = enabled;
+  }
+
   /** @internal */
   setTrack(track?: RemoteTrack) {
     const prevStatus = this.subscriptionStatus;
@@ -236,6 +310,11 @@ export default class RemoteTrackPublication extends TrackPublication {
       track.on(TrackEvent.VisibilityChanged, this.handleVisibilityChange);
       track.on(TrackEvent.Ended, this.handleEnded);
       this.emit(TrackEvent.Subscribed, track);
+      // a new subscription starts without protection on the server, so send the one that was
+      // requested before the track arrived or kept from an earlier subscription
+      if (this.requestedFecProtection !== undefined) {
+        this.emitTrackUpdate();
+      }
     }
     this.emitPermissionUpdateIfChanged(prevPermission);
     this.emitSubscriptionUpdateIfChanged(prevStatus);
@@ -331,6 +410,11 @@ export default class RemoteTrackPublication extends TrackPublication {
       fps: this.fps,
     });
 
+    // unlike the other fields, the server keeps the previous protection when this is omitted
+    if (this.requestedFecProtection !== undefined) {
+      settings.fec = fecProtectionToProto(this.requestedFecProtection);
+    }
+
     if (this.kind === Track.Kind.Video) {
       let minDimensions = this.requestedVideoDimensions;
 
@@ -391,5 +475,42 @@ export default class RemoteTrackPublication extends TrackPublication {
     }
 
     this.emit(TrackEvent.UpdateSettings, settings);
+  }
+}
+
+function fecProtectionEquals(a: FecProtection, b: FecProtection): boolean {
+  if (a.mode !== b.mode) {
+    return false;
+  }
+  return !('level' in a) || !('level' in b) || a.level === b.level;
+}
+
+function fecProtectionLevelToProto(level: FecProtectionLevel): FECProtectionLevel {
+  switch (level) {
+    case 'low':
+      return FECProtectionLevel.FEC_LEVEL_LOW;
+    case 'medium':
+      return FECProtectionLevel.FEC_LEVEL_MEDIUM;
+    case 'high':
+      return FECProtectionLevel.FEC_LEVEL_HIGH;
+  }
+}
+
+function fecProtectionToProto(protection: FecProtection): FECProtection {
+  switch (protection.mode) {
+    case 'disabled':
+      return new FECProtection({ mode: FECProtectionMode.FEC_MODE_DISABLED });
+    case 'adaptive':
+      return new FECProtection({ mode: FECProtectionMode.FEC_MODE_ADAPTIVE });
+    case 'fixed':
+      return new FECProtection({
+        mode: FECProtectionMode.FEC_MODE_FIXED,
+        level: fecProtectionLevelToProto(protection.level),
+      });
+    case 'minimum':
+      return new FECProtection({
+        mode: FECProtectionMode.FEC_MODE_MINIMUM,
+        level: fecProtectionLevelToProto(protection.level),
+      });
   }
 }
