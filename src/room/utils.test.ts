@@ -1,14 +1,16 @@
-import { ClientInfo_Capability, ClientInfo_SDK } from '@livekit/protocol';
+import { ClientInfo_Capability, ClientInfo_SDK, DisconnectReason } from '@livekit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   stubMissingCompressionStreams,
   stubMissingDeflateRawSupport,
 } from '../test/compressionStreamStubs';
 import { getBrowser } from '../utils/browserParser';
+import { ConnectionError } from './errors';
 import {
   ddExtensionURI,
   extractMaxAgeFromRequestHeaders,
   getClientInfo,
+  getDisconnectReasonFromConnectionError,
   isAppleMobile,
   isBrowserSupported,
   isChromiumBased,
@@ -849,5 +851,15 @@ describe('randomUUID', () => {
     } finally {
       crypto.randomUUID = original;
     }
+  });
+});
+
+describe('getDisconnectReasonFromConnectionError', () => {
+  it('reports a rejected peer connection configuration as a join failure', () => {
+    const error = ConnectionError.localConfiguration(
+      'could not apply the RTC configuration',
+      new DOMException('unsupported change', 'InvalidModificationError'),
+    );
+    expect(getDisconnectReasonFromConnectionError(error)).toBe(DisconnectReason.JOIN_FAILURE);
   });
 });

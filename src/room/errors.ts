@@ -45,6 +45,7 @@ export enum ConnectionErrorReason {
   Timeout,
   WebSocket,
   ServiceNotFound,
+  LocalConfiguration,
 }
 
 type NotAllowed = {
@@ -95,6 +96,12 @@ type ServiceNotFound = {
   context: string;
 };
 
+type LocalConfiguration = {
+  reason: ConnectionErrorReason.LocalConfiguration;
+  status: never;
+  context: never;
+};
+
 type ConnectionErrorVariants =
   | NotAllowed
   | ConnectionTimeout
@@ -103,7 +110,8 @@ type ConnectionErrorVariants =
   | Cancelled
   | ServerUnreachable
   | WebSocket
-  | ServiceNotFound;
+  | ServiceNotFound
+  | LocalConfiguration;
 
 export class ConnectionError<
   Variant extends ConnectionErrorVariants = ConnectionErrorVariants,
@@ -123,8 +131,9 @@ export class ConnectionError<
     reason: Variant['reason'],
     status?: Variant['status'],
     context?: Variant['context'],
+    options?: { cause?: unknown },
   ) {
-    super(1, message);
+    super(1, message, options);
     this.status = status;
     this.reason = reason;
     this.context = context;
@@ -186,6 +195,16 @@ export class ConnectionError<
       serviceName,
     );
   }
+
+  static localConfiguration(message: string, cause: unknown) {
+    return new ConnectionError<LocalConfiguration>(
+      message,
+      ConnectionErrorReason.LocalConfiguration,
+      undefined,
+      undefined,
+      { cause },
+    );
+  }
 }
 
 /**
@@ -197,7 +216,9 @@ export class ConnectionError<
  * a 403 must not be treated as terminal.
  *
  * A 401 stays terminal: no other region will accept a token this one rejected. So does the 404
- * "requested room does not exist" case, which is also reported as `NotAllowed`.
+ * "requested room does not exist" case, which is also reported as `NotAllowed`. So does
+ * `LocalConfiguration`: the browser rejected the peer connection configuration, which no other
+ * region can change.
  *
  * We key on the status rather than the server's error message because that message is an
  * unversioned human-readable string; matching it would let a copy edit break already-shipped
@@ -206,7 +227,10 @@ export class ConnectionError<
  * region lookup.
  */
 export function canFailOverToAnotherRegion(error: ConnectionError): boolean {
-  if (error.reason === ConnectionErrorReason.Cancelled) {
+  if (
+    error.reason === ConnectionErrorReason.Cancelled ||
+    error.reason === ConnectionErrorReason.LocalConfiguration
+  ) {
     return false;
   }
   if (error.reason === ConnectionErrorReason.NotAllowed) {
