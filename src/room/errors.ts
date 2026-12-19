@@ -258,8 +258,8 @@ export class NegotiationError extends LivekitError {
 export class PublishDataError extends LivekitError {
   readonly name = 'PublishDataError';
 
-  constructor(message?: string) {
-    super(14, message || 'unable to publish data');
+  constructor(message?: string, options?: { cause?: unknown }) {
+    super(14, message || 'unable to publish data', options);
   }
 }
 

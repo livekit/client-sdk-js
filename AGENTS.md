@@ -245,6 +245,24 @@ Managers (e.g. `RpcClientManager`, `RpcServerManager`, `OutgoingDataTrackManager
 
 - The codebase uses a `@throws-transformer` that converts `throw` statements into typed error
   return types. Panics (programmer errors) are annotated with `// @throws-transformer ignore`.
+- Declare the errors of new and changed internal code with `Throws<T, E>` (import it from
+  `src/utils/throws.ts`), so that `pnpm throws:check` can verify that each caller handles them. Do
+  this where the type does not reach a signature that users call: modules that the entries do not
+  export, private methods, and `@internal` methods with few callers. Do not put `Throws` on a
+  public API signature.
+- Pass the type up through internal callers with the same return type. Stop it at the last
+  internal layer with a catch that rethrows the caught error (see `RTCEngine.sendDataPacket` and
+  `LocalDataTrack.publish`). A caught error is `unknown`, so the check accepts the rethrow.
+- A `Throws` type names every error of the method, browser errors too. To declare the errors of
+  a browser method, add an overload with a `Throws` return type to
+  `src/type-polyfills/native-throws.d.ts`. The check then reports each caller of that method.
+  The check does not look inside a `try` that has only a `finally` block. Read those blocks
+  yourself.
+- A browser error (`DOMException`, `TypeError`) has one explicit handler. Inside a module it
+  stays in the `Throws` types. The catch at the boundary where the type stops wraps it in an SDK
+  error with the browser error as `cause` (see `RTCEngine.sendDataPacket`). Do not wrap each
+  browser call, and do not rethrow a browser error unchanged at a boundary. A catch that logs
+  the error or branches on it is a handler too.
 - `Future<T, E>` is a local utility similar to a deferred promise — it exposes
   `resolve`/`reject` callbacks and a `.promise` property.
 - Error classes use a `Reasoned` pattern: `DataTrackSubscribeError<Reason>` with a `reason` enum

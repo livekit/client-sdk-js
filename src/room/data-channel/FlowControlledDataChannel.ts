@@ -1,5 +1,6 @@
 import { Mutex } from '@livekit/mutex';
 import TypedPromise from '../../utils/TypedPromise';
+import type { Throws } from '../../utils/throws';
 import { UnexpectedConnectionState } from '../errors';
 import type { DataChannelKind } from './types';
 
@@ -147,7 +148,9 @@ export class FlowControlledDataChannel {
    * handle throughout: if it was replaced meanwhile, it has been closed, so the wait rejects
    * rather than letting the caller send on the replacement out of turn.
    */
-  async waitForHeadroomWithLock(dc: RTCDataChannel) {
+  async waitForHeadroomWithLock(
+    dc: RTCDataChannel,
+  ): Promise<Throws<void, UnexpectedConnectionState>> {
     const unlock = await this.lockHeadroom();
     try {
       await this.waitForHeadroomWithoutLock(dc);
@@ -157,7 +160,9 @@ export class FlowControlledDataChannel {
   }
 
   /** Core wait of {@link waitForHeadroomWithLock}. The caller must hold the headroom lock. */
-  async waitForHeadroomWithoutLock(dc: RTCDataChannel) {
+  async waitForHeadroomWithoutLock(
+    dc: RTCDataChannel,
+  ): Promise<Throws<void, UnexpectedConnectionState>> {
     if (this.isEngineClosed()) {
       throw new UnexpectedConnectionState('engine closed');
     }

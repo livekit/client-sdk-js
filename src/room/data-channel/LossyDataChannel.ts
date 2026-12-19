@@ -1,5 +1,7 @@
 import log from '../../logger';
 import type { NonSharedUint8Array } from '../../type-polyfills/non-shared-typed-arrays';
+import type { Throws } from '../../utils/throws';
+import { UnexpectedConnectionState } from '../errors';
 import CriticalTimers from '../timers';
 import {
   FlowControlledDataChannel,
@@ -45,7 +47,9 @@ export class LossyDataChannel extends FlowControlledDataChannel {
   }
 
   /** Sends prepared bytes with this channel's full-buffer policy (drop or wait). */
-  async send(msg: NonSharedUint8Array) {
+  async send(
+    msg: NonSharedUint8Array,
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException>> {
     const dc = this.getChannel();
     if (!dc) {
       return;
