@@ -540,8 +540,8 @@ You may throw errors of the type `RpcError` with a string `message` in an RPC me
 | Safari          | macOS                 | iOS       |
 | Edge (Chromium) | Windows, macOS        |           |
 
-We aim to support a broad range of browser versions by transpiling the library code with babel.
-You can have a look at the `"browerslist"` section of `package.json` for more details.
+We aim to support a broad range of browser versions by lowering the syntax of the library code at build time.
+You can have a look at `.browserslistrc` for more details.
 
 > Note that the library requires some specific browser APIs to be present.
 > You can check general compatibility with the helper function `isBrowserSupported()`.

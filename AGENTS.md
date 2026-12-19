@@ -79,8 +79,15 @@ user-facing API.
   into a temp project outside the repo and type-checks every entry with `skipLibCheck` off and
   `exactOptionalPropertyTypes` on. Declarations must name only packages in `dependencies`, and their
   `@types/*` packages must be there too. Import `Throws` from `src/utils/throws.ts`, never from
-  `@livekit/throws-transformer` (a devDependency). If `dist` still shows an old inferred type after
-  a type-only change, delete `node_modules/.cache/rollup-plugin-typescript2`: its cache misses those.
+  `@livekit/throws-transformer` (a devDependency).
+- **Build:** `pnpm build` runs Rolldown (`rolldown.config.mjs`). Oxc removes types per file and
+  checks nothing, so `isolatedModules` stays on. The `declarations()` configs are the type check:
+  `rolldown-plugin-dts` runs TypeScript 7 (`@typescript/native`; `typescript` is TypeScript 6) on
+  every file of the tsconfig, fails the build on a type error and writes one bundled declaration
+  file per entry (`dist/src/index.d.ts`, `dist/core/types/src/core.d.ts`, the two workers). The
+  worker tsconfigs check the same files again with the `WebWorker` lib. `pnpm type:check` is the
+  same check without a build. A type that two modules declare under one name gets a `$1` suffix in
+  the bundled file; that is a private alias, not an export.
 
 - **Public tests:** `tests/public` is the compatibility contract. `pnpm test:public` runs it against
   the current source. `pnpm check:breaks` (break-check) restores the folder from the newest release
@@ -88,9 +95,9 @@ user-facing API.
   from `src/index` and `src/core`. Record a new value export in `tests/public/exports.json`.
   break-check needs a clean working tree, untracked files included.
 
-- **Browser APIs in dependencies:** Babel converts syntax only and adds no polyfills, so a
+- **Browser APIs in dependencies:** Oxc (in Rolldown) converts syntax only and adds no polyfills, so a
   dependency that calls a newer runtime API breaks the browsers in `browserslist`. The
-  `machina-browser-compat` plugin in `rollup.config.js` rewrites machina's `Object.hasOwn` and
+  `machina-browser-compat` plugin in `rolldown.config.mjs` rewrites machina's `Object.hasOwn` and
   `WeakRef` calls in the main bundle. If a machina upgrade changes those calls, the build fails.
   The core entry leaves machina external, so the rewrite does not reach it.
   `isBrowserSupported()` reports that: it requires both APIs only where machina is not rewritten.
@@ -170,19 +177,21 @@ modules whole; the main entry stays one self-contained bundle. `pnpm check:core`
 - Extension method bodies must be closures over the managers, never `this`-based: they are
   copied onto instances with `Object.defineProperties`.
 - The core declarations (`dist/core/types`) come from a program rooted at `src/core.ts`
-  (rollup `files: ['src/core.ts']`), so `src/index.ts` and its `declare module` augmentations are
+  (`tsconfig.core.json`, `files: ['src/core.ts']`), so `src/index.ts` and its `declare module` augmentations are
   not in it. That is the guard against the augmentations reaching a core consumer: tsc's
   declaration emitter writes `import("../..")` for an inferred type whenever the index barrel is
   in its program, and that import would type a `[rpc]` room as if every extension were installed.
   Still, never import types from the barrel (`'../..'`, `'.'`) inside `src`. Inferred types on
-  exported values are fine. `pnpm check:core` compiles a consumer probe against declarations
-  emitted the same way and fails on a leak or a dangling reference.
+  exported values are fine. `pnpm check:core` (after `pnpm build`) compiles a consumer probe
+  against the built core declarations and fails on a leak or a dangling reference.
 - The core build emits its own declarations with `stripInternal` (`dist/core/types`); the main
   entry keeps `@internal` members because components-js and React Native use some of them. Every
   symbol a public signature names must therefore stay untagged (`ExtensionContext`,
   `InternalRoomOptions`, the `RTCEngine` class), or the stripped declaration dangles. Tag members,
   not the classes and interfaces that public types mention. `pnpm check:core` type-checks the
-  stripped declarations with `skipLibCheck` off and fails on a dangling reference.
+  stripped declarations with `skipLibCheck` off and fails on a dangling reference. A re-export of an
+  `@internal` class needs the tag too (`src/room/rpc/index.ts`): the declaration bundle fails on a
+  re-export of a removed class.
 - Operations that exist only for extensions live on `ExtensionContext`, not on `CoreRoom`:
   `getOrCreateParticipant()` and `simulateConnected()`. The room keeps the slots in one
   `Partial<CoreSlots>` object that it hands to `LocalParticipant` (the `byteStreamOpener` for the
