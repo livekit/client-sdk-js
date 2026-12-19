@@ -21,11 +21,48 @@ export function getBrowser(userAgent?: string, force = true): BrowserDetails | u
   }
   const ua = (userAgent ?? navigator.userAgent).toLowerCase();
   if (browserDetails === undefined || force) {
-    const browser = browsersList.find(({ test }) => test.test(ua));
-    browserDetails = browser?.describe(ua);
+    // Only the browser this code runs in has client hints, a user agent string passed in has none.
+    const chromiumVersion = userAgent === undefined ? getChromiumBrandVersion() : undefined;
+    if (chromiumVersion !== undefined) {
+      const details = chromeBrowser.describe(ua);
+      browserDetails = { ...details, version: details.version || chromiumVersion };
+    } else {
+      const browser = browsersList.find(({ test }) => test.test(ua));
+      browserDetails = browser?.describe(ua);
+    }
   }
   return browserDetails;
 }
+
+/**
+ * The major version of the `Chromium` brand in `navigator.userAgentData`, if the browser has one.
+ * Chromium based browsers report their engine there, also when their user agent has no `Chrome/`
+ * token. The API exists only in Chromium and only in secure contexts, so `undefined` does not
+ * prove another engine.
+ */
+function getChromiumBrandVersion(): string | undefined {
+  const brands = (navigator as Navigator & { userAgentData?: { brands?: unknown } }).userAgentData
+    ?.brands;
+  if (!Array.isArray(brands)) {
+    return undefined;
+  }
+  const chromium = brands.find((entry) => entry?.brand === 'Chromium');
+  return typeof chromium?.version === 'string' ? chromium.version : undefined;
+}
+
+const chromeBrowser = {
+  test: /chrom|crios|crmo/i,
+  describe(ua: string) {
+    const browser: BrowserDetails = {
+      name: 'Chrome',
+      version: getMatch(/(?:chrome|chromium|crios|crmo)\/(\d+(\.?_?\d+)+)/i, ua),
+      os: ua.toLowerCase().includes('crios') ? 'iOS' : undefined,
+      osVersion: getOSVersion(ua),
+    };
+
+    return browser;
+  },
+};
 
 const browsersList = [
   {
@@ -40,19 +77,7 @@ const browsersList = [
       return browser;
     },
   },
-  {
-    test: /chrom|crios|crmo/i,
-    describe(ua: string) {
-      const browser: BrowserDetails = {
-        name: 'Chrome',
-        version: getMatch(/(?:chrome|chromium|crios|crmo)\/(\d+(\.?_?\d+)+)/i, ua),
-        os: ua.toLowerCase().includes('crios') ? 'iOS' : undefined,
-        osVersion: getOSVersion(ua),
-      };
-
-      return browser;
-    },
-  },
+  chromeBrowser,
   /* Safari */
   {
     test: /safari|applewebkit/i,
