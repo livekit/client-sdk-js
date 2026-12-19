@@ -700,6 +700,14 @@ describe('FlexFEC room switch', () => {
     expect(published).toHaveReturnedWith({ mode: 'adaptive' });
   });
 
+  it('treats an undefined option as enabled', () => {
+    const room = connectedRoom({ flexFec: undefined });
+    publish(room);
+
+    expect(room.options.flexFec).toBe(true);
+    expect(publication(room, videoSid)?.fecProtection).toEqual({ mode: 'adaptive' });
+  });
+
   it('lets each track switch protection', () => {
     const room = connectedRoom();
     publish(room, [videoSid, 'TR_video2']);

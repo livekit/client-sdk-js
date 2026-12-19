@@ -316,6 +316,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.remoteParticipants = new Map();
     this.sidToIdentity = new Map();
     this.options = { ...roomOptionDefaults, ...options };
+    // an explicit `flexFec: undefined` overrides the default in the spread above
+    this.options.flexFec = options?.flexFec ?? roomOptionDefaults.flexFec;
 
     this.log = getLogger(this.options.loggerName ?? LoggerNames.Room, () => this.logContext);
     // its own logger name, so the stats dumps can be silenced or routed
