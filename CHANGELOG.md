@@ -1,5 +1,23 @@
 # Change Log
 
+## 2.27.0
+
+### Minor Changes
+
+- Support publishing PCMA and PCMU via `audioCodec`. An explicit audio codec preference is stored in `publication.options.audioCodec` in object form, including when the caller passes a codec name like `'pcma'`. - [#2287](https://github.com/livekit/client-sdk-js/pull/2287) ([@huangyouyi](https://github.com/huangyouyi))
+
+### Patch Changes
+
+- Enforce `maxPayloadByteLength` on uncompressed incoming data streams, not just compressed ones - [#2334](https://github.com/livekit/client-sdk-js/pull/2334) ([@1egoman](https://github.com/1egoman))
+- Set `Encryption_Type.GCM` on outgoing end-to-end encrypted data packets, so that receivers report them as encrypted instead of `NONE` in `RoomEvent.DataReceived` and in text and byte stream info. - [#2362](https://github.com/livekit/client-sdk-js/pull/2362) ([@1egoman](https://github.com/1egoman))
+- Keep the device that `createLocalTracks` pins on a new local track. Unmute and other restarts now get the same camera or microphone again, not the default device. - [#2342](https://github.com/livekit/client-sdk-js/pull/2342) ([@lukasIO](https://github.com/lukasIO))
+- Log a warning instead of leaving an unhandled promise rejection when an internal async event listener fails - [#2371](https://github.com/livekit/client-sdk-js/pull/2371) ([@1egoman](https://github.com/1egoman))
+- Add the `regionRefresh` room option. `'on-demand'` stops the background requests for the LiveKit Cloud region list while a room is connected. - [#2347](https://github.com/livekit/client-sdk-js/pull/2347) ([@lukasIO](https://github.com/lukasIO))
+- Treat a signal WebSocket close with code 1001 (going away) as a normal close on React Native, which never sets `wasClean`. The server closes the socket this way after a leave, so every `disconnect()` there logged `error reading from signal stream` at error level. - [#2359](https://github.com/livekit/client-sdk-js/pull/2359) ([@aamikus](https://github.com/aamikus))
+- Log a warning instead of leaving an unhandled promise rejection when an RPC ack, response or request cannot be sent, for example because the room disconnected while an RPC handler was still running. - [#2366](https://github.com/livekit/client-sdk-js/pull/2366) ([@aamikus](https://github.com/aamikus))
+- Make `TextStreamWriter.close()` and `ByteStreamWriter.close()` safe to call more than once, and stop an unhandled rejection when the room disconnects while a text stream is open. - [#2365](https://github.com/livekit/client-sdk-js/pull/2365) ([@aamikus](https://github.com/aamikus))
+- `pauseUpstream()` and `resumeUpstream()` no longer reject with a `TypeError` when a listener of their `UpstreamPaused` / `UpstreamResumed` event unpublishes the track while the call is running. The calls now resolve and leave the removed sender untouched, the same way they already behave when the track is unpublished at the time of the call. - [#2357](https://github.com/livekit/client-sdk-js/pull/2357) ([@JoshuaSkootsky](https://github.com/JoshuaSkootsky))
+
 ## 2.26.3
 
 ### Patch Changes
