@@ -213,9 +213,12 @@ export default class RpcClientManager extends (EventEmitter as new () => TypedEm
 
     const pending = this.pendingResponses.get(associatedRequestId);
     if (pending && pending.participantIdentity !== senderIdentity) {
-      this.log.warn(
-        `RPC response stream for ${associatedRequestId} arrived from unexpected sender ${senderIdentity}, expected ${pending.participantIdentity}. Ignoring.`,
-      );
+      // Fixed message: identities belong in the structured context, which telemetry never exports.
+      this.log.warn('RPC response stream arrived from an unexpected sender. Ignoring.', {
+        requestId: associatedRequestId,
+        senderIdentity,
+        expectedIdentity: pending.participantIdentity,
+      });
       return;
     }
 
@@ -223,7 +226,7 @@ export default class RpcClientManager extends (EventEmitter as new () => TypedEm
     try {
       payload = await reader.readAll();
     } catch (e) {
-      this.log.warn(`Error reading RPC response payload: ${e}`);
+      this.log.warn('Error reading RPC response payload', { error: e });
       this.handleIncomingRpcResponseFailure(
         associatedRequestId,
         RpcError.builtIn('APPLICATION_ERROR', 'Error reading RPC response payload', { cause: e }),
@@ -263,7 +266,7 @@ export default class RpcClientManager extends (EventEmitter as new () => TypedEm
       handler.resolve();
       this.pendingAcks.delete(requestId);
     } else {
-      this.log.error(`Ack received for unexpected RPC request: ${requestId}`);
+      this.log.error('Ack received for unexpected RPC request', { requestId });
     }
   }
 

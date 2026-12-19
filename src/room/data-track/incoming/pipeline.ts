@@ -89,7 +89,7 @@ export default class IncomingDataTrackPipeline {
     } catch (err) {
       // In a future version, use this to maintain drop statistics.
       // FIXME: is this a good idea?
-      log.warn(`Data frame depacketize error: ${err}`);
+      log.warn('Data frame depacketize error', { error: err });
       return null;
     }
     return frame;
@@ -122,7 +122,7 @@ export default class IncomingDataTrackPipeline {
         e2ee.keyIndex,
       );
     } catch (err) {
-      log.error(`Error decrypting packet: ${err}`);
+      log.error('Error decrypting packet', { error: err });
       return null;
     }
 

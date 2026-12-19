@@ -49,7 +49,7 @@ import {
   UnexpectedConnectionState,
 } from '../errors';
 import { EngineEvent, ParticipantEvent, TrackEvent } from '../events';
-import type { CoreSlots } from '../extensions';
+import type { CoreSlots, RoomDiagnostic } from '../extensions';
 import LocalAudioTrack from '../track/LocalAudioTrack';
 import LocalTrack from '../track/LocalTrack';
 import LocalTrackPublication from '../track/LocalTrackPublication';
@@ -188,6 +188,9 @@ export class LocalParticipant extends Participant {
    * announced without waiting for capture or for the connection. @internal
    */
   reservePublication?: (options: PreparePublicationOptions) => PreparedPublicationState | undefined;
+
+  /** @internal Set by the room: hands a diagnostic to the extensions that observe it. */
+  diagnose?: (event: RoomDiagnostic) => void;
 
   private pendingPublishPromises = new Map<LocalTrack, Promise<LocalTrackPublication>>();
 
@@ -339,7 +342,9 @@ export class LocalParticipant extends Participant {
     if (this.reconnectFuture) {
       // @throws-transformer ignore - introduced due to adding Throws into Future, investigate this
       // further
-      this.reconnectFuture.promise.catch((e) => this.log.warn(e.message));
+      this.reconnectFuture.promise.catch((e) =>
+        this.log.warn('reconnect attempt was interrupted', { error: e }),
+      );
       this.reconnectFuture?.reject?.(new Error('Got disconnected during reconnection attempt'));
       this.reconnectFuture = undefined;
     }
@@ -549,6 +554,7 @@ export class LocalParticipant extends Participant {
         this.pendingPublishing.add(source);
         let prepared: PreparedPublicationState | undefined;
         let settleReservation: ((error: unknown) => unknown) | undefined;
+        const startedAt = performance.now();
         try {
           switch (source) {
             case Track.Source.Camera:
@@ -581,6 +587,7 @@ export class LocalParticipant extends Participant {
             tr.stop();
           });
           if (e instanceof Error) {
+            this.diagnose?.({ type: 'captureFailed', source, error: e, startedAt });
             this.emit(ParticipantEvent.MediaDevicesError, e, sourceToKind(source));
           }
           prepared?.cancel().catch(() => {});
@@ -796,7 +803,7 @@ export class LocalParticipant extends Participant {
       encodings ?? [],
       codec,
       eligible,
-      (track, plan) => this.publishOrRepublishTrack(track, opts, false, false, plan),
+      (track, plan) => this.publishSpanned(track, opts, false, plan),
       release,
     );
     if (specification.source === Track.Source.Camera) {
@@ -982,7 +989,52 @@ export class LocalParticipant extends Participant {
    * @param options
    */
   async publishTrack(track: LocalTrack | MediaStreamTrack, options?: TrackPublishOptions) {
-    return this.publishOrRepublishTrack(track, options);
+    return this.publishSpanned(track, options, false);
+  }
+
+  /** Media whose publish attempt is being reported: a publish that re-enters reports once. */
+  private reportedPublishes = new WeakSet();
+
+  /** Reports each publish attempt, republishes included, to the extensions that observe the room. */
+  private async publishSpanned(
+    track: LocalTrack | MediaStreamTrack,
+    options: TrackPublishOptions | undefined,
+    isRepublish: boolean,
+    prepared?: PreparedPublicationState,
+  ) {
+    // Before the signal connects, `publishTrack` reserves a sender, and the reservation's
+    // attachment comes back here for the same track: that is one attempt, reported once. The
+    // track is the identity, because a processor replaces its media in between. The media is the
+    // identity of a raw `MediaStreamTrack`, which comes back wrapped in a new `LocalTrack`.
+    const media = 'mediaStreamTrack' in track ? track.mediaStreamTrack : track;
+    if (this.reportedPublishes.has(track) || this.reportedPublishes.has(media)) {
+      return this.publishOrRepublishTrack(track, options, isRepublish, false, prepared);
+    }
+    this.reportedPublishes.add(track).add(media);
+    const publish = {};
+    this.diagnose?.({
+      type: 'publishStarted',
+      publish,
+      kind: track.kind,
+      source: 'source' in track ? track.source : undefined,
+    });
+    try {
+      const publication = await this.publishOrRepublishTrack(
+        track,
+        options,
+        isRepublish,
+        false,
+        prepared,
+      );
+      this.diagnose?.({ type: 'publishEnded', publish, publication });
+      return publication;
+    } catch (error) {
+      this.diagnose?.({ type: 'publishEnded', publish, error });
+      throw error;
+    } finally {
+      this.reportedPublishes.delete(track);
+      this.reportedPublishes.delete(media);
+    }
   }
 
   /**
@@ -1367,7 +1419,7 @@ export class LocalParticipant extends Participant {
             // engine.removeTrack does not reject it again
             engine.removeTrack(track.sender);
           } catch (e) {
-            this.log.error(e);
+            this.log.error('could not remove the track sender', { error: e });
           }
           // as in unpublishTrack: a stopped sender rejects replaceTrack, which mute and
           // restartTrack call
@@ -1635,7 +1687,7 @@ export class LocalParticipant extends Participant {
         try {
           negotiationNeeded = this.engine.removeTrack(trackSender);
         } catch (e) {
-          this.log.warn(e);
+          this.log.warn('could not remove the track sender', { error: e });
           negotiationNeeded = true;
         }
 
@@ -1645,7 +1697,7 @@ export class LocalParticipant extends Participant {
               try {
                 negotiationNeeded = this.engine.removeTrack(trackInfo.sender);
               } catch (e) {
-                this.log.warn(e);
+                this.log.warn('could not remove the track sender', { error: e });
                 negotiationNeeded = true;
               }
               trackInfo.sender = undefined;
@@ -1720,7 +1772,7 @@ export class LocalParticipant extends Participant {
               this.log.debug('restarting existing track', { track: pub.trackSid });
               await track.restartTrack();
             }
-            await this.publishOrRepublishTrack(track, pub.options, true);
+            await this.publishSpanned(track, pub.options, true);
           }),
         );
         resolve();

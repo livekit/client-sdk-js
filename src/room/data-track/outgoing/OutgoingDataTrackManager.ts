@@ -343,7 +343,7 @@ export default class OutgoingDataTrackManager extends (EventEmitter as new () =>
           return;
         }
         if (result.type === 'error') {
-          log.warn(`Republish failed for track ${handle}: ${result.error}`);
+          log.warn(`Republish failed for track ${handle}`, { error: result.error });
           descriptor.publishState = 'unpublished';
           return;
         }

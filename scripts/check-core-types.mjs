@@ -50,7 +50,7 @@ try {
   writeFileSync(
     path.join(tmp, 'probe.ts'),
     `import * as core from 'livekit-client/core';
-import { createRoom, e2ee, frameMetadata, rpc, type TrackPublishDefaults } from 'livekit-client/core';
+import { createRoom, e2ee, frameMetadata, rpc, type EngineHooks, type TrackPublishDefaults } from 'livekit-client/core';
 // @ts-expect-error deprecated aliases are exported from the full entry only
 core.isBackupCodec;
 // @ts-expect-error deprecated aliases are exported from the full entry only
@@ -77,6 +77,12 @@ room.localParticipant.publishDataTrack({ name: 'x' });
 room.simulateParticipants({});
 // @ts-expect-error engine is @internal and stripped from the core types
 room.engine;
+export const hooks: EngineHooks = {
+  onEngineCreated(engine) {
+    // @ts-expect-error signalOpened is a telemetry checkpoint, @internal and stripped from the core types
+    engine.on('signalOpened', () => {});
+  },
+};
 `,
   );
   writeFileSync(

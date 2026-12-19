@@ -3,7 +3,14 @@ import { EventEmitter } from 'events';
 import type TypedEventEmitter from 'typed-emitter';
 import type { FrameMetadata } from '../frameMetadata/types';
 import { getPublishFrameMetadata, hasFrameMetadataPublishOptions } from '../frameMetadata/utils';
-import { LogLevel, LoggerNames, getLogger, onWorkerLogLevelChanged, workerLogger } from '../logger';
+import {
+  LOG_OWNER,
+  LogLevel,
+  LoggerNames,
+  getLogger,
+  onWorkerLogLevelChanged,
+  workerLogger,
+} from '../logger';
 import type { CoreRoom } from '../room/CoreRoom';
 import { ConnectionState } from '../room/CoreRoom';
 import type RTCEngine from '../room/RTCEngine';
@@ -120,10 +127,12 @@ export class E2EEManager
 
   private log = getLogger(LoggerNames.E2EE, () => this.logContext);
 
+  /** @internal */
   get logContext() {
     return {
       room: this.room?.name,
       participant: this.room?.localParticipant.identity,
+      [LOG_OWNER]: this.room?.logOwner,
     };
   }
 
@@ -310,7 +319,7 @@ export class E2EEManager
             break;
           }
         }
-        this.log.error(error.message);
+        this.log.error('encryption error', { error });
         this.emit(EncryptionEvent.EncryptionError, error, data.participantIdentity);
         break;
       }
@@ -492,7 +501,7 @@ export class E2EEManager
             CryptorErrorReason.InternalError,
             participant.identity,
           );
-          this.log.error(error.message);
+          this.log.error('failed to set up decryption', { error });
           if (pub.track === track) {
             track.stop();
             pub.setTrack(undefined);

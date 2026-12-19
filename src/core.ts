@@ -4,7 +4,7 @@
  *
  * Differences from the main entry:
  * - `CoreRoom` alone has no data streams, rpc, data tracks, frame metadata, end-to-end
- *   encryption or video publishing. Receiving video works. Add what you need with
+ *   encryption, video publishing or client telemetry. Receiving video works. Add what you need with
  *   `CoreRoom.with(...)`; dependencies install on their own (`rpc` brings `dataStreams`).
  * - `webrtc-adapter` is not imported. Import it yourself if you support browsers that need
  *   its shims.
@@ -33,3 +33,5 @@ export {
   simulatedParticipants,
 } from './room/simulated-participants/extension';
 export { registerVideoCapture } from './room/video/create';
+export { type TelemetryRoomApi, telemetry } from './telemetry/extension';
+export { disableTelemetry } from './telemetry';

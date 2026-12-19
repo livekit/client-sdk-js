@@ -92,6 +92,7 @@
     "check:breaks": "sh scripts/check-breaks.sh"
   },
   "dependencies": {
+    "@bufbuild/protobuf": "1.10.1",
     "@livekit/mutex": "1.1.1",
     "@livekit/protocol": "1.56.0",
     "@types/sdp-transform": "^2.15.0",

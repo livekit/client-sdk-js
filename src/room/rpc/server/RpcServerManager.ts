@@ -98,9 +98,10 @@ export default class RpcServerManager extends (EventEmitter as new () => TypedEm
       if (error instanceof RpcError) {
         responseError = error;
       } else {
+        // Fixed message: the method name is the app's text, and telemetry exports only the message.
         this.log.warn(
-          `Uncaught error returned by RPC handler for ${rpcRequest.method}. Returning APPLICATION_ERROR instead.`,
-          error,
+          'Uncaught error returned by RPC handler. Returning APPLICATION_ERROR instead.',
+          { method: rpcRequest.method, error },
         );
         responseError = RpcError.builtIn(
           'APPLICATION_ERROR',
@@ -163,7 +164,7 @@ export default class RpcServerManager extends (EventEmitter as new () => TypedEm
     try {
       payload = await reader.readAll();
     } catch (e) {
-      this.log.warn(`Error reading RPC request payload: ${e}`);
+      this.log.warn('Error reading RPC request payload', { error: e });
       this.publishRpcResponsePacket(
         callerIdentity,
         requestId,
@@ -199,8 +200,8 @@ export default class RpcServerManager extends (EventEmitter as new () => TypedEm
         responseError = error;
       } else {
         this.log.warn(
-          `Uncaught error returned by RPC handler for ${method}. Returning APPLICATION_ERROR instead.`,
-          error,
+          'Uncaught error returned by RPC handler. Returning APPLICATION_ERROR instead.',
+          { method, error },
         );
         responseError = RpcError.builtIn('APPLICATION_ERROR');
       }
@@ -275,7 +276,8 @@ export default class RpcServerManager extends (EventEmitter as new () => TypedEm
     const responseBytes = byteLength(payload);
     if (responseBytes > MAX_V1_PAYLOAD_BYTES) {
       this.log.warn(
-        `RPC Response payload too large for request ${requestId}. To send larger responses, consider updating the sending client.`,
+        'RPC Response payload too large. To send larger responses, consider updating the sending client.',
+        { requestId },
       );
       this.publishRpcResponsePacket(
         destinationIdentity,

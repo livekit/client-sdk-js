@@ -11,10 +11,12 @@
 # JavaScript/TypeScript client SDK for LiveKit
 
 <!--BEGIN_DESCRIPTION-->
+
 Use this SDK to add realtime video, audio and data features to your JavaScript/TypeScript app. By connecting to <a href="https://livekit.io/">LiveKit</a> Cloud or a self-hosted server, you can quickly build applications such as multi-modal AI, live streaming, or video calls with just a few lines of code.
 <!--END_DESCRIPTION-->
 
 <!--BEGIN_AGENTS_INFO-->
+
 > [!IMPORTANT]
 > If you're building Voice AI, [LiveKit Agents](https://github.com/livekit/agents) is the SDK for code-first realtime voice agents. STT, LLM, TTS, turn detection, [expressive speech](https://docs.livekit.io/agents/models/tts/expressive/), [keyterm accuracy](https://docs.livekit.io/agents/models/stt/keyterms/), tool usage, and telephony all come bundled in the framework. It's available in both [Python](https://github.com/livekit/agents) and [Node.js](https://github.com/livekit/agents-js).
 >
@@ -49,6 +51,7 @@ Use this SDK to add realtime video, audio and data features to your JavaScript/T
 > Models come from [LiveKit Inference](https://docs.livekit.io/agents/models/) with no per-provider API keys, and LiveKit Cloud handles [deployment](https://docs.livekit.io/deploy/agents/) and [observability](https://docs.livekit.io/deploy/observability/). Visit the docs for more info at [docs.livekit.io/agents](https://docs.livekit.io/agents/).
 >
 > Using a coding agent? Install the LiveKit skill with `npx skills add livekit/agent-skills` and add the docs MCP at `https://docs.livekit.io/mcp/` (see [coding agent support](https://docs.livekit.io/intro/coding-agents/)).
+
 <!--END_AGENTS_INFO-->
 
 ## Docs
@@ -349,6 +352,56 @@ setLogExtension((level: LogLevel, msg: string, context: object) => {
 });
 ```
 
+### Client telemetry
+
+On LiveKit Cloud, a room reports how its call went to its own project. The report has the time
+that connect, reconnect, publish and subscribe took. It also has WebRTC statistics for each
+track, the warnings and errors that the room itself logs, and device state such as page
+visibility and network type.
+
+A room collects telemetry only under these conditions:
+
+- The server URL is a `*.livekit.cloud` project host over `wss:` or `https:`. A room on a
+  self-hosted server or behind a custom domain collects nothing.
+- The token of the room carries the observability write grant.
+- The app did not call `disableTelemetry()`.
+
+A record carries the ids of the session, the room, the participant and the track. It also
+carries the SDK name and version and the browser name and version. Room name and participant
+identity have attribute names that start with `lk.pii.`, so that a backend can drop them as a
+group. Media, message payloads and the text of exceptions never leave the device. An exported
+SDK warning is a fixed message, and the log context stays local. The export of warnings and errors
+does not depend on `setLogLevel`: a room exports them also at `error` or `silent`. Only
+`disableTelemetry()` stops it.
+
+To opt out, call `disableTelemetry()`. After the call returns, no room collects anything, nothing
+is uploaded, and every record that was not sent yet is deleted. The SDK does not remember the
+call across page loads. Call it on every start, before you create the first room:
+
+```ts
+import { Room, disableTelemetry } from 'livekit-client';
+
+if (!userAllowsDiagnostics) {
+  disableTelemetry();
+}
+const room = new Room();
+```
+
+To find a call in your own systems, add correlation attributes and events:
+
+```ts
+room.setTelemetryAttribute('app.call_id', callId);
+room.emitTelemetryEvent('checkout.started', { plan: 'pro' });
+```
+
+An attribute applies to the later records of the room. The attributes end with the connection.
+If you connect the room again, set them again. Names and keys can have 128 bytes, a value can
+have 1024 bytes, and a room or an event can have 64 attributes. The SDK drops and counts what
+exceeds a limit. It never cuts a value.
+
+A room from `livekit-client/core` has no telemetry unless you list the extension:
+`createRoom(options, [telemetry])`.
+
 ### Generating a url/token with `TokenSource`
 
 A TokenSource is a pre-implemented way of fetching credentials. Once a `TokenSource` is constructed, call
@@ -554,6 +607,7 @@ If you need to support Safari < 14.1 or Firefox < 102, you'll also need a polyfi
 Also when targeting legacy browsers, older than the ones specified in our browserslist target, make sure to transpile the library code to your desired target and include required polyfills with babel and/or corejs.
 
 <!--BEGIN_REPO_NAV-->
+
 <br/><table>
 <thead><tr><th colspan="2">LiveKit Ecosystem</th></tr></thead>
 <tbody>

@@ -428,7 +428,7 @@ export default class IncomingDataTrackManager extends (EventEmitter as new () =>
         // Defensive: if the controller has already been errored (e.g. by a racing abort whose
         // listener removed itself before we got here), close() throws. There's nothing
         // meaningful to do other than log — the stream is already terminal.
-        log.warn(`Failed to close readable stream for track ${sid}: ${err}`);
+        log.warn(`Failed to close readable stream for track ${sid}`, { error: err });
       }
     }
   }
@@ -634,7 +634,7 @@ export default class IncomingDataTrackManager extends (EventEmitter as new () =>
     try {
       [packet] = DataTrackPacket.fromBinary(bytes);
     } catch (err) {
-      log.error(`Failed to deserialize packet: ${err}`);
+      log.error('Failed to deserialize packet', { error: err });
       return;
     }
 
