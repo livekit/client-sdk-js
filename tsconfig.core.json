@@ -1,8 +1,8 @@
 {
-  // Declarations of the core entry (dist/core/types), with `@internal` members stripped; the main
-  // entry keeps them for the packages that use them. The program is rooted at core.ts, so
-  // index.ts (with the `declare module` augmentations of the full entry) is not in it and tsc
-  // cannot write `import("../..")`.
+  // The project of the core entry's declarations (rolldown.config.mjs): `@internal` members are
+  // stripped, the main entry keeps them for the packages that use them. The program is rooted at
+  // core.ts, so index.ts (with the `declare module` augmentations of the full entry) is not in it
+  // and no inferred type can name it as `import("../..")`.
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "emitDeclarationOnly": true,

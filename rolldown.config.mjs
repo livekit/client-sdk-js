@@ -1,11 +1,13 @@
 // @ts-check
 import terser from '@rollup/plugin-terser';
 import { defineConfig } from 'rolldown';
+import { dts } from 'rolldown-plugin-dts';
 import packageJson from './package.json' with { type: 'json' };
 
-// Rolldown removes types but does not check them. The `build:types` script runs first: tsc
-// (TypeScript 7) checks the types and emits the declarations. `isolatedModules` in tsconfig.json
-// is on because Oxc, inside Rolldown, compiles one file at a time.
+// Oxc, inside Rolldown, removes types per file and checks nothing, so `isolatedModules` in
+// tsconfig.json is on. The `declarations()` configs below are the type check: rolldown-plugin-dts
+// runs TypeScript 7 on the whole tsconfig, fails the build on a type error and writes one bundled
+// declaration file per entry.
 
 const umdName = packageJson.name.replace(/(^\w|-\w)/g, (s) => s.replace(/-/, '').toUpperCase());
 
@@ -97,6 +99,35 @@ const bundle = (input, suffix, terserOptions) => ({
   ],
 });
 
+/** Bare specifiers (dependencies) stay external; the entry itself has no importer. */
+const isDependency = (/** @type {string} */ id, /** @type {string | undefined} */ importer) =>
+  importer !== undefined && !/^[./\0]/.test(id);
+
+/**
+ * One bundled declaration file for an entry, at `dist/<dir>/<entry path below src>.d.ts`.
+ * @param {string} input
+ * @param {string} dir
+ * @param {string} tsconfig its `lib` and `stripInternal` apply; `typecheck` covers all its files
+ * @param {boolean} [typecheck]
+ * @returns {import('rolldown').RolldownOptions}
+ */
+const declarations = (input, dir, tsconfig, typecheck = true) => ({
+  // `./`: the plugin resolves the entry again with an importer, and a bare path would be external
+  input: { [input.replace(/^src\/|\.ts$/g, '')]: `./${input}` },
+  external: isDependency,
+  plugins: [
+    dts({
+      generator: 'tsgo',
+      dtsOnly: true,
+      tsconfig,
+      typecheck,
+      // `typescript` resolves to TypeScript 6 here (for downlevel-dts and typescript-eslint)
+      tsgo: { moduleUrl: import.meta.resolve('@typescript/native') },
+    }),
+  ],
+  output: { dir: `dist/${dir}`, format: 'es' },
+});
+
 /**
  * The main entry is one self-contained bundle (ESM and UMD). The core entry is built per module
  * below. An app must import one entry, not both: they do not share code.
@@ -109,13 +140,12 @@ export default defineConfig([
   bundle('src/frameMetadata/worker/frameMetadata.worker.ts', '.fm.worker.'),
   {
     // The light entry: one file per module and dependencies left external, so a consumer's
-    // bundler drops unused modules whole. Its declarations come from tsconfig.core.json.
+    // bundler drops unused modules whole.
     ...common,
     input: 'src/core.ts',
-    // Bare specifiers (dependencies) stay external; the entry itself has no importer. The Oxc
-    // helpers are not a dependency of the package, so they are bundled.
+    // The Oxc helpers are not a dependency of the package, so they are bundled.
     external: (id, importer) =>
-      importer !== undefined && !/^[./\0]/.test(id) && !id.startsWith('@oxc-project/runtime'),
+      isDependency(id, importer) && !id.startsWith('@oxc-project/runtime'),
     plugins: [machinaBrowserCompat],
     output: {
       dir: 'dist/core',
@@ -126,4 +156,14 @@ export default defineConfig([
       sourcemap: true,
     },
   },
+  declarations('src/index.ts', 'src', './tsconfig.json'),
+  // the worker tsconfigs check the same files again with the `WebWorker` lib
+  declarations('src/e2ee/worker/e2ee.worker.ts', 'src', './src/e2ee/worker/tsconfig.json'),
+  declarations(
+    'src/frameMetadata/worker/frameMetadata.worker.ts',
+    'src',
+    './src/frameMetadata/worker/tsconfig.json',
+  ),
+  // `@internal` members stripped (tsconfig.core.json); the main entry checked the same files
+  declarations('src/core.ts', 'core/types/src', './tsconfig.core.json', false),
 ]);

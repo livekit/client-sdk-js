@@ -66,8 +66,7 @@
   "author": "LiveKit <hello@livekit.io>",
   "license": "Apache-2.0",
   "scripts": {
-    "build": "pnpm build:types && rolldown -c && pnpm downlevel-dts && node scripts/check-built-imports.mjs",
-    "build:types": "tsc -p tsconfig.json --emitDeclarationOnly && tsc -p tsconfig.core.json && tsc -p src/e2ee/worker/tsconfig.json --noEmit && tsc -p src/frameMetadata/worker/tsconfig.json --noEmit",
+    "build": "rolldown -c && pnpm downlevel-dts && node scripts/check-built-imports.mjs",
     "build:clean": "rm -rf ./dist && pnpm build",
     "build:watch": "rolldown -c --watch",
     "build-docs": "typedoc && mkdir -p docs/assets/github && cp .github/*.png docs/assets/github/ && find docs -name '*.html' -type f -exec sed -i.bak 's|=\"/.github/|=\"assets/github/|g' {} + && find docs -name '*.bak' -delete",
@@ -143,6 +142,7 @@
     "prettier": "^3.4.2",
     "publint": "^0.3.21",
     "rolldown": "^1.5.1",
+    "rolldown-plugin-dts": "^0.31.2",
     "size-limit": "^12.0.0",
     "tsx": "^4.21.0",
     "typedoc": "0.28.20",

@@ -1,20 +1,23 @@
-// Gate for the core entry's types. Emits the declarations the way the core build does (a
-// program rooted at core.ts, `@internal` members stripped) and type-checks them plus a consumer
-// probe, with `skipLibCheck` off. That catches two things:
+// Gate for the core entry's types. Type-checks the built core declarations (run `pnpm build`
+// first; `@internal` members are stripped, see tsconfig.core.json) plus a consumer probe, with
+// `skipLibCheck` off. That catches two things:
 // - a public signature that names a stripped `@internal` symbol (the declaration then dangles);
-// - the `declare module` augmentations of the full entry reaching a core consumer. tsc writes
-//   `import("../..")` for an inferred type when the index barrel is in its program, and that
-//   import pulls `index.d.ts` into the consumer's program, so a `[rpc]` room would type as if
-//   every extension were installed. Rooting the program at core.ts prevents it; the probe
-//   confirms it.
+// - the `declare module` augmentations of the full entry reaching a core consumer, so a `[rpc]`
+//   room would type as if every extension were installed. The `@ts-expect-error` lines of the
+//   probe fail then.
 // The temp dir sits inside the repo so bare imports (`@livekit/protocol`) resolve.
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tsc = path.join(REPO, 'node_modules', '.bin', 'tsc');
+const declarations = path.join(REPO, 'dist', 'core', 'types', 'src', 'core.d.ts');
+if (!existsSync(declarations)) {
+  console.error(`core types: ${declarations} is missing, run \`pnpm build\` first`);
+  process.exit(1);
+}
 const tmp = mkdtempSync(path.join(REPO, '.tmp-core-types-'));
 
 const run = (args) => {
@@ -26,27 +29,6 @@ const run = (args) => {
 };
 
 try {
-  writeFileSync(
-    path.join(tmp, 'tsconfig.emit.json'),
-    JSON.stringify({
-      extends: '../tsconfig.json',
-      compilerOptions: {
-        noEmit: false,
-        declaration: true,
-        emitDeclarationOnly: true,
-        stripInternal: true,
-        outDir: tmp,
-      },
-      include: ['../src/type-polyfills/*.d.ts'],
-      files: ['../src/core.ts'],
-    }),
-  );
-  const emit = run(['-p', path.join(tmp, 'tsconfig.emit.json')]);
-  if (!emit.ok) {
-    console.error(emit.out);
-    process.exit(1);
-  }
-
   writeFileSync(
     path.join(tmp, 'probe.ts'),
     `import * as core from 'livekit-client/core';
@@ -86,28 +68,25 @@ room.engine;
       compilerOptions: {
         noEmit: true,
         skipLibCheck: false,
-        rootDir: '.',
-        paths: { 'livekit-client/core': ['./src/core.d.ts'] },
+        rootDir: '..',
+        paths: { 'livekit-client/core': [declarations] },
       },
       include: [],
-      files: ['src/core.d.ts', 'probe.ts'],
+      files: [declarations, 'probe.ts'],
     }),
   );
 
-  const check = run(['-p', path.join(tmp, 'tsconfig.json'), '--listFiles']);
-  const leaked = check.out
-    .split('\n')
-    .filter((line) => /[\\/]src[\\/](index|room[\\/]Room|Room)\.d\.ts$/.test(line.trim()));
+  const check = run(['-p', path.join(tmp, 'tsconfig.json')]);
   const errors = check.out
     .split('\n')
     .filter((line) => /error TS\d+/.test(line))
     .map((line) => line.replace(`${tmp}${path.sep}`, ''));
-  if (leaked.length > 0 || errors.length > 0) {
+  if (!check.ok || errors.length > 0) {
     console.error('core types: the stripped declarations do not stand on their own:');
-    for (const line of [...leaked, ...errors]) console.error(`  ${line.trim()}`);
+    for (const line of errors.length > 0 ? errors : [check.out]) console.error(`  ${line.trim()}`);
     process.exit(1);
   }
-  console.log('core types: stripped, consistent, index.d.ts not in the consumer program');
+  console.log('core types: stripped, consistent, no augmentation of the full entry');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
