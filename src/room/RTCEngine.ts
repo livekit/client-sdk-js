@@ -67,6 +67,7 @@ import log, { LoggerNames, getLogger } from '../logger';
 import type { InternalRoomOptions } from '../options';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import TypedPromise from '../utils/TypedPromise';
+import type { Throws } from '../utils/throws';
 import { TTLMap } from '../utils/ttlmap';
 import { PROTOCOL_NEGOTIATED_DATA_CHANNELS } from '../version';
 import PCTransport, { PCEvents } from './PCTransport';
@@ -2189,10 +2190,19 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     // The full-buffer policy (drop for lossy, wait/replay for reliable) is the channel's own, as
     // is emitting the buffer-status change once the send settles.
-    if (kind === DataChannelKind.RELIABLE) {
-      await this.reliableChannel.send(msg, packet.sequence);
-    } else {
-      await this.lossyChannel.send(msg);
+    try {
+      if (kind === DataChannelKind.RELIABLE) {
+        await this.reliableChannel.send(msg, packet.sequence);
+      } else {
+        await this.lossyChannel.send(msg);
+      }
+    } catch (error) {
+      // The Throws<...> type stops here. An SDK error passes through. A browser error from
+      // `RTCDataChannel.send()` gets an SDK type, so no caller receives it by accident.
+      if (error instanceof UnexpectedConnectionState) {
+        throw error;
+      }
+      throw new PublishDataError('could not send data packet', { cause: error });
     }
   }
 
@@ -2203,15 +2213,27 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    *
    * @internal
    */
-  async sendDataTrackFrame(bytes: NonSharedUint8Array) {
+  async sendDataTrackFrame(
+    bytes: NonSharedUint8Array,
+  ): Promise<Throws<void, UnexpectedConnectionState | PublishDataError>> {
     // Make sure we do have a data connection: on lazily negotiated publisher connections this is
     // what kicks negotiation off, and it waits for the channel to open. Memoized, so the
     // steady-state cost is one await on an already-resolved promise.
     await this.ensurePublisherConnected(DataChannelKind.DATA_TRACK_LOSSY);
-    await this.dataTrackChannel.send(bytes);
+    try {
+      await this.dataTrackChannel.send(bytes);
+    } catch (error) {
+      // The caller does not catch, so the browser error of `RTCDataChannel.send()` stops here.
+      if (error instanceof UnexpectedConnectionState) {
+        throw error;
+      }
+      throw new PublishDataError('could not send data track frame', { cause: error });
+    }
   }
 
-  private async resendReliableMessagesForResume(lastMessageSeq: number) {
+  private async resendReliableMessagesForResume(
+    lastMessageSeq: number,
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException | TypeError>> {
     await this.ensurePublisherConnected(DataChannelKind.RELIABLE);
     await this.reliableChannel.replay(lastMessageSeq);
   }
@@ -2225,7 +2247,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    * Resolves once the caller may send on the `kind` channel — see
    * {@link FlowControlledDataChannel.waitForHeadroomWithLock}.
    */
-  async waitForBufferHeadroom(kind: DataChannelKind) {
+  async waitForBufferHeadroom(
+    kind: DataChannelKind,
+  ): Promise<Throws<void, UnexpectedConnectionState>> {
     const dc = this.dataChannelForKind(kind);
     if (!dc) {
       throw new UnexpectedConnectionState(`DataChannel not found, kind: ${kind}`);

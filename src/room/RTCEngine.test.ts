@@ -490,6 +490,25 @@ describe('RTCEngine', () => {
       expect(dc.send).toHaveBeenCalledTimes(1);
     });
 
+    it('wraps a browser error from send() in a PublishDataError', async () => {
+      const engine = new RTCEngine(roomOptionDefaults);
+      const dc = new FakeDataChannel();
+      const browserError = new DOMException('channel failed', 'OperationError');
+      dc.send.mockImplementation(() => {
+        throw browserError;
+      });
+      Object.assign(engine as unknown as Record<string, unknown>, {
+        _isClosed: false,
+        ensurePublisherConnected: vi.fn().mockResolvedValue(undefined),
+      });
+      attachFakeChannel(engine, 'dataTrackChannel', dc);
+
+      const error = await engine.sendDataTrackFrame(new Uint8Array([1])).catch((e) => e);
+
+      expect(error).toBeInstanceOf(PublishDataError);
+      expect(error.cause).toBe(browserError);
+    });
+
     it('keeps each channel’s byterate stat isolated from the other’s traffic', async () => {
       const engine = new RTCEngine(roomOptionDefaults);
       const dc = new FakeDataChannel();

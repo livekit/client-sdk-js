@@ -1,5 +1,6 @@
 import type { NonSharedUint8Array } from '../../type-polyfills/non-shared-typed-arrays';
 import { DataPacketBuffer } from '../../utils/dataPacketBuffer';
+import type { Throws } from '../../utils/throws';
 import { UnexpectedConnectionState } from '../errors';
 import {
   FlowControlledDataChannel,
@@ -51,7 +52,10 @@ export class ReliableDataChannel extends FlowControlledDataChannel {
    * Sends prepared bytes with reliable semantics. Resolves once the packet has either been handed
    * to the channel or queued for the resume replay; throws only when the engine is closed.
    */
-  async send(msg: NonSharedUint8Array, sequence: number) {
+  async send(
+    msg: NonSharedUint8Array,
+    sequence: number,
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException | TypeError>> {
     if (this.isDeferringSends()) {
       // A reconnect is already underway — queue for the resume replay instead of parking on a
       // channel that is being torn down. The send resolves; delivery is deferred to the replay.
@@ -98,7 +102,9 @@ export class ReliableDataChannel extends FlowControlledDataChannel {
    * sequence was already assigned before it queued on the lock) hit the wire mid-replay, and
    * receivers would then discard the remaining lower-sequence resent messages as duplicates.
    */
-  async replay(lastMessageSeq: number) {
+  async replay(
+    lastMessageSeq: number,
+  ): Promise<Throws<void, UnexpectedConnectionState | DOMException | TypeError>> {
     if (!this.getChannel()) {
       return;
     }
