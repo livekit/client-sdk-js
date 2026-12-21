@@ -16,6 +16,23 @@ function audioCapture() {
   }) as unknown as MediaStreamTrack;
 }
 
+describe('setDeviceId', () => {
+  it('restarts when asked for the default microphone it already uses', async () => {
+    const track = new LocalAudioTrack(
+      Object.assign(audioCapture(), { getSettings: () => ({ deviceId: 'default' }) }),
+      undefined,
+      false,
+      {} as AudioContext,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const restartTrack = vi.spyOn(track, 'restartTrack').mockResolvedValue();
+
+    await track.setDeviceId({ exact: 'default' });
+
+    expect(restartTrack).toHaveBeenCalledOnce();
+  });
+});
+
 describe('setProcessor', () => {
   it('rejects with a TrackInvalidError and destroys the processor when the track is stopped during init', async () => {
     const track = new LocalAudioTrack(audioCapture(), undefined, true, {} as AudioContext);

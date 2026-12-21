@@ -355,6 +355,96 @@ describe('restartTrack', () => {
   });
 });
 
+describe('setDeviceId', () => {
+  afterEach(() => {
+    // @ts-expect-error removes the own property again, which uncovers happy-dom's
+    delete navigator.mediaDevices;
+  });
+
+  it('keeps the capture when asked for the camera it already uses', async () => {
+    const track = new LocalVideoTrack(videoCapture({ deviceId: 'camera-1' }));
+    // the constructor adopts the capture under the track lock, which defers the check
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const restartTrack = vi.spyOn(track, 'restartTrack').mockResolvedValue();
+
+    // Room.switchActiveDevice passes a new { exact } object on every call
+    await expect(track.setDeviceId({ exact: 'camera-1' })).resolves.toBe(true);
+
+    expect(restartTrack).not.toHaveBeenCalled();
+  });
+
+  it('restarts when a replacement in flight moves the capture off the requested camera', async () => {
+    const track = new LocalVideoTrack(
+      Object.assign(videoCapture({ deviceId: 'camera-1' }), { stop: vi.fn() }),
+    );
+    const replacement = videoCapture({ deviceId: 'camera-2' });
+    let senderReplaced!: () => void;
+    // holds only the replacement, not the capture the constructor hands to the sender
+    track.sender = {
+      replaceTrack: async (capture: MediaStreamTrack) => {
+        if (capture === replacement) {
+          await new Promise<void>((resolve) => (senderReplaced = resolve));
+        }
+      },
+    } as unknown as RTCRtpSender;
+    const restartTrack = vi.spyOn(track, 'restartTrack').mockResolvedValue();
+
+    const replace = track.replaceTrack(replacement, false);
+    await vi.waitFor(() => expect(senderReplaced).toBeDefined());
+    const switched = track.setDeviceId({ exact: 'camera-1' });
+    senderReplaced();
+    await replace;
+    await switched;
+
+    expect(restartTrack).toHaveBeenCalledOnce();
+  });
+
+  it('stops the new capture when the track is stopped right after a switch', async () => {
+    const replacement = Object.assign(videoCapture({ deviceId: 'camera-2' }), {
+      applyConstraints: vi.fn(),
+      stop: vi.fn(),
+    });
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [replacement] }));
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    const track = new LocalVideoTrack(
+      Object.assign(videoCapture({ deviceId: 'camera-1' }), { stop: vi.fn() }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const switched = track.setDeviceId({ exact: 'camera-2' });
+    track.stop();
+    await switched;
+
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(replacement.stop).toHaveBeenCalled();
+  });
+
+  it('asks for the camera it was last given when the capture restarts later', async () => {
+    const getUserMedia = vi.fn(async () => ({
+      getTracks: () => [Object.assign(videoCapture({}), { applyConstraints: vi.fn() })],
+    }));
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    const capture = Object.assign(videoCapture({ deviceId: 'camera-1' }), { stop: vi.fn() });
+    const track = new LocalVideoTrack(capture, { deviceId: 'camera-0' }, false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await track.setDeviceId({ exact: 'camera-1' });
+    await track.restartTrack();
+
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(getUserMedia).toHaveBeenCalledWith({
+      audio: false,
+      video: { deviceId: { exact: 'camera-1' }, facingMode: undefined },
+    });
+  });
+});
+
 describe('setProcessor', () => {
   it('rejects with a TrackInvalidError and destroys the processor when the track is stopped during init', async () => {
     const track = new LocalVideoTrack(Object.assign(videoCapture({}), { stop: vi.fn() }));
