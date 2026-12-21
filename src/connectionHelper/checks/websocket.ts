@@ -1,7 +1,9 @@
 import { JoinResponse, ServerInfo_Edition } from '@livekit/protocol';
 import { SignalClient } from '../../api/SignalClient';
 import { RegionUrlProvider } from '../../room/RegionUrlProvider';
+import type { ConnectionError } from '../../room/errors';
 import { isCloud } from '../../room/utils';
+import type { Throws } from '../../utils/throws';
 import { Checker } from './Checker';
 
 export class WebSocketCheck extends Checker {
@@ -9,7 +11,7 @@ export class WebSocketCheck extends Checker {
     return 'Connecting to signal connection via WebSocket';
   }
 
-  protected async perform(): Promise<void> {
+  protected async perform(): Promise<Throws<void, ConnectionError>> {
     if (this.url.startsWith('ws:') || this.url.startsWith('http:')) {
       this.appendWarning('Server is insecure, clients may block connections to it');
     }

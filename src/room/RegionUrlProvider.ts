@@ -1,6 +1,7 @@
 import { Mutex } from '@livekit/mutex';
 import type { RegionInfo, RegionSettings } from '@livekit/protocol';
 import { LoggerNames, getLogger } from '../logger';
+import type { Throws } from '../utils/throws';
 import { ConnectionError, ConnectionErrorReason } from './errors';
 import { extractMaxAgeFromRequestHeaders, isCloud } from './utils';
 
@@ -33,7 +34,7 @@ export class RegionUrlProvider {
     serverUrl: URL,
     token: string,
     signal?: AbortSignal,
-  ): Promise<CachedRegionSettings> {
+  ): Promise<Throws<CachedRegionSettings, ConnectionError>> {
     const unlock = await RegionUrlProvider.fetchLock.lock();
     try {
       const regionSettingsResponse = await fetch(`${getCloudConfigUrl(serverUrl)}/regions`, {
@@ -60,8 +61,9 @@ export class RegionUrlProvider {
       }
     } catch (e: unknown) {
       if (e instanceof ConnectionError) {
-        // rethrow connection errors
-        throw e;
+        // rethrow connection errors. `instanceof` narrows to `ConnectionError<any>`, which the
+        // throws check does not match against the declared type.
+        throw e as ConnectionError;
       } else if (signal?.aborted) {
         throw ConnectionError.cancelled(`Region fetching was aborted`);
       } else {
@@ -229,12 +231,17 @@ export class RegionUrlProvider {
   }
 
   /** @internal */
-  async fetchRegionSettings(abortSignal?: AbortSignal): Promise<CachedRegionSettings> {
+  async fetchRegionSettings(
+    abortSignal?: AbortSignal,
+  ): Promise<Throws<CachedRegionSettings, ConnectionError>> {
     return RegionUrlProvider.fetchRegionSettings(this.serverUrl, this.token, abortSignal);
   }
 
-  async getNextBestRegionUrl(abortSignal?: AbortSignal) {
+  async getNextBestRegionUrl(
+    abortSignal?: AbortSignal,
+  ): Promise<Throws<string | null, ConnectionError>> {
     if (!this.isCloud()) {
+      // @throws-transformer ignore - this should be treated as a "panic" and not be caught
       throw Error('region availability is only supported for LiveKit Cloud domains');
     }
 

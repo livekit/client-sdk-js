@@ -1,4 +1,6 @@
 import { RegionUrlProvider } from '../../room/RegionUrlProvider';
+import type { ConnectionError } from '../../room/errors';
+import type { Throws } from '../../utils/throws';
 import { type CheckInfo, Checker } from './Checker';
 
 export interface RegionStats {
@@ -17,7 +19,7 @@ export class CloudRegionCheck extends Checker {
     return 'Cloud regions';
   }
 
-  async perform(): Promise<void> {
+  async perform(): Promise<Throws<void, ConnectionError>> {
     const regionProvider = new RegionUrlProvider(this.url, this.token);
     if (!regionProvider.isCloud()) {
       this.skip();
