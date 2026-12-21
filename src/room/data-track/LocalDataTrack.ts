@@ -3,6 +3,7 @@ import { Future } from '../utils';
 import { type DataTrackFrame, DataTrackFrameInternal } from './frame';
 import type { DataTrackHandle } from './handle';
 import type OutgoingDataTrackManager from './outgoing/OutgoingDataTrackManager';
+import type { Descriptor } from './outgoing/OutgoingDataTrackManager';
 import { DataTrackPushFrameError } from './outgoing/errors';
 import type { DataTrackOptions, EventPacketsFlushedChange } from './outgoing/types';
 import {
@@ -24,6 +25,10 @@ export default class LocalDataTrack implements ILocalTrack, IDataTrack {
 
   /** Represents the currently active {@link DataTrackHandle} for the publication. */
   protected handle: DataTrackHandle | null = null;
+
+  /** The descriptor this track was published with. Handles are reused once the SFU confirms an
+   * unpublish, so a lookup by handle alone could resolve to a newer publication. */
+  private publishedDescriptor: Descriptor | null = null;
 
   protected manager: OutgoingDataTrackManager;
 
@@ -71,6 +76,7 @@ export default class LocalDataTrack implements ILocalTrack, IDataTrack {
   ) {
     const track = new LocalDataTrack(options, manager);
     track.handle = handle;
+    track.publishedDescriptor = manager.getDescriptor(handle);
     return track;
   }
 
@@ -86,7 +92,11 @@ export default class LocalDataTrack implements ILocalTrack, IDataTrack {
 
   /** The raw descriptor from the manager containing the internal state for this local track. */
   protected get descriptor() {
-    return this.handle ? this.manager.getDescriptor(this.handle) : null;
+    if (!this.handle) {
+      return null;
+    }
+    const descriptor = this.manager.getDescriptor(this.handle);
+    return descriptor === this.publishedDescriptor ? descriptor : null;
   }
 
   /**
@@ -96,6 +106,7 @@ export default class LocalDataTrack implements ILocalTrack, IDataTrack {
   async publish(signal?: AbortSignal) {
     try {
       this.handle = await this.manager.publishRequest(this.options, signal);
+      this.publishedDescriptor = this.manager.getDescriptor(this.handle);
     } catch (err) {
       // NOTE: Rethrow errors to break Throws<...> type boundary
       throw err;
@@ -118,6 +129,10 @@ export default class LocalDataTrack implements ILocalTrack, IDataTrack {
   tryPush(frame: DataTrackFrame) {
     if (!this.handle) {
       throw DataTrackPushFrameError.trackUnpublished();
+    }
+    if (!this.descriptor) {
+      // The handle was released, and can belong to a newer publication.
+      return Promise.reject(DataTrackPushFrameError.trackUnpublished());
     }
 
     const internalFrame = DataTrackFrameInternal.from(frame);
@@ -168,7 +183,7 @@ export default class LocalDataTrack implements ILocalTrack, IDataTrack {
    * will fail.
    * */
   async unpublish() {
-    if (!this.handle) {
+    if (!this.handle || !this.descriptor) {
       log.warn(
         `Data track "${this.options.name}" is not published, so unpublishing has no effect.`,
       );
