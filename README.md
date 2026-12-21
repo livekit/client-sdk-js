@@ -553,6 +553,12 @@ If you need to support Safari < 14.1 or Firefox < 102, you'll also need a polyfi
 
 Also when targeting legacy browsers, older than the ones specified in our browserslist target, make sure to transpile the library code to your desired target and include required polyfills with babel and/or corejs.
 
+## Node.js Support
+
+The library runs in the browser. You can install and import it on the latest release of each Node.js line in Active LTS or Maintenance status of the [Node.js release schedule](https://github.com/nodejs/Release#release-schedule). This covers server-side rendering and unit tests. Our CI installs the built package, imports it and creates a `Room` on each of these lines.
+
+We do not test older Node.js versions. When a line reaches its end of life, a minor release can drop it. The changelog of that release names the line. We do not treat this as a breaking change.
+
 <!--BEGIN_REPO_NAV-->
 <br/><table>
 <thead><tr><th colspan="2">LiveKit Ecosystem</th></tr></thead>

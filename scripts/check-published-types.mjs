@@ -39,7 +39,15 @@ try {
     JSON.stringify({ name: 'consumer', private: true, type: 'module' }),
   );
   // npm, not pnpm: a flat node_modules with only what the package.json declares (and its peers).
-  must(run('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', `./${tarball}`], tmp));
+  // --engine-strict: the install fails if a dependency's `engines` field excludes this Node
+  // version. CI runs this on every Node line that is not EOL (the `node-import` job).
+  must(
+    run(
+      'npm',
+      ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--engine-strict', `./${tarball}`],
+      tmp,
+    ),
+  );
 
   writeFileSync(
     path.join(tmp, 'probe.ts'),
