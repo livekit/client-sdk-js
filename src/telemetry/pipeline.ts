@@ -537,7 +537,9 @@ export class Pipeline {
    * one that was stopped. Only the end of a block asks, so a block that stays never spins.
    */
   private resume() {
-    if (this.stalled && !offline() && !this.holds.size && !softHold(this.device)) this.wake(0);
+    if (this.holds.size || softHold(this.device)) return;
+    this.holdSince = 0; // the last soft hold ended: the next one gets its own 60 s
+    if (this.stalled && !offline()) this.wake(0);
   }
 
   /** Soft holds last at most 60 s on their own clock; then one batch goes out and the hold starts over. */

@@ -513,6 +513,71 @@ describe('pipeline', () => {
   });
 
   /**
+   * A 503 pauses the project for 5 s and `first` starts a soft hold before the pause ends: the pass
+   * at the pause end meets it and starts the hold's clock. 60 s later `swap` runs just before the
+   * pass that it asks for, and one more pass follows.
+   */
+  async function heldAfter(
+    first: (scope: TelemetryScope) => void,
+    swap: (scope: TelemetryScope) => void,
+  ) {
+    const calls = mockFetch([{ status: 503, headers: { 'Retry-After': '5' } }]);
+    const scope = connectedScope(pipeline);
+    scope.emit('custom.a');
+    await flushed(pipeline);
+    expect(calls).toHaveLength(1);
+    first(scope);
+    await vi.advanceTimersByTimeAsync(5_002); // the pause end's pass meets the hold
+    expect(calls).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 60_001);
+    swap(scope);
+    vi.advanceTimersByTime(1); // the pass that `swap` asked for, if any
+    await settled(pipeline);
+    await pipeline.flush();
+    return { sent: calls.length - 1, capped: pipeline.stats()['holds.capped'] ?? 0 };
+  }
+
+  test('back-to-back reconnects each get a fresh hold before retrying', async () => {
+    const result = await heldAfter(
+      (scope) => scope.reconnectAttempt('quick'),
+      (scope) => {
+        scope.reconnectEnded('ok');
+        scope.reconnectAttempt('quick');
+      },
+    );
+    expect(result).toEqual({ sent: 0, capped: 0 });
+  });
+
+  test.each([
+    ['a connect', () => pipeline.hold(pipeline, true), () => pipeline.hold(pipeline, false)],
+    [
+      'Low Data Mode',
+      () => pipeline.deviceState({ networkConstrained: true }),
+      () => pipeline.deviceState({ networkConstrained: false }),
+    ],
+  ])('a soft hold after the end of %s starts its own 60 s', async (_, start, end) => {
+    const next = {};
+    const result = await heldAfter(start, () => {
+      end(); // the last hold ends and asks for a pass
+      pipeline.hold(next, true); // a new hold starts before that pass runs
+    });
+    expect(result).toEqual({ sent: 0, capped: 0 });
+    pipeline.hold(next, false);
+  });
+
+  test('overlapping soft holds share one 60 s', async () => {
+    const result = await heldAfter(
+      () => pipeline.hold(pipeline, true),
+      () => {
+        pipeline.deviceState({ networkConstrained: true }); // Low Data Mode starts while the connect holds
+        pipeline.hold(pipeline, false); // the connect ends, Low Data Mode still holds
+      },
+    );
+    expect(result.sent).toBeGreaterThan(0); // the cap counts from the connect's start
+    expect(result.capped).toBe(1);
+  });
+
+  /**
    * A Room whose token has 30 s left gets a 503 for 5 s. `block` stops uploads before the pause
    * ends and returns its release, called only after the pause end's pass met the block. The batch
    * then goes out under that token at once, with no flush asked for.
