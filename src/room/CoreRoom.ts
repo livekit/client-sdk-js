@@ -2603,6 +2603,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         },
       );
     }
+    participant.publicationInitializer = (publication) => this.applyFecDefaults(publication);
     if (this.options.webAudioMix) {
       participant
         .setAudioContext(this.audioContext)
@@ -2642,7 +2643,6 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     // and remote participant joined the room
     participant
       .on(ParticipantEvent.TrackPublished, (trackPublication: RemoteTrackPublication) => {
-        this.applyFecDefaults(trackPublication);
         this.emitWhenConnected(RoomEvent.TrackPublished, trackPublication, participant);
       })
       .on(

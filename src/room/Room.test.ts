@@ -23,8 +23,6 @@ import {
   Transcription,
   TranscriptionSegment as TranscriptionSegmentModel,
 } from '@livekit/protocol';
-import v8 from 'node:v8';
-import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignalConnectionState, type SignalOptions } from '../api/SignalClient';
 import MockMediaStream from '../test/MockMediaStream';
@@ -383,8 +381,11 @@ describe('Room lifecycle', () => {
     });
     // A Room is retained if either the devicechange listener or the registry's held value closes
     // over the constructor's context, so check reachability with a real GC.
+    // loaded at runtime: a static `node:` import cannot be resolved in the happy-dom environment
+    const v8 = process.getBuiltinModule('node:v8');
+    const vm = process.getBuiltinModule('node:vm');
     v8.setFlagsFromString('--expose-gc');
-    const gc = runInNewContext('gc') as () => void;
+    const gc = vm.runInNewContext('gc') as () => void;
 
     const roomRef = new WeakRef(new Room());
 
@@ -728,6 +729,41 @@ describe('FlexFEC room switch', () => {
 
     expect(pub.getRequestedFecProtection()).toBeUndefined();
     expect(pub.fecProtection).toEqual({ mode: 'disabled' });
+  });
+
+  it('ignores protection set by a participant listener registered on ParticipantConnected when disabled', () => {
+    const room = connectedRoom({ flexFec: false });
+    room.on(RoomEvent.ParticipantConnected, (participant) => {
+      participant.on(ParticipantEvent.TrackPublished, (pub) => {
+        if (pub.kind === Track.Kind.Video) {
+          pub.setFecProtection({ mode: 'fixed', level: 'high' });
+        }
+      });
+    });
+
+    publish(room);
+
+    const pub = publication(room, videoSid)!;
+    expect(pub.getRequestedFecProtection()).toBeUndefined();
+    expect(pub.fecProtection).toEqual({ mode: 'disabled' });
+  });
+
+  it('applies the default before a participant listener registered on ParticipantConnected runs', () => {
+    const room = connectedRoom();
+    const seen: unknown[] = [];
+    room.on(RoomEvent.ParticipantConnected, (participant) => {
+      participant.on(ParticipantEvent.TrackPublished, (pub) => {
+        if (pub.kind === Track.Kind.Video) {
+          seen.push(pub.fecProtection);
+          pub.setFecProtection({ mode: 'fixed', level: 'high' });
+        }
+      });
+    });
+
+    publish(room);
+
+    expect(seen).toEqual([{ mode: 'adaptive' }]);
+    expect(publication(room, videoSid)?.fecProtection).toEqual({ mode: 'fixed', level: 'high' });
   });
 
   it('restores requested protection after a full reconnect', () => {
