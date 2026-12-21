@@ -486,7 +486,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
       this.subscriberPrimary = joinResponse.subscriberPrimary;
       if (sendOfferWithJoin) {
-        this.pcManager?.updateConfiguration(this.makeRTCConfiguration(joinResponse));
+        this.updatePCConfiguration(this.makeRTCConfiguration(joinResponse));
         if (this.dataChannels.publisherChannelsNegotiated && !this.useNegotiatedDataChannels()) {
           // The SCTP section is already in the offer, so in-band channels can be opened on it
           // without renegotiation.
@@ -1192,6 +1192,22 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.client.removeAllListeners(SignalClientEvent.DataTrackSubscriberHandles);
     this.client.removeAllListeners(SignalClientEvent.Close);
     this.client.removeAllListeners(SignalClientEvent.Leave);
+  }
+
+  /** The browser can reject a configuration change; another region would not fix that. */
+  private updatePCConfiguration(config: RTCConfiguration) {
+    try {
+      this.pcManager?.updateConfiguration(config);
+    } catch (error) {
+      if (error instanceof UnexpectedConnectionState) {
+        throw error;
+      }
+      const detail = error instanceof Error ? `: ${error.message}` : '';
+      throw ConnectionError.localConfiguration(
+        `could not apply the RTC configuration${detail}`,
+        error,
+      );
+    }
   }
 
   private makeRTCConfiguration(
@@ -1985,7 +2001,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     if (res) {
       const rtcConfig = this.makeRTCConfiguration(res);
-      this.pcManager.updateConfiguration(rtcConfig);
+      this.updatePCConfiguration(rtcConfig);
       if (this.latestJoinResponse) {
         this.latestJoinResponse.serverInfo = res.serverInfo;
       }

@@ -26,6 +26,14 @@ describe('canFailOverToAnotherRegion', () => {
     expect(canFailOverToAnotherRegion(ConnectionError.cancelled('aborted'))).toBe(false);
   });
 
+  it('does not allow failover when the browser rejected the peer connection configuration', () => {
+    const error = ConnectionError.localConfiguration(
+      'could not apply the RTC configuration',
+      new DOMException('unsupported change', 'InvalidModificationError'),
+    );
+    expect(canFailOverToAnotherRegion(error)).toBe(false);
+  });
+
   it.each([
     ['server unreachable', ConnectionError.serverUnreachable('unreachable')],
     ['timeout', ConnectionError.timeout('timed out')],

@@ -1250,6 +1250,53 @@ describe('server leave during connect()', () => {
   });
 });
 
+describe('peer connection configuration rejected during connect()', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    BackOffStrategy.getInstance().resetAll();
+  });
+
+  it('fails without trying another region and keeps the browser error as the cause', async () => {
+    // connect() bails out unless the runtime looks like it supports WebRTC
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTrack() {}
+      },
+    );
+    vi.spyOn(RegionUrlProvider.prototype, 'fetchRegionSettings').mockReturnValue(
+      new Promise(() => {}),
+    );
+    const getNextBestRegionUrl = vi
+      .spyOn(RegionUrlProvider.prototype, 'getNextBestRegionUrl')
+      .mockResolvedValueOnce('wss://test-project-other-region.livekit.cloud')
+      .mockResolvedValue(null);
+    const rejection = new DOMException('unsupported change', 'InvalidModificationError');
+    const join = vi
+      .spyOn(RTCEngine.prototype, 'join')
+      .mockRejectedValue(
+        ConnectionError.localConfiguration('could not apply the RTC configuration', rejection),
+      );
+    const room = new Room();
+    const disconnected = vi.fn();
+    room.on(RoomEvent.Disconnected, disconnected);
+
+    const error = await room
+      .connect('wss://test-project.livekit.cloud', 'token')
+      .catch((e: unknown) => e);
+
+    expect(error).toMatchObject({
+      reason: ConnectionErrorReason.LocalConfiguration,
+      reasonName: 'LocalConfiguration',
+      cause: rejection,
+    });
+    expect(join).toHaveBeenCalledTimes(1);
+    expect(getNextBestRegionUrl).not.toHaveBeenCalled();
+    expect(disconnected).toHaveBeenCalledWith(DisconnectReason.JOIN_FAILURE);
+  });
+});
+
 describe('events during a full reconnect (#2183)', () => {
   afterEach(() => {
     vi.restoreAllMocks();
