@@ -45,12 +45,32 @@ export type RoomConfigurationObject = NonNullable<
   ConstructorParameters<typeof RoomConfiguration>[0]
 >;
 
+/** Marks an instance of {@link TokenSourceFixed}. Registered with `Symbol.for`, so it is the same
+ * value in every copy of this package loaded at runtime. */
+export const TokenSourceFixedSymbol = Symbol.for('lk.token-source.fixed');
+
+/** Marks an instance of {@link TokenSourceConfigurable}. Registered with `Symbol.for`, so it is the
+ * same value in every copy of this package loaded at runtime. */
+export const TokenSourceConfigurableSymbol = Symbol.for('lk.token-source.configurable');
+
+function hasSymbol(value: unknown, symbol: symbol) {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    'symbol' in value &&
+    (value as { symbol: unknown }).symbol === symbol
+  );
+}
+
 /** A Fixed TokenSource is a token source that takes no parameters and returns a completely
  * independently derived value on each fetch() call.
  *
  * The most common downstream implementer is {@link TokenSourceLiteral}.
  */
 export abstract class TokenSourceFixed {
+  /** Brands instances so {@link isTokenSourceFixed} can recognize them across package copies. */
+  readonly symbol = TokenSourceFixedSymbol;
+
   abstract fetch(): Promise<TokenSourceResponseObject>;
 }
 
@@ -81,6 +101,9 @@ export type TokenSourceFetchOptions = {
  * and {@link TokenSourceCustom}.
  */
 export abstract class TokenSourceConfigurable {
+  /** Brands instances so {@link isTokenSourceConfigurable} can recognize them across package copies. */
+  readonly symbol = TokenSourceConfigurableSymbol;
+
   abstract fetch(options: TokenSourceFetchOptions): Promise<TokenSourceResponseObject>;
   abstract fetch(
     options: TokenSourceFetchOptions,
@@ -90,3 +113,25 @@ export abstract class TokenSourceConfigurable {
 
 /** A TokenSource is a mechanism for fetching credentials required to connect to a LiveKit Room. */
 export type TokenSourceBase = TokenSourceFixed | TokenSourceConfigurable;
+
+/** Reports whether `value` is a {@link TokenSourceFixed}.
+ *
+ * Prefer this to `instanceof TokenSourceFixed`: it also recognizes token sources created by a
+ * different copy of `livekit-client` (for example, when a library depends on its own version), which
+ * `instanceof` does not, since each copy has its own class. */
+export function isTokenSourceFixed(value: unknown): value is TokenSourceFixed {
+  // instanceof covers token sources built on base classes from before the symbol was added
+  return hasSymbol(value, TokenSourceFixedSymbol) || value instanceof TokenSourceFixed;
+}
+
+/** Reports whether `value` is a {@link TokenSourceConfigurable}.
+ *
+ * Prefer this to `instanceof TokenSourceConfigurable`: it also recognizes token sources created by a
+ * different copy of `livekit-client` (for example, when a library depends on its own version), which
+ * `instanceof` does not, since each copy has its own class. */
+export function isTokenSourceConfigurable(value: unknown): value is TokenSourceConfigurable {
+  // instanceof covers token sources built on base classes from before the symbol was added
+  return (
+    hasSymbol(value, TokenSourceConfigurableSymbol) || value instanceof TokenSourceConfigurable
+  );
+}

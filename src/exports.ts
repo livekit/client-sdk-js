@@ -89,7 +89,22 @@ export * from './room/track/Track';
 export * from './room/track/create';
 export { createLocalScreenTracks, createLocalVideoTrack } from './room/video/create';
 export * from './room/token-source/TokenSource';
-export * from './room/token-source/types';
+export {
+  TokenSourceConfigurable,
+  TokenSourceFixed,
+  isTokenSourceConfigurable,
+  isTokenSourceFixed,
+} from './room/token-source/types';
+export type {
+  RoomConfigurationObject,
+  TokenPayload,
+  TokenSourceBase,
+  TokenSourceFetchOptions,
+  TokenSourceRequestObject,
+  TokenSourceRequestPayload,
+  TokenSourceResponseObject,
+  TokenSourceResponsePayload,
+} from './room/token-source/types';
 export { facingModeFromDeviceLabel, facingModeFromLocalTrack } from './room/track/facingMode';
 export * from './room/track/options';
 export * from './room/track/processor/types';
