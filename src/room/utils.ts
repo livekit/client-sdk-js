@@ -328,7 +328,7 @@ export function supportsAudioOutputSelection(): boolean {
 /**
  * machina, the signalling state machine, calls `WeakRef` and `Object.hasOwn`. A build that bundles
  * machina rewrites those calls and sets this to `false` (`machina-browser-compat` in
- * rollup.config.js). The core entry leaves machina external, so there the browser must have both.
+ * rolldown.config.mjs). The core entry leaves machina external, so there the browser must have both.
  */
 const machinaNeedsNativeApis = true;
 
