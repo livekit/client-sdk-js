@@ -173,6 +173,63 @@ export function negotiateDependencyDescriptor(transceiver: RTCRtpTransceiver): b
   }
 }
 
+const flexFecMimeType = 'video/flexfec-03';
+
+/**
+ * Leaves `flexfec-03` out of what a video receiver negotiates, for rooms with FlexFEC disabled.
+ *
+ * Returns false when the browser cannot set codec preferences, in which case whatever it offers
+ * or answers by default is negotiated. Preferences are left alone when the browser does not
+ * receive FlexFEC in the first place.
+ * @internal
+ */
+export function excludeFlexFecFromReceiver(transceiver: RTCRtpTransceiver): boolean {
+  if (typeof RTCRtpReceiver === 'undefined') {
+    return false;
+  }
+  return excludeFlexFec(transceiver, RTCRtpReceiver);
+}
+
+/**
+ * Leaves `flexfec-03` out of what a video sender offers, for rooms with FlexFEC disabled.
+ *
+ * Browsers do not send FlexFEC, so this only changes anything on platforms that do, such as
+ * React Native. Returns false when codec preferences cannot be set.
+ * @internal
+ */
+export function excludeFlexFecFromSender(transceiver: RTCRtpTransceiver): boolean {
+  if (typeof RTCRtpSender === 'undefined') {
+    return false;
+  }
+  return excludeFlexFec(transceiver, RTCRtpSender);
+}
+
+function excludeFlexFec(
+  transceiver: RTCRtpTransceiver,
+  capabilities: { getCapabilities?: (kind: string) => RTCRtpCapabilities | null },
+): boolean {
+  if (
+    typeof transceiver.setCodecPreferences !== 'function' ||
+    typeof capabilities.getCapabilities !== 'function'
+  ) {
+    return false;
+  }
+  const codecs = capabilities.getCapabilities('video')?.codecs;
+  if (!codecs) {
+    return false;
+  }
+  const withoutFlexFec = codecs.filter((c) => c.mimeType.toLowerCase() !== flexFecMimeType);
+  if (withoutFlexFec.length === codecs.length) {
+    return true;
+  }
+  try {
+    transceiver.setCodecPreferences(withoutFlexFec);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 /**
  * VP9 and AV1 are published as SVC (a single RTP stream carrying every spatial layer)
  * by default. They can instead be published as real, rid based simulcast — one

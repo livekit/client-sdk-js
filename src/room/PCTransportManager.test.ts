@@ -376,3 +376,60 @@ describe('PCTransportManager.ensurePCTransportConnection', () => {
     await cancelled;
   });
 });
+
+describe('PCTransportManager.createSubscriberAnswerFromOffer', () => {
+  const vp8 = { mimeType: 'video/VP8', clockRate: 90000 };
+  const flexFecCodec = { mimeType: 'video/flexfec-03', clockRate: 90000 };
+
+  beforeEach(() => {
+    vi.stubGlobal('RTCPeerConnection', StubPC);
+    vi.stubGlobal('RTCRtpReceiver', {
+      getCapabilities: () => ({ codecs: [vp8, flexFecCodec], headerExtensions: [] }),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** A subscriber with a video and an audio receiver, recording the order of calls. */
+  function answer(flexFec?: boolean) {
+    const manager = new PCTransportManager('subscriber-primary', {}, { flexFec });
+    const calls: string[] = [];
+    const transceiver = (kind: string) => ({
+      direction: 'recvonly',
+      receiver: { track: { kind } },
+      setCodecPreferences: (codecs: RTCRtpCodec[]) =>
+        calls.push(`${kind}:${codecs.map((c) => c.mimeType).join(',')}`),
+    });
+    (manager as unknown as { subscriber: unknown }).subscriber = {
+      getSignallingState: () => 'stable',
+      setRemoteDescription: async () => {
+        calls.push('setRemoteDescription');
+        return true;
+      },
+      getTransceivers: () => [transceiver('video'), transceiver('audio')],
+      createAndSetAnswer: async () => {
+        calls.push('createAndSetAnswer');
+        return { type: 'answer', sdp: '' };
+      },
+    };
+    return { manager, calls };
+  }
+
+  it('keeps the browser defaults with FlexFEC enabled', async () => {
+    const { manager, calls } = answer();
+
+    await manager.createSubscriberAnswerFromOffer({ type: 'offer', sdp: '' }, 1);
+
+    expect(calls).toEqual(['setRemoteDescription', 'createAndSetAnswer']);
+  });
+
+  it('leaves flexfec out of the video receivers before answering with FlexFEC disabled', async () => {
+    const { manager, calls } = answer(false);
+
+    await manager.createSubscriberAnswerFromOffer({ type: 'offer', sdp: '' }, 1);
+
+    expect(calls).toEqual(['setRemoteDescription', 'video:video/VP8', 'createAndSetAnswer']);
+  });
+});

@@ -8,7 +8,7 @@ import { roomConnectOptionDefaults } from './defaults';
 import { ConnectionError, NegotiationError } from './errors';
 import CriticalTimers from './timers';
 import type { LoggerOptions } from './types';
-import { sleep } from './utils';
+import { excludeFlexFecFromReceiver, sleep } from './utils';
 
 export enum PCTransportState {
   NEW,
@@ -30,6 +30,8 @@ export type IceSessions = {
 export type PCTransportManagerOptions = {
   rtcConfig?: RTCConfiguration;
   peerConnectionTimeout?: number;
+  /** Whether received video may negotiate `flexfec-03`, true by default. */
+  flexFec?: boolean;
 };
 
 export class PCTransportManager {
@@ -83,6 +85,8 @@ export class PCTransportManager {
 
   private _mode: PCMode;
 
+  private flexFec: boolean;
+
   get mode(): PCMode {
     return this._mode;
   }
@@ -93,9 +97,11 @@ export class PCTransportManager {
     {
       rtcConfig,
       peerConnectionTimeout = roomConnectOptionDefaults.peerConnectionTimeout,
+      flexFec = true,
     }: PCTransportManagerOptions = {},
   ) {
     this.loggerOptions = loggerOptions;
+    this.flexFec = flexFec;
     this.peerConnectionTimeout = peerConnectionTimeout;
     this.log = getLogger(loggerOptions.loggerName ?? LoggerNames.PCManager, () => this.logContext);
     this.iceLog = getLogger(LoggerNames.ICE, () => this.logContext);
@@ -247,12 +253,31 @@ export class PCTransportManager {
       if (!success) {
         return undefined;
       }
+      if (!this.flexFec) {
+        this.excludeFlexFecFromSubscriber();
+      }
 
       // answer the offer
       const answer = await this.subscriber?.createAndSetAnswer();
       return answer;
     } finally {
       unlock();
+    }
+  }
+
+  /**
+   * The subscriber answers, so its receivers only exist once the offer is applied: set their
+   * preferences between setRemoteDescription and createAnswer.
+   */
+  private excludeFlexFecFromSubscriber() {
+    for (const transceiver of this.subscriber?.getTransceivers() ?? []) {
+      if (transceiver.receiver.track?.kind !== 'video' || transceiver.direction !== 'recvonly') {
+        continue;
+      }
+      if (!excludeFlexFecFromReceiver(transceiver)) {
+        this.log.debug('cannot exclude flexfec from received video, codec preferences unsupported');
+        return;
+      }
     }
   }
 
