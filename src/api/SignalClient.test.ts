@@ -1214,6 +1214,34 @@ describe('SignalClient.connect', () => {
     });
   });
 
+  describe('Leave reason', () => {
+    it('sends the reason it is given and CLIENT_INITIATED by default', async () => {
+      const reasons: Array<DisconnectReason> = [];
+      const writable = new WritableStream<ArrayBuffer | string>({
+        write(chunk) {
+          const request = SignalRequest.fromBinary(new Uint8Array(chunk as ArrayBuffer));
+          if (request.message?.case === 'leave') {
+            reasons.push(request.message.value.reason);
+          }
+        },
+      });
+      mockWebSocketStream({
+        connection: {
+          ...createMockConnection(
+            createMockReadableStream([createSignalResponse('join', createJoinResponse())]),
+          ),
+          writable,
+        },
+      });
+      await signalClient.join('wss://test.livekit.io', 'test-token', defaultOptions);
+
+      await signalClient.sendLeave();
+      await signalClient.sendLeave(DisconnectReason.JOIN_FAILURE);
+
+      expect(reasons).toEqual([DisconnectReason.CLIENT_INITIATED, DisconnectReason.JOIN_FAILURE]);
+    });
+  });
+
   describe('Failure Case - Closed After Upgrade', () => {
     it('fails fast rather than waiting out the first-message timeout', async () => {
       // The upgrade succeeds and the server then closes without sending a join response. Nothing

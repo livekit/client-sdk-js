@@ -951,11 +951,11 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     });
   }
 
-  sendLeave() {
+  sendLeave(reason: DisconnectReason = DisconnectReason.CLIENT_INITIATED) {
     return this.sendRequest({
       case: 'leave',
       value: new LeaveRequest({
-        reason: DisconnectReason.CLIENT_INITIATED,
+        reason,
         // server doesn't process this field, keeping it here to indicate the intent of a full disconnect
         action: LeaveRequest_Action.DISCONNECT,
       }),
