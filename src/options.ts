@@ -1,6 +1,7 @@
 import type { E2EEOptions } from './e2ee/types';
 import type { FrameMetadataOptions } from './frameMetadata/FrameMetadataManager';
 import type { ReconnectPolicy } from './room/ReconnectPolicy';
+import type RemoteTrackPublication from './room/track/RemoteTrackPublication';
 import type {
   AudioCaptureOptions,
   AudioOutputOptions,
@@ -131,6 +132,20 @@ export interface InternalRoomOptions {
    * @default 'background'
    */
   regionRefresh: 'background' | 'on-demand';
+
+  /**
+   * Negotiate FlexFEC for received video.
+   *
+   * When enabled, every subscribed video track requests adaptive FlexFEC repair packets from the
+   * server until changed with {@link RemoteTrackPublication.setFecProtection}. When disabled,
+   * `flexfec-03` is left out of what video receivers negotiate where the browser supports
+   * `RTCRtpTransceiver.setCodecPreferences`, and per-track FEC protection is ignored.
+   *
+   * Browsers do not send FlexFEC, so this has no effect on published tracks.
+   *
+   * @default true
+   */
+  flexFec: boolean;
 
   /**
    * Options controlling data stream behavior for this room.

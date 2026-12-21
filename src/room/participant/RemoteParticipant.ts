@@ -57,6 +57,13 @@ export default class RemoteParticipant extends Participant {
    **/
   capabilities: Array<ClientInfo_Capability>;
 
+  /**
+   * Called synchronously for each new publication, before it is added to the participant or
+   * announced, so the room can configure it before any app listener sees it.
+   * @internal
+   */
+  publicationInitializer?: (publication: RemoteTrackPublication) => void;
+
   private volumeMap: Map<Track.Source, number>;
 
   private audioOutput?: AudioOutputOptions;
@@ -330,6 +337,7 @@ export default class RemoteParticipant extends Participant {
           { loggerContextCb: () => this.logContext, loggerName: this.loggerOptions?.loggerName },
         );
         publication.updateInfo(ti);
+        this.publicationInitializer?.(publication);
         newTracks.set(ti.sid, publication);
         const existingTrackOfSource = Array.from(this.trackPublications.values()).find(
           (publishedTrack) => publishedTrack.source === publication?.source,
