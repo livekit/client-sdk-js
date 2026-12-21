@@ -79,6 +79,74 @@ describe('e2ee worker', () => {
     });
   });
 
+  it.each([
+    { material: 'a passphrase', key: 'passphrase', algorithm: 'PBKDF2' },
+    { material: 'an ArrayBuffer', key: new Uint8Array(32).fill(7).buffer, algorithm: 'HKDF' },
+  ])(
+    'imports $material with $algorithm and posts a ratcheted key without a CryptoKey',
+    async ({ key, algorithm }) => {
+      const participantIdentity = `raw-${algorithm}`;
+      post({
+        kind: 'init',
+        data: { keyProviderOptions: { ...KEY_PROVIDER_DEFAULTS, sharedKey: false }, loglevel: 4 },
+      });
+      post({
+        kind: 'setKey',
+        data: {
+          participantIdentity,
+          isPublisher: true,
+          key,
+          keyIndex: 0,
+          updateCurrentKeyIndex: true,
+        },
+      });
+      post({
+        kind: 'encryptDataRequest',
+        data: { uuid: participantIdentity, payload: new Uint8Array(8), participantIdentity },
+      });
+      await vi.waitFor(() =>
+        expect(replies.find((msg) => msg.kind === 'encryptDataResponse')?.data).toMatchObject({
+          uuid: participantIdentity,
+        }),
+      );
+
+      post({ kind: 'ratchetRequest', data: { participantIdentity, keyIndex: 0 } });
+      await vi.waitFor(() =>
+        expect(replies.find((msg) => msg.kind === 'ratchetKey')?.data).toEqual({
+          participantIdentity,
+          keyIndex: 0,
+          chainKey: expect.any(ArrayBuffer),
+          algorithm,
+        }),
+      );
+    },
+  );
+
+  it('reports a key that it cannot install', async () => {
+    post({
+      kind: 'init',
+      data: { keyProviderOptions: { ...KEY_PROVIDER_DEFAULTS, sharedKey: false }, loglevel: 4 },
+    });
+    post({
+      kind: 'setKey',
+      data: {
+        participantIdentity: 'bad-key',
+        isPublisher: false,
+        // not key material, so the import throws
+        key: 42 as unknown as string,
+        keyIndex: 0,
+        updateCurrentKeyIndex: true,
+      },
+    });
+
+    await vi.waitFor(() =>
+      expect(replies.find((msg) => msg.kind === 'error')?.data).toMatchObject({
+        participantIdentity: 'bad-key',
+        error: { name: 'TypeError' },
+      }),
+    );
+  });
+
   it('keeps sender and receiver cryptors with the same track id apart', async () => {
     // Set up the worker with encryption enabled and a key for the local participant
     post({

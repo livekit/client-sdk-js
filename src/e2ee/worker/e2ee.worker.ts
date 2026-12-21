@@ -17,6 +17,7 @@ import type {
   RatchetResult,
   ScriptTransformOptions,
 } from '../types';
+import { importKeyMaterial } from '../utils';
 import { DataCryptor } from './DataCryptor';
 import { ErrorRateLimiter } from './ErrorRateLimiter';
 import { FrameCryptor, setLocalEncryptionEnabled } from './FrameCryptor';
@@ -182,19 +183,33 @@ onmessage = (ev) => {
         break;
 
       case 'setKey':
-        if (useSharedKey) {
-          await setSharedKey(data.key, data.keyIndex, data.updateCurrentKeyIndex);
-        } else if (data.participantIdentity) {
-          workerLogger.info(
-            `set participant sender key ${data.participantIdentity} index ${data.keyIndex}`,
-          );
-          await getParticipantKeyHandler(data.participantIdentity).setKey(
-            data.key,
-            data.keyIndex,
-            data.updateCurrentKeyIndex,
-          );
-        } else {
-          workerLogger.error('no participant Id was provided and shared key usage is disabled');
+        try {
+          const key = await importKeyMaterial(data.key);
+          if (useSharedKey) {
+            await setSharedKey(key, data.keyIndex, data.updateCurrentKeyIndex);
+          } else if (data.participantIdentity) {
+            workerLogger.info(
+              `set participant sender key ${data.participantIdentity} index ${data.keyIndex}`,
+            );
+            await getParticipantKeyHandler(data.participantIdentity).setKey(
+              key,
+              data.keyIndex,
+              data.updateCurrentKeyIndex,
+            );
+          } else {
+            workerLogger.error('no participant Id was provided and shared key usage is disabled');
+          }
+        } catch (error) {
+          // The key stays out of the log
+          workerLogger.error('could not set key', {
+            error,
+            participantIdentity: data.participantIdentity,
+            keyIndex: data.keyIndex,
+          });
+          postMessage({
+            kind: 'error',
+            data: { error: toPlainError(error), participantIdentity: data.participantIdentity },
+          } satisfies ErrorMessage);
         }
         break;
       case 'removeTransform':
@@ -405,7 +420,8 @@ function emitRatchetedKeys(
     data: {
       participantIdentity,
       keyIndex,
-      ratchetResult,
+      chainKey: ratchetResult.chainKey,
+      algorithm: ratchetResult.cryptoKey.algorithm.name,
     },
   };
   postMessage(msg);
