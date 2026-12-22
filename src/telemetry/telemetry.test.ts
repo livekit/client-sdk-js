@@ -69,6 +69,7 @@ function mockFetch(
 function connectedScope(pipeline: Pipeline, token = granted(), url = CLOUD) {
   const scope = new TelemetryScope(pipeline);
   scope.setServer(url, token);
+  pipeline.roomActive(scope, true);
   return scope;
 }
 
@@ -2702,6 +2703,29 @@ describe('pipeline', () => {
     const urls = calls.slice(sent);
     expect(urls.some((url) => url.includes('p-control'))).toBe(true); // uploads do go out …
     expect(urls.filter((url) => url.includes('proj-abc'))).toEqual([]); // … but not to that project
+  });
+
+  test('device state events need an active Room, and the first one gets the latest state', async () => {
+    const batches: string[] = [];
+    pipeline.onBatch = (records) => batches.push(JSON.stringify(records));
+    const count = (name: string) => batches.join().split(`"eventName":"${name}`).length - 1;
+    pipeline.deviceState({ lowPower: true, appState: 'background' }); // no Room: kept, not emitted
+    await pipeline.flush(true);
+    expect(count('lk.device.')).toBe(0);
+
+    const scope = new TelemetryScope(pipeline);
+    scope.connectStarted(CLOUD, granted());
+    const other = new TelemetryScope(pipeline);
+    other.connectStarted(CLOUD, granted({ jti: 'other' })); // not the first: no second initial value
+    scope.connectEnded('ok');
+    pipeline.deviceState({ thermal: 'serious' }); // a change in a call
+    scope.disconnected();
+    other.connectEnded('error', 'signal_close'); // ended without a server
+    pipeline.deviceState({ thermal: 'nominal', appState: 'foreground' }); // no Room again
+    await pastHold(pipeline, 2);
+    expect(count('lk.device.low_power.changed')).toBe(1);
+    expect(count('lk.device.app_state.changed')).toBe(1);
+    expect(count('lk.device.thermal.changed')).toBe(1);
   });
 
   test('a join that the server did not accept yet names no project for the records of the process', async () => {

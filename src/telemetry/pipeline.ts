@@ -184,6 +184,12 @@ export class Pipeline {
   /** Rooms in a call, held strongly: they meter uploads and drive the cadence. */
   readonly scopes = new Set<TelemetryScope>();
 
+  /**
+   * Rooms from the start of a connect until `lk.room.disconnected` or a connect that failed. The
+   * device state events are emitted only while there is one (SPEC "Device state events").
+   */
+  private active = new Set<TelemetryScope>();
+
   /** Batches the collector took but the store would not delete yet: never sent again, deleted at the next chance. */
   private deleting = new Set<string>();
 
@@ -558,10 +564,27 @@ export class Pipeline {
     return true;
   }
 
-  /** What the platform now says about the device: events on change, the cadence, a flush on background. */
+  /** @internal The first active Room gets the latest device state once: its initial value (SPEC). */
+  roomActive(scope: TelemetryScope, active: boolean) {
+    if (!active) {
+      this.active.delete(scope);
+      return;
+    }
+    const first = this.active.size === 0;
+    this.active.add(scope);
+    if (first)
+      for (const [event, attributes] of changes({}, this.device)) this.emit(event, attributes);
+  }
+
+  /**
+   * What the platform now says about the device: events on change while a Room is active, the
+   * cadence, a flush on background. The latest state is kept with or without a Room.
+   */
   deviceState(state: DeviceState) {
     const next = { ...this.device, ...state };
-    for (const [event, attributes] of changes(this.device, next)) this.emit(event, attributes);
+    if (this.active.size > 0) {
+      for (const [event, attributes] of changes(this.device, next)) this.emit(event, attributes);
+    }
     const toBackground = next.appState === 'background' && this.device.appState !== 'background';
     this.device = next;
     this.applyCadence();
@@ -986,6 +1009,7 @@ export class Pipeline {
     this.inFlight?.abort('disabled');
     for (const scope of Array.from(this.scopes)) scope.purge();
     this.scopes.clear();
+    this.active.clear();
     this.deleting.clear();
     this.projects.clear();
     this.latestHost = undefined;

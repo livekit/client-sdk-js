@@ -623,6 +623,7 @@ export class TelemetryScope {
     if (!this.host) this.pin = undefined; // no Cloud project (or the collector override): nothing to pin
     this.connectSpan?.end('cancelled');
     this.reconnectEnded('cancelled'); // a new connection supersedes a reconnect in progress
+    this.pipeline.roomActive(this, true);
     this.connectSpan = this.start(SPAN_LK_CONNECT, {
       kind: SpanKind.client,
       attributes: { [ATTR_LK_CONNECT_ATTEMPT]: 1 },
@@ -660,6 +661,9 @@ export class TelemetryScope {
     // for it, and an open reconnect span would hold uploads for the whole call.
     this.reconnectEnded(outcome, error);
     this.abandon();
+    // A connect that ended without a server leaves no active Room. After a call,
+    // `disconnected()` follows and emits its event first.
+    if (outcome !== 'ok') this.pipeline.roomActive(this, false);
   }
 
   /** One `lk.reconnect` span per reconnect cycle; a resume that turns into a restart is the same cycle, one attempt later. */
@@ -933,6 +937,7 @@ export class TelemetryScope {
       name === LkDisconnectReason.CLIENT_INITIATED ? 'info' : 'warn',
     );
     this.inCall = false;
+    this.pipeline.roomActive(this, false);
     this.pipeline.forget(this);
     this.retire();
     this.pipeline.flush().catch(() => {});
