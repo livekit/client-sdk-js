@@ -681,6 +681,18 @@ export function getClientInfo(capabilities?: ClientInfo_Capability[]): ClientInf
   return info;
 }
 
+/**
+ * @internal The `sdk` and `version` query values that name this client to the server. The signal
+ * connection and the telemetry ingest send the same pair.
+ */
+export function clientSdkParams(info: ClientInfo = getClientInfo()) {
+  return {
+    // the server expects the enum name lowercased without underscores, e.g. 'js', 'reactnative', 'unityweb'
+    sdk: ClientInfo_SDK[info.sdk!].toLowerCase().replace(/_/g, ''),
+    version: info.version!,
+  };
+}
+
 let emptyVideoStreamTrack: MediaStreamTrack | undefined;
 
 export function getEmptyVideoStreamTrack() {

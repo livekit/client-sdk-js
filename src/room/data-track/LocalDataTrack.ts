@@ -169,9 +169,10 @@ export default class LocalDataTrack implements ILocalTrack, IDataTrack {
    * */
   async unpublish() {
     if (!this.handle) {
-      log.warn(
-        `Data track "${this.options.name}" is not published, so unpublishing has no effect.`,
-      );
+      // Fixed message: the track name is the app's text, and telemetry exports only the message.
+      log.warn('Data track is not published, so unpublishing has no effect.', {
+        name: this.options.name,
+      });
       return;
     }
 

@@ -300,7 +300,7 @@ export class PCTransportManager {
       ) {
         this.log.debug('negotiation required, start negotiating');
         this.publisher.negotiate().catch((err) => {
-          this.log.error(err);
+          this.log.error('negotiation failed', { error: err });
         });
       }
       await Promise.all(

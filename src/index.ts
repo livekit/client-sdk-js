@@ -12,10 +12,20 @@ import type { RpcLegacyLocalParticipantApi } from './room/rpc/legacyExtension';
 import type { SimulatedParticipantsRoomApi } from './room/simulated-participants/extension';
 import { isBackupVideoCodec } from './room/track/options';
 import type { VideoLocalParticipantApi } from './room/video/extension';
+import type { TelemetryRoomApi } from './telemetry/extension';
 
 export * from './exports';
 export { Room } from './room/Room';
 export type { CoreRoom } from './room/CoreRoom';
+export { type TelemetryRoomApi, telemetry } from './telemetry/extension';
+export { disableTelemetry } from './telemetry';
+// @internal: the one seam a non-browser host (React Native) wires; not public API.
+export {
+  configureTelemetryHost,
+  type TelemetryHost,
+  type TelemetryStorage,
+  type DeviceState as TelemetryDeviceState,
+} from './telemetry';
 
 // Deprecated aliases stay in the full build only.
 export type {
@@ -39,7 +49,12 @@ export const isBackupCodec = isBackupVideoCodec;
 // never loads this file, so a light room keeps the narrow types.
 declare module './room/CoreRoom' {
   interface CoreRoom
-    extends DataStreamRoomApi, RpcRoomApi, E2eeRoomApi, SimulatedParticipantsRoomApi {}
+    extends
+      DataStreamRoomApi,
+      RpcRoomApi,
+      E2eeRoomApi,
+      SimulatedParticipantsRoomApi,
+      TelemetryRoomApi {}
 }
 declare module './room/participant/LocalParticipant' {
   interface LocalParticipant

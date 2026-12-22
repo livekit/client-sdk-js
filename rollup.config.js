@@ -65,7 +65,8 @@ export const commonPlugins = [
   babel({
     babelHelpers: 'bundled',
     plugins: ['@babel/plugin-transform-object-rest-spread'],
-    presets: ['@babel/preset-env'],
+    // bugfixes: patch only the syntax a target browser gets wrong, not the whole feature
+    presets: [['@babel/preset-env', { bugfixes: true }]],
     extensions: ['.js', '.ts', '.mjs'],
     babelrc: false,
   }),

@@ -50,6 +50,32 @@ livekitLogger.setDefaultLevel(LogLevel.info);
 export default livekitLogger as StructuredLogger;
 
 /**
+ * @internal Receives the warn/error lines that a room's own loggers write, whatever their console
+ * level (telemetry). `owner`: what the room's log context carried under `LOG_OWNER`.
+ */
+export type LogCapture = (
+  level: LogLevel,
+  msg: unknown,
+  context: object | undefined,
+  loggerName: string,
+  owner: unknown,
+) => void;
+
+let logCapture: LogCapture | undefined;
+
+/**
+ * @internal The key under which a log context provider names the object its lines are about (a
+ * Room's telemetry scope). The logger takes it out before the line is written, so the console and
+ * log extensions see the context as before: Chrome's console lists even a non-enumerable key.
+ */
+export const LOG_OWNER: unique symbol = Symbol('livekit.logOwner');
+
+/** @internal Installed by the `telemetry` extension, never at module load. */
+export function setLogCapture(capture?: LogCapture) {
+  logCapture = capture;
+}
+
+/**
  * Get a named logger. When `ctxFn` is supplied, every log call
  * automatically:
  * 1. prepends a `[key=value ...]` prefix derived from `ctxFn()` to the
@@ -65,17 +91,34 @@ export function getLogger(name: string, ctxFn?: ContextProvider) {
   if (!ctxFn) {
     return logger as StructuredLogger;
   }
-  return wrapWithContext(logger as StructuredLogger, ctxFn);
+  return wrapWithContext(logger as StructuredLogger, ctxFn, name);
 }
 
-function wrapWithContext(base: StructuredLogger, ctxFn: ContextProvider): StructuredLogger {
+function wrapWithContext(
+  base: StructuredLogger,
+  ctxFn: ContextProvider,
+  name: string,
+): StructuredLogger {
   type LogMethod = 'trace' | 'debug' | 'info' | 'warn' | 'error';
   // Resolve the underlying method on every call so that later
   // setLogExtension installations (which replace the base logger's
   // methods via loglevel's methodFactory) are picked up.
   const wrap = (method: LogMethod) => (msg: string, extra?: object) => {
     const ctx = ctxFn();
-    const merged = ctx || extra ? { ...ctx, ...extra } : undefined;
+    const merged: Record<symbol, unknown> | undefined =
+      ctx || extra ? { ...ctx, ...extra } : undefined;
+    const owner = merged?.[LOG_OWNER];
+    if (merged) delete merged[LOG_OWNER];
+    // Telemetry takes the line here, in the logger that the room itself holds, and before the
+    // base logger runs. A log extension of the app runs inside the base logger. What it logs
+    // from there, through any public logger, is the app's text and never reaches the capture.
+    if (owner !== undefined && logCapture && (method === 'warn' || method === 'error')) {
+      try {
+        logCapture(LogLevel[method], msg, merged, name, owner);
+      } catch {
+        // telemetry never breaks logging
+      }
+    }
     base[method](msg, merged);
   };
 

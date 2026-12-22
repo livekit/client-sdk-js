@@ -32,7 +32,7 @@ import { decodeJwt } from 'jose';
 import type TypedEmitter from 'typed-emitter';
 import { ensureTrailingSlash } from '../api/utils';
 import { isFrameMetadataSupported } from '../frameMetadata/utils';
-import log, { LoggerNames, getLogger } from '../logger';
+import log, { LOG_OWNER, LoggerNames, getLogger } from '../logger';
 import type {
   CoreRoomOptions,
   InternalRoomConnectOptions,
@@ -70,6 +70,7 @@ import type {
   DataPacketCase,
   ExtensionContext,
   ExtensionResult,
+  RoomDiagnostic,
   RoomExtension,
 } from './extensions';
 import { SLOT_KEYS } from './extensions';
@@ -342,6 +343,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.disconnectLock = new Mutex();
     this.localParticipant = new LocalParticipant('', '', this.engine, this.options, this.slots);
     this.localParticipant.reservePublication = this.reservePublication;
+    this.localParticipant.diagnose = this.diagnose;
 
     if (this.options.videoCaptureDefaults.deviceId) {
       this.localParticipant.activeDeviceMap.set(
@@ -359,7 +361,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       this.switchActiveDevice(
         'audiooutput',
         unwrapConstraint(this.options.audioOutput.deviceId),
-      ).catch((e) => this.log.warn(`Could not set audio output: ${e.message}`));
+      ).catch((e) => this.log.warn('Could not set audio output', { error: e }));
     }
 
     if (isWeb()) {
@@ -449,8 +451,19 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     results.forEach((result) => result.onEngineCreated?.(this.engine));
   }
 
+  /** Hands a {@link RoomDiagnostic} to the extensions that observe the room. */
+  private diagnose = (event: RoomDiagnostic) => {
+    this.installedExtensions.forEach((result) => result.onDiagnostic?.(event));
+  };
+
+  /** @internal What this room's log contexts carry under `LOG_OWNER`. */
+  get logOwner() {
+    return this.slots.logOwner;
+  }
+
   /** The engine keeps its own copy of the slots it reads on the hot path. */
   private applySlotsToEngine() {
+    this.engine.logOwner = this.slots.logOwner;
     this.engine.e2eeManager = this.slots.e2eeManager;
     this.engine.frameMetadataOptions = this.slots.frameMetadataOptions;
   }
@@ -484,6 +497,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       roomID: this.roomInfo?.sid,
       participant: this.localParticipant?.identity,
       participantID: this.localParticipant?.sid,
+      [LOG_OWNER]: this.slots.logOwner,
     };
   }
 
@@ -629,7 +643,6 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       })
       .on(EngineEvent.RoomMoved, (roomMoved) => {
         this.log.debug('room moved', roomMoved);
-
         if (roomMoved.room) {
           this.handleRoomUpdate(roomMoved.room);
         }
@@ -825,6 +838,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
 
     this.setAndEmitConnectionState(ConnectionState.Connecting);
+    this.diagnose({ type: 'connectStarted', url, token });
     if (this.regionUrlProvider?.getServerUrl().toString() !== ensureTrailingSlash(url)) {
       this.regionUrl = undefined;
       this.regionUrlProvider = undefined;
@@ -871,6 +885,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       const failAttempt = (error: unknown, reason?: DisconnectReason) => {
         // once a newer connect() replaced this attempt's controller, the room's state belongs to it
         if (this.abortController === abortController) {
+          this.diagnose({ type: 'connectEnded', error });
           this.handleDisconnect(this.options.stopLocalTrackOnUnpublish, reason);
         }
         reject(error);
@@ -1010,9 +1025,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       try {
         this.slots.e2eeManager.setSifTrailer(joinResponse.sifTrailer as NonSharedUint8Array);
       } catch (e: any) {
-        this.log.error(e instanceof Error ? e.message : 'Could not set SifTrailer', {
-          error: e,
-        });
+        this.log.error('Could not set SifTrailer', { error: e });
       }
     }
 
@@ -1022,6 +1035,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     if (joinResponse.room) {
       this.handleRoomUpdate(joinResponse.room);
     }
+    this.diagnose({ type: 'joined' });
   };
 
   private attemptConnection = async (
@@ -1072,6 +1086,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         this.options,
         abortController,
       );
+      this.diagnose({ type: 'connectStep', step: 'join_recv' });
 
       this.applyJoinResponse(joinResponse);
       // forward metadata changed for the local participant
@@ -1109,6 +1124,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         this.connOptions.peerConnectionTimeout,
         abortController,
       );
+      this.diagnose({ type: 'connectStep', step: 'pc_connected' });
     } catch (e) {
       await engine.close();
       this.recreateEngine(false, engine);
@@ -1125,6 +1141,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       window.addEventListener('freeze', this.onPageLeave);
     }
     this.setAndEmitConnectionState(ConnectionState.Connected);
+    this.diagnose({ type: 'connectEnded' });
     this.emit(RoomEvent.Connected);
     BackOffStrategy.getInstance().resetFailedConnectionAttempts(url);
     this.registerConnectionReconcile();
@@ -1933,6 +1950,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       return;
     }
     this.setAndEmitConnectionState(ConnectionState.Connected);
+    this.diagnose({ type: 'reconnected' });
     this.emit(RoomEvent.Reconnected);
     this.registerConnectionReconcile();
     this.emitBufferedEvents();
@@ -1951,6 +1969,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     if (this.state === ConnectionState.Disconnected) {
       return;
     }
+
+    this.diagnose({ type: 'disconnected', reason });
 
     this.regionUrl = undefined;
 
@@ -2412,6 +2432,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   private handleRoomUpdate = (room: RoomModel) => {
     const oldRoom = this.roomInfo;
     this.roomInfo = room;
+    this.diagnose({ type: 'roomInfo', sid: room.sid, name: room.name });
     if (oldRoom && oldRoom.metadata !== room.metadata) {
       this.emitWhenConnected(RoomEvent.RoomMetadataChanged, room.metadata);
     }
@@ -2614,7 +2635,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     if (this.options.audioOutput?.deviceId) {
       participant
         .setAudioOutput(this.options.audioOutput)
-        .catch((e) => this.log.warn(`Could not set audio output: ${e.message}`));
+        .catch((e) => this.log.warn('Could not set audio output', { error: e }));
     }
     return participant;
   }
@@ -2643,6 +2664,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     // and remote participant joined the room
     participant
       .on(ParticipantEvent.TrackPublished, (trackPublication: RemoteTrackPublication) => {
+        if (trackPublication.isDesired) {
+          this.diagnose({ type: 'subscribeStarted', publication: trackPublication, participant });
+        }
         this.emitWhenConnected(RoomEvent.TrackPublished, trackPublication, participant);
       })
       .on(
@@ -2656,16 +2680,23 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
             track.on(TrackEvent.VideoPlaybackFailed, this.handleVideoPlaybackFailed);
             track.on(TrackEvent.VideoPlaybackStarted, this.handleVideoPlaybackStarted);
           }
+          this.diagnose({ type: 'subscribed', publication, participant });
           this.emitWhenConnected(RoomEvent.TrackSubscribed, track, publication, participant);
         },
       )
       .on(ParticipantEvent.TrackUnpublished, (publication: RemoteTrackPublication) => {
         this.cancelPendingTrackAdded(publication.trackSid);
+        this.diagnose({ type: 'trackEnded', trackSid: publication.trackSid });
         this.emit(RoomEvent.TrackUnpublished, publication, participant);
       })
       .on(
         ParticipantEvent.TrackUnsubscribed,
         (track: RemoteTrack, publication: RemoteTrackPublication) => {
+          this.diagnose({
+            type: 'trackEnded',
+            trackSid: publication.trackSid,
+            desired: publication.isDesired,
+          });
           this.emit(RoomEvent.TrackUnsubscribed, track, publication, participant);
         },
       )
@@ -2702,9 +2733,11 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         },
       )
       .on(ParticipantEvent.TrackSubscriptionStatusChanged, (pub, status) => {
+        this.diagnose({ type: 'subscriptionStatus', publication: pub, status, participant });
         this.emitWhenConnected(RoomEvent.TrackSubscriptionStatusChanged, pub, status, participant);
       })
       .on(ParticipantEvent.TrackSubscriptionFailed, (trackSid, error) => {
+        this.diagnose({ type: 'subscribeFailed', trackSid, error });
         this.emit(RoomEvent.TrackSubscriptionFailed, trackSid, participant, error);
       })
       .on(ParticipantEvent.TrackSubscriptionPermissionChanged, (pub, status) => {
@@ -2941,6 +2974,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       pub.track?.on(TrackEvent.TrackProcessorUpdate, this.onTrackProcessorUpdate);
       pub.track?.on(TrackEvent.Restarted, this.onLocalTrackRestarted);
       pub.track?.getProcessor()?.onPublish?.(this);
+      this.diagnose({ type: 'trackPublished', trackSid: pub.trackSid });
 
       this.emit(RoomEvent.LocalTrackPublished, pub, this.localParticipant);
       if (this.pendingInitialTrackSubscriptions.delete(pub.trackSid))
@@ -2973,6 +3007,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   private onLocalTrackUnpublished = (pub: LocalTrackPublication) => {
     pub.track?.off(TrackEvent.TrackProcessorUpdate, this.onTrackProcessorUpdate);
     pub.track?.off(TrackEvent.Restarted, this.onLocalTrackRestarted);
+    this.diagnose({ type: 'trackEnded', trackSid: pub.trackSid });
     this.emit(RoomEvent.LocalTrackUnpublished, pub, this.localParticipant);
   };
 

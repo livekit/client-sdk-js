@@ -1,6 +1,7 @@
 import { e2ee } from '../e2ee/extension';
 import { frameMetadata } from '../frameMetadata/extension';
 import type { RoomOptions } from '../options';
+import { telemetry } from '../telemetry/extension';
 import { CoreRoom } from './CoreRoom';
 import { chat } from './chat/extension';
 import { dataStreams } from './data-stream/extension';
@@ -25,6 +26,7 @@ const fullExtensions = [
   video,
   simulatedParticipants,
   chat,
+  telemetry,
 ];
 
 /**

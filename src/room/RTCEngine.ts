@@ -63,7 +63,7 @@ import {
   isFrameMetadataSupported,
   shouldUseFrameMetadataScriptTransform,
 } from '../frameMetadata/utils';
-import log, { LoggerNames, getLogger } from '../logger';
+import log, { LOG_OWNER, LoggerNames, getLogger } from '../logger';
 import type { InternalRoomOptions } from '../options';
 import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arrays';
 import TypedPromise from '../utils/TypedPromise';
@@ -259,6 +259,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   private reconnectAttempts: number = 0;
 
+  /** Why the current reconnect started. `Resuming` and `Restarting` carry it. */
+  private reconnectReason?: ReconnectReason;
+
   private reconnectStart: number = 0;
 
   private clientConfiguration?: ClientConfiguration;
@@ -400,6 +403,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.on(EngineEvent.Restarting, abortPendingNegotiations);
   }
 
+  /** @internal What the log contexts carry under `LOG_OWNER`: the room's `logOwner` slot. */
+  logOwner?: string;
+
   /** @internal */
   get logContext() {
     return {
@@ -407,6 +413,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       roomID: this.latestJoinResponse?.room?.sid,
       participant: this.latestJoinResponse?.participant?.identity,
       participantID: this.participantSid,
+      [LOG_OWNER]: this.logOwner,
     };
   }
 
@@ -513,7 +520,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         // create offer
         if (!this.subscriberPrimary || joinResponse.fastPublish) {
           this.negotiate().catch((err) => {
-            this.log.error(err);
+            this.log.error('negotiation failed', { error: err });
           });
         }
       }
@@ -559,7 +566,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
             return this.join(url, token, opts, abortSignal, useV0Path);
           }
         } else if (e.reason === ConnectionErrorReason.ServiceNotFound) {
-          this.log.warn(`Initial connection failed: ${e.message} – Retrying`);
+          this.log.warn('Initial connection failed, retrying', { error: e });
           if (this.pcManager) {
             this.pcManager.onStateChange = undefined;
             await this.cleanupPeerConnections();
@@ -1096,6 +1103,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.emit(EngineEvent.TokenRefreshed, token);
     });
 
+    this.client.on(SignalClientEvent.WebSocketOpen, () => {
+      this.emit(EngineEvent.SignalOpened);
+    });
+
     this.client.on(SignalClientEvent.RemoteMuteChanged, (trackSid: string, muted: boolean) => {
       this.emit(EngineEvent.RemoteMute, trackSid, muted);
     });
@@ -1117,7 +1128,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       (requirement: MediaSectionsRequirement) => {
         this.addMediaSections(requirement.numAudios, requirement.numVideos);
         this.negotiate().catch((err) => {
-          this.log.error(err);
+          this.log.error('negotiation failed', { error: err });
         });
       },
     );
@@ -1421,7 +1432,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
     if (typeof RTCErrorEvent !== 'undefined' && event instanceof RTCErrorEvent && event.error) {
       const { error } = event;
-      this.log.error(`DataChannel error on ${channelKind}: ${error.message}`, {
+      this.log.error(`DataChannel error on ${channelKind}`, {
         error,
         errorDetail: error.errorDetail,
         sctpCauseCode: error.sctpCauseCode,
@@ -1744,6 +1755,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.log.warn('already attempting reconnect, returning early');
       return;
     }
+    // after the guard: a second trigger must not rename the reason of the attempt in progress
+    this.reconnectReason = reason;
 
     // A pending Lost-quality countdown belongs to the session we're now leaving; cancel it so
     // it can't fire against the reconnected session before the server has evaluated it. (A resume
@@ -1857,7 +1870,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.restartAttemptController?.abort();
       const restartAttempt = new AbortController();
       this.restartAttemptController = restartAttempt;
-      this.emit(EngineEvent.Restarting);
+      this.emit(EngineEvent.Restarting, this.reconnectReason);
 
       if (!this.client.isDisconnected) {
         await this.client.sendLeave();
@@ -1955,7 +1968,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
 
     this.log.info(`resuming signal connection, attempt ${this.reconnectAttempts}`);
-    this.emit(EngineEvent.Resuming);
+    this.emit(EngineEvent.Resuming, this.reconnectReason);
     // before the signal reconnects: the subscriber restart offer can follow its response at once
     const sessionsBeforeRestart = await this.pcManager.getIceSessions();
     if (abortSignal.aborted) {
@@ -1971,7 +1984,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       let message = '';
       if (error instanceof Error) {
         message = error.message;
-        this.log.error(error.message, { error });
+        this.log.error('could not resume the signal connection', { error });
       }
       if (error instanceof ConnectionError && error.reason === ConnectionErrorReason.NotAllowed) {
         throw new UnexpectedConnectionState('could not reconnect, token might be expired');
@@ -2266,7 +2279,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     if (needNegotiation) {
       // start negotiation
       this.negotiate().catch((err) => {
-        this.log.error(err);
+        this.log.error('negotiation failed', { error: err });
       });
     }
 
@@ -2618,12 +2631,14 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 export type EngineEventCallbacks = {
   connected: (joinResp: JoinResponse) => void;
   disconnected: (reason?: DisconnectReason) => void;
-  resuming: () => void;
+  resuming: (reason?: ReconnectReason) => void;
   resumed: () => void;
-  restarting: () => void;
+  restarting: (reason?: ReconnectReason) => void;
   restarted: () => void;
   signalResumed: () => void;
   signalRestarted: (joinResp: JoinResponse, restartAttempt: AbortSignal) => void;
+  /** @internal */
+  signalOpened: () => void;
   closing: () => void;
   mediaTrackAdded: (
     track: MediaStreamTrack,
