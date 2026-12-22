@@ -208,6 +208,23 @@ export class PCTransportManager {
     }
   }
 
+  /**
+   * Builds the publisher's ICE restart offer for the caller to deliver itself, rather than
+   * sending it over the signal channel. Returns undefined when the publisher cannot produce one,
+   * leaving `triggerIceRestart` as the fallback.
+   */
+  async createPublisherIceRestartOffer() {
+    if (!this.needsPublisher) {
+      return undefined;
+    }
+    return this.publisher.createIceRestartOffer();
+  }
+
+  /** Drops a deferred publisher offer that will not be answered. */
+  discardPendingPublisherOffer() {
+    this.publisher.discardPendingLocalOffer();
+  }
+
   async getIceSessions(): Promise<IceSessions> {
     const [publisher, subscriber] = await Promise.all([
       this.publisher.getIceSession(),

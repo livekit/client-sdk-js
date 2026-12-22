@@ -342,7 +342,12 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
 
   private offerLock: Mutex;
 
-  private pendingInitialOffer?: {
+  /**
+   * A local offer handed to the caller to deliver, whose `setLocalDescription` is deferred until
+   * the answer comes back. Used for the offer carried in the join request and the one carried in
+   * the resume request.
+   */
+  private pendingLocalOffer?: {
     original: RTCSessionDescriptionInit;
     munged: string;
     appliedVideoStartBitrate: boolean;
@@ -504,7 +509,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
           this.answerInFlight,
           this.answeredOfferId,
           this._pc?.signalingState,
-          this.pendingInitialOffer !== undefined,
+          this.pendingLocalOffer !== undefined,
         )
       ) {
         // a repeat of an answer already applied or being applied (e.g.
@@ -533,10 +538,10 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       this.remoteStereoMids = stereoMids;
       this.remoteNackMids = nackMids;
     } else if (sd.type === 'answer') {
-      if (this.pendingInitialOffer && this._pc) {
-        const { original, munged, appliedVideoStartBitrate } = this.pendingInitialOffer;
-        this.pendingInitialOffer = undefined;
-        this.log.debug('setting pending initial offer before processing answer');
+      if (this.pendingLocalOffer && this._pc) {
+        const { original, munged, appliedVideoStartBitrate } = this.pendingLocalOffer;
+        this.pendingLocalOffer = undefined;
+        this.log.debug('setting pending local offer before processing answer');
         await this.setMungedSDP(original, munged);
         if (appliedVideoStartBitrate && original.sdp === munged)
           this.hasAppliedVideoStartBitrate = true;
@@ -741,11 +746,62 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       const sdpParsed = parse(offer.sdp ?? '');
       const { appliedVideoStartBitrate } = this.preparePublisherOffer(sdpParsed, false, true);
       offer.sdp = write(sdpParsed);
-      this.pendingInitialOffer = { original, munged: offer.sdp, appliedVideoStartBitrate };
+      this.pendingLocalOffer = { original, munged: offer.sdp, appliedVideoStartBitrate };
       return { offer, offerId };
     } finally {
       unlock();
     }
+  }
+
+  /**
+   * Creates an ICE restart offer for the caller to deliver, without sending it over the signal
+   * channel. Lets a resume carry its restart offer in the resume request itself: delivered in a
+   * second round trip, the offer is lost whenever the freshly opened signal socket dies before it
+   * is written, and the server then rejects STUN for an ICE ufrag it never learned about.
+   *
+   * `setLocalDescription` is deferred until the answer arrives, as for the initial offer. The
+   * current ICE credentials therefore stay in use until the server has acknowledged the restart,
+   * and any ICE servers from the reconnect response apply before gathering starts.
+   *
+   * Returns undefined when no restart offer can be built on top of the negotiated state, for the
+   * caller to fall back to restarting ICE over the signal channel.
+   */
+  async createIceRestartOffer() {
+    const unlock = await this.offerLock.lock();
+    try {
+      if (!this._pc || this._pc.signalingState !== 'stable' || !this._pc.remoteDescription) {
+        this.iceLog.debug('cannot create an ICE restart offer to carry', {
+          signalingState: this._pc?.signalingState,
+          hasRemoteDescription: !!this._pc?.remoteDescription,
+        });
+        return;
+      }
+      this.iceLog.debug('restarting ICE');
+      const offerId = this.latestOfferId + 1;
+      this.latestOfferId = offerId;
+      const offer = await this._pc.createOffer({ iceRestart: true });
+      const original = { sdp: offer.sdp, type: offer.type };
+      const sdpParsed = parse(offer.sdp ?? '');
+      const { appliedVideoStartBitrate } = this.preparePublisherOffer(sdpParsed);
+      offer.sdp = write(sdpParsed);
+      this.pendingLocalOffer = { original, munged: offer.sdp, appliedVideoStartBitrate };
+      this.restartingIce = true;
+      return { offer, offerId };
+    } finally {
+      unlock();
+    }
+  }
+
+  /**
+   * Drops a deferred local offer that is never going to be answered, so the next offer is built
+   * from the negotiated state instead of being treated as a renegotiation of the pending one.
+   */
+  discardPendingLocalOffer() {
+    if (!this.pendingLocalOffer) {
+      return;
+    }
+    this.log.debug('discarding unanswered deferred local offer');
+    this.pendingLocalOffer = undefined;
   }
 
   async createAndSendOffer(options?: RTCOfferOptions) {
@@ -761,10 +817,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
         this.restartingIce = true;
       }
 
-      if (
-        this._pc &&
-        (this._pc.signalingState === 'have-local-offer' || this.pendingInitialOffer)
-      ) {
+      if (this._pc && (this._pc.signalingState === 'have-local-offer' || this.pendingLocalOffer)) {
         // we're waiting for the peer to accept our offer, so we'll just wait
         // the only exception to this is when ICE restart is needed
         const currentSD = this._pc.remoteDescription;
@@ -1112,7 +1165,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       return;
     }
     this.log.debug('closing peer connection');
-    this.pendingInitialOffer = undefined;
+    this.pendingLocalOffer = undefined;
     this._pc.close();
     this._pc.onconnectionstatechange = null;
     this._pc.oniceconnectionstatechange = null;

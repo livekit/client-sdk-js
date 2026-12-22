@@ -5,8 +5,10 @@ import {
   Encryption_Type,
   JoinResponse,
   ConnectionQuality as ProtoConnectionQuality,
+  ReconnectResponse,
   UserPacket,
 } from '@livekit/protocol';
+import { EventEmitter } from 'events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignalClientEvent, SignalConnectionState, type SignalOptions } from '../api/SignalClient';
 import type { DataPacketBuffer } from '../utils/dataPacketBuffer';
@@ -1770,6 +1772,109 @@ describe('RTCEngine.resumeConnection', () => {
 
     await expect(resume).resolves.toBeUndefined();
     expect(reconnect).not.toHaveBeenCalled();
+  });
+
+  describe('ICE restart offer carried in the resume request', () => {
+    function primeEngine({ canCarryOffer = true, restartOffer = RESTART_OFFER } = {}) {
+      const engine = new RTCEngine(roomOptionDefaults);
+      const publisher = new EventEmitter() as EventEmitter & { latestAcknowledgedOfferId: number };
+      publisher.latestAcknowledgedOfferId = 0;
+      const pcManager = {
+        publisher,
+        getIceSessions: async () => ({}),
+        createPublisherIceRestartOffer: vi.fn().mockResolvedValue(restartOffer),
+        discardPendingPublisherOffer: vi.fn(),
+        triggerIceRestart: vi.fn().mockResolvedValue(undefined),
+        updateConfiguration: vi.fn(),
+      };
+      const reconnect = vi.fn().mockResolvedValue(new ReconnectResponse({}));
+      const internals = engine as unknown as {
+        url: string;
+        token: string;
+        pcManager: unknown;
+        client: unknown;
+        setupSignalClientCallbacks: () => void;
+        waitForPCReconnected: () => Promise<void>;
+        dataChannelForKind: () => undefined;
+        resumeConnection: (abortSignal: AbortSignal) => Promise<void>;
+      };
+      internals.url = 'ws://localhost';
+      internals.token = 'token';
+      internals.pcManager = pcManager;
+      internals.client = {
+        reconnect,
+        canSendOfferWithJoinRequest: canCarryOffer,
+        currentState: SignalConnectionState.CONNECTED,
+        setReconnected: () => {},
+      };
+      internals.setupSignalClientCallbacks = () => {};
+      internals.waitForPCReconnected = async () => {};
+      internals.dataChannelForKind = () => undefined;
+      return { engine, internals, pcManager, publisher, reconnect };
+    }
+
+    const RESTART_OFFER = { offer: { type: 'offer' as const, sdp: 'v=0 restart' }, offerId: 7 };
+
+    it('sends the offer with the resume request instead of a second round trip', async () => {
+      const { internals, pcManager, publisher, reconnect } = primeEngine();
+      // the server answers the offer it received in the resume request
+      publisher.latestAcknowledgedOfferId = 7;
+
+      await internals.resumeConnection(new AbortController().signal);
+
+      expect(reconnect.mock.calls[0][4]).toMatchObject({ sdp: 'v=0 restart' });
+      expect(pcManager.triggerIceRestart).not.toHaveBeenCalled();
+    });
+
+    /**
+     * A server that ignores the offer in the resume request, or an answer lost on the way back,
+     * must not leave the restart undelivered until the peer connection timeout expires.
+     */
+    it('restarts ICE over the signal channel when the carried offer goes unanswered', async () => {
+      vi.useFakeTimers();
+      try {
+        const { internals, pcManager } = primeEngine();
+
+        const resume = internals.resumeConnection(new AbortController().signal);
+        await vi.advanceTimersByTimeAsync(3_000);
+        await resume;
+
+        expect(pcManager.discardPendingPublisherOffer).toHaveBeenCalled();
+        expect(pcManager.triggerIceRestart).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('restarts ICE over the signal channel on a path that cannot carry the offer', async () => {
+      const { internals, pcManager, reconnect } = primeEngine({ canCarryOffer: false });
+
+      await internals.resumeConnection(new AbortController().signal);
+
+      expect(pcManager.createPublisherIceRestartOffer).not.toHaveBeenCalled();
+      expect(reconnect.mock.calls[0][4]).toBeUndefined();
+      expect(pcManager.triggerIceRestart).toHaveBeenCalledTimes(1);
+    });
+
+    it('restarts ICE over the signal channel when the publisher cannot build the offer', async () => {
+      const { internals, pcManager } = primeEngine({ restartOffer: undefined });
+
+      await internals.resumeConnection(new AbortController().signal);
+
+      expect(pcManager.triggerIceRestart).toHaveBeenCalledTimes(1);
+    });
+
+    // left pending, it would defer every later renegotiation while awaiting an impossible answer
+    it('discards the offer that went down with a failed resume request', async () => {
+      const { internals, pcManager } = primeEngine();
+      (internals.client as { reconnect: unknown }).reconnect = vi
+        .fn()
+        .mockRejectedValue(new Error('signal closed'));
+
+      await expect(internals.resumeConnection(new AbortController().signal)).rejects.toThrow();
+
+      expect(pcManager.discardPendingPublisherOffer).toHaveBeenCalled();
+    });
   });
 });
 
