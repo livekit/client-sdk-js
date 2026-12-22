@@ -250,6 +250,13 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     [key: string]: { resolve: (info: TrackInfo) => void; reject: () => void };
   } = {};
 
+  /**
+   * Client IDs whose publication timed out locally. The server may still answer with a
+   * `TrackPublishedResponse` after the timeout; that answer is expected and only logged at
+   * debug level, since the track was already discarded on this side.
+   */
+  private timedOutTrackCids = new Set<string>();
+
   // keep join info around for reconnect, this could be a region url
   private url?: string;
 
@@ -633,6 +640,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.pendingTrackResolvers[cid].reject();
     }
     this.pendingTrackResolvers = {};
+    this.timedOutTrackCids.clear();
   }
 
   /**
@@ -823,6 +831,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     return new Promise<TrackInfo>((resolve, reject) => {
       const publicationTimeout = CriticalTimers.setTimeout(() => {
         delete this.pendingTrackResolvers[req.cid];
+        this.timedOutTrackCids.add(req.cid);
         reject(
           ConnectionError.timeout('publication of local track timed out, no response from server'),
         );
@@ -1072,6 +1081,17 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         track: res.track?.sid,
       });
       if (!this.pendingTrackResolvers[res.cid]) {
+        if (this.timedOutTrackCids.delete(res.cid)) {
+          // The publication already timed out and the track was discarded locally.
+          this.log.debug(
+            'ignoring trackPublishedResponse that arrived after its publish timed out',
+            {
+              cid: res.cid,
+              track: res.track?.sid,
+            },
+          );
+          return;
+        }
         this.log.error(`missing track resolver for ${res.cid}`, { cid: res.cid });
         return;
       }
