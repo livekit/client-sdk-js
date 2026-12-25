@@ -337,8 +337,9 @@ export default class LocalVideoTrack extends LocalTrack<Track.Kind.Video> {
         ...this.publishOptions,
       });
 
-      await this.applyEncodingsToSender(this.sender, newEncodings);
-      this.encodings = newEncodings;
+      if (await this.applyEncodingsToSender(this.sender, newEncodings)) {
+        this.encodings = newEncodings;
+      }
       this.lastEncodedDimensions = dims;
 
       for (const [codec, sc] of this.simulcastCodecs) {
@@ -353,8 +354,9 @@ export default class LocalVideoTrack extends LocalTrack<Track.Kind.Video> {
         if (!backupEncodings) {
           continue;
         }
-        await this.applyEncodingsToSender(sc.sender, backupEncodings);
-        sc.encodings = backupEncodings;
+        if (await this.applyEncodingsToSender(sc.sender, backupEncodings)) {
+          sc.encodings = backupEncodings;
+        }
       }
     } catch (e) {
       this.log.warn('failed to apply recomputed encodings', {
@@ -366,13 +368,18 @@ export default class LocalVideoTrack extends LocalTrack<Track.Kind.Video> {
     }
   }
 
+  /**
+   * @returns false if the sender has another number of encodings. That number is fixed when the
+   * track is published, so the sender then keeps its parameters, and the caller must keep the
+   * encodings that it has cached for the sender.
+   */
   private async applyEncodingsToSender(
     sender: RTCRtpSender,
     encodings: RTCRtpEncodingParameters[],
-  ) {
+  ): Promise<boolean> {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length !== encodings.length) {
-      return;
+      return false;
     }
     params.encodings.forEach((existing, idx) => {
       // preserve disabled layers (dynacast / Firefox workaround in
@@ -401,6 +408,7 @@ export default class LocalVideoTrack extends LocalTrack<Track.Kind.Video> {
       encodings: params.encodings,
     });
     await sender.setParameters(params);
+    return true;
   }
 
   /**
