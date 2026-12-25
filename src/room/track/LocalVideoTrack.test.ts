@@ -1,3 +1,4 @@
+import { Mutex } from '@livekit/mutex';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TrackInvalidError } from '../errors';
 import { isChromiumBased } from '../utils';
@@ -297,6 +298,30 @@ describe('waitForDimensions', () => {
 
     await expect(track.waitForDimensions()).resolves.toEqual({ width: 1536, height: 664 });
     expect(waitForFirstVideoFrame).not.toHaveBeenCalled();
+  });
+});
+
+describe('refreshSenderEncodings', () => {
+  it('keeps the encodings of the sender when the new dimensions need another number of them', async () => {
+    const track = makeTrack();
+    const sender = makeSender();
+    const published = [{ rid: 'q' }, { rid: 'h' }, { rid: 'f' }];
+    sender.getParameters().encodings.push(...published);
+    Object.assign(track, {
+      _sender: sender,
+      encodings: published,
+      publishOptions: { simulcast: true, videoCodec: 'vp8' },
+      senderLock: new Mutex(),
+      source: Track.Source.Camera,
+      // 360p needs two simulcast layers, the sender was negotiated with three
+      waitForDimensions: async () => ({ width: 640, height: 360 }),
+    });
+
+    /* @ts-ignore private */
+    await track.refreshSenderEncodings();
+
+    // dynacast compares these with the encodings of the sender
+    expect(track.encodings).toHaveLength(3);
   });
 });
 
