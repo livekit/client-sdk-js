@@ -404,6 +404,25 @@ describe('usesLegacySVCEncodings', () => {
     expect(usesLegacySVCEncodings()).toBe(true);
   });
 
+  it('is not legacy on a safari that reads the scalabilityMode back', async () => {
+    vi.resetModules();
+    stubUserAgent(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15',
+    );
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class {
+        addTransceiver(_kind: string, init: RTCRtpTransceiverInit) {
+          return { sender: { getParameters: () => ({ encodings: init.sendEncodings }) } };
+        }
+
+        close() {}
+      },
+    );
+    const utils = await import('./utils');
+    expect(utils.usesLegacySVCEncodings()).toBe(false);
+  });
+
   it('is legacy on iOS, where every browser is webkit', () => {
     stubUserAgent(
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.0.0 Mobile/15E148 Safari/604.1',

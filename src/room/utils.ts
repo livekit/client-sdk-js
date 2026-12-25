@@ -247,14 +247,43 @@ export function isSVCSimulcast(
   return isSVCCodec(codec) && !!options?.simulcast && !!options.scalabilityMode?.startsWith('L1T');
 }
 
+let scalabilityModeSupport: boolean | undefined;
+
+/**
+ * Whether the browser applies `scalabilityMode` on an encoding. WebKit does from 327614@main.
+ * From then on it treats encodings as Chrome does from M113: one with a scalabilityMode makes
+ * each encoding its own simulcast stream, so SVC needs a single encoding that names the mode.
+ * A WebKit without this support drops the member and sends a single encoding as one layer.
+ *
+ * The user agent does not tell the two apart, so this reads the mode back from a transceiver.
+ */
+function supportsScalabilityMode(): boolean {
+  if (scalabilityModeSupport === undefined) {
+    try {
+      const pc = new RTCPeerConnection();
+      const { sender } = pc.addTransceiver('video', {
+        /* @ts-ignore */
+        sendEncodings: [{ scalabilityMode: 'L3T3_KEY' }],
+      });
+      /* @ts-ignore */
+      scalabilityModeSupport = sender.getParameters().encodings[0]?.scalabilityMode !== undefined;
+      pc.close();
+    } catch {
+      scalabilityModeSupport = false;
+    }
+  }
+  return scalabilityModeSupport;
+}
+
 /**
  * Whether the browser reads multiple encodings on an SVC capable codec as *legacy SVC*
  * rather than as real simulcast.
  *
  * Before Chrome M113, supplying more than one encoding for VP9/AV1 selected SVC mode;
  * only from M113 does libwebrtc treat such encodings as simulcast, and only when each
- * one carries its own scalabilityMode. Safari (and anything WebKit based, i. e. every
- * browser on iOS) still uses the old interpretation, as does React Native's libwebrtc.
+ * one carries its own scalabilityMode. React Native's libwebrtc still uses the old
+ * interpretation. So does Safari (and anything WebKit based, i. e. every browser on iOS)
+ * until it supports scalabilityMode, see {@link supportsScalabilityMode}.
  * Announced at https://groups.google.com/g/discuss-webrtc/c/-QQ3pxrl-fw
  *
  * Where this is true the rids would not exist on the wire, so VP9/AV1 must be published
@@ -263,7 +292,7 @@ export function isSVCSimulcast(
 export function usesLegacySVCEncodings(): boolean {
   const browser = getBrowser();
   return (
-    isSafariBased() ||
+    (isSafariBased() && !supportsScalabilityMode()) ||
     // Even tho RN runs M114, it does not produce SVC layers when a single encoding
     // is provided. So we'll use the legacy SVC specification for now.
     // TODO: when we upstream libwebrtc, this will need additional verification
